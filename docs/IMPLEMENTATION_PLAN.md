@@ -1,5 +1,6 @@
 | Version | Summary |
 | :--- | :--- |
+| `20261207.03` | Resolve all `4 P1` and `2 P2` findings from Adversarial Review Pass 2 (`0 P0` in Pass 2): parent-first `ctx.redact_text` across LLM prompts, egress & persistence for `plugins.isolation: host` (`P1-A`); exact `StreamingConfig.from_dict` gateway streaming detection & `SPLIT_EDIT_GUARD -> reflected_only` consistency (`P1-B`); unified `_fail_open_return` preventing spurious `response_transformed=True` & split-bubble duplication (`P1-C`); `on_pre_verify` mode gating (`reconcile`/`hold` only), reflection-only timeout/error transitions, `pre_verify_nudged -> patched` accounting, and atomic `_settle_turn` `SKIP_ABORTED_OR_EMPTY` closure (`P1-D`); combined Tier-1 Hard Flag + Tier-2 semantic verification (`P2-A`); and strict non-nested `path_lock` invariant (`P2-B`). |
 | `20261207.02` | Resolve all `5 P0`, `6 P1`, and `4 P2` findings from Adversarial Review Pass 1: hard wall-clock LLM deadline waiter + `hook_callback_timeout: 0` fix (`P0-1`); capture-time & egress secret/`<think>` redaction (`P0-2`); session-scoped episodic memory + prompt-injection sanitizer (`P0-3`); cross-process `flock`/`msvcrt` `storage.py` delta snapshots (`P0-4`); chat multi-bubble/truncation `SAFE_RECONCILE_EDIT_CHARS` guard (`P0-5`); closed 8-state KPI algebra (`P1-1`); Tier-1 hard invariants vs Tier-2 risk signals & POSIX exit-1 exclusions (`P1-2`); `codex_app_server` & `async_audit` lifecycle + shutdown drain (`P1-3`); pre-Tier-0 `<reflexion-memory>` echo stripper (`P1-4`); tooling-only `pyproject.toml`, `Path(data_dir)`, 2s config TTL cache & narrow IPC hook signatures (`P1-5`); clean `api_server`/`cli` patch semantics (`P1-6`); and `P2-1..P2-4` hardening. |
 | `20261207.01` | Initial feasibility evaluation (`pushback`) and detailed Reflexion (`arXiv:2303.11366v4`) plugin implementation plan across Hermes hooks and delivery interfaces. |
 
@@ -27,7 +28,7 @@ Conversely, a **faithful Reflexion architecture**—where post-turn evaluation i
 | **1. Simpler Baseline & Ecosystem Overlap** | Does `hermes-agent` core (`verify_on_stop`) or `hermes-sim-guard` already cover this? | **No — three orthogonal horizons.**<br>• **Hermes core `verify_on_stop`** (`agent/verification_stop.py:62-89, 169-184`) and `pre_verify` (`agent/turn_stop_gates.py:53-77`) fire **only** when non-prose code files were mutated on disk, check **only** whether a test/build command ran, and auto-disable on messaging platforms (`return not _session_is_messaging_surface()`). They perform **zero** check on whether the assistant's final prose accurately reflects tool outputs.<br>• **`hermes-sim-guard`** (`~/.hermes/plugins/hermes-sim-guard`) operates asynchronously across **20-turn attribution windows** to evolve durable `SKILL.md` playbooks via `pre/post_background_review` and `pre/post_curator_run`. It never inspects, verifies, or patches the live reply delivered to the user.<br>• **`hermes-reflexion`** operates on **Turn $t$ delivery + Turn $t+1..\Omega$ verbal episodic memory**, catching phantom tool successes, contradicted numbers/facts, fabricated paths/entities, and broken structural constraints across **all** tool-using turns (research, DevOps, RAG, MCP, messaging, API, and coding). |
 | **2. Problem Fit** | What concrete failure modes does `hermes-reflexion` eliminate today? | 1. **Phantom Success / Masked Tool Errors:** A mutating or action tool call fails (`status="error"`, non-zero exit code, `"success": false`, HTTP 4xx/5xx) and is never recovered, yet the final answer claims completion or omits the failure.<br>2. **Evidence Contradiction (Factual / Numeric Drift):** Tool output returns value $A$ (e.g., metric, row count, config state, commit SHA, error reason) and the assistant reports conflicting value $B$.<br>3. **Unsupported Fabrication Over Grounded Runs:** Assistant attributes specific quotes, URLs, file paths, command outputs, or fields to tool execution that never appeared in $\mathcal{E}_t$.<br>4. **Repeated Within-Episode Mistakes:** Without Shinn et al.'s episodic verbal buffer $\text{mem}$, an agent repeats the same tool-misuse or grounding error on subsequent turns in the same session. |
 | **3. System Cost & Prompt-Cache Preservation** | Does it bloat wire payloads, break prompt caching, break live streaming, or risk hanging turns? | • **0 ms / 0 tokens on conversational turns:** Tier-0 fast-pass (< 0.5 ms) skips pure chitchat, silence markers (`[SILENT]`, `NO_REPLY`), slash commands, aborted turns, and zero-evidence turns.<br>• **100% KV-cache prefix preservation:** Episodic reflections inject via `pre_llm_call` (`{"context": ...}`), which Hermes stamps onto the current turn's `api_content` sidecar (`agent/turn_context.py:1515-1535`), leaving the cached system prompt and historical turns byte-identical.<br>• **Live streaming preserved by default:** `stream_mode: "reconcile"` (`hold_stream=False`, default) lets the ~95% clean turns stream at 0 ms first-token latency and reconciles only `patched` turns within single-bubble safe edit bounds.<br>• **Hard plugin-owned wall-clock deadline below Hermes's hook cap:** Because `ctx.llm` delegates to `agent.auxiliary_client.call_llm` (whose internal retry/fallback ladder can exceed single-attempt HTTP timeouts), `hermes-reflexion` wraps LLM stages in a bounded wall-clock waiter (`total_budget_ms = 8000` default, clamped below `0.5 * hook_callback_timeout` whenever `hook_callback_timeout > 0`), guaranteeing Hermes never abandons hook threads or triggers the 60s callback suppression penalty (`_HOOK_TIMEOUT_SUPPRESSION_SECONDS`). |
-| **4. Platform & Isolation Fit** | Does remediation work cleanly across Telegram, WhatsApp, TUI, CLI, HTTP/SSE, ACP, Discord, Slack, Signal, Cron, AND `plugins.isolation: host`? | **Yes — via `transform_llm_output` (`agent/turn_final_response.py:433`, `agent/turn_finalizer.py:523`).** Unlike `post_llm_call` (which fires *after* SQLite settles the assistant row and discards return values), `transform_llm_output` runs **after the tool loop finishes and BEFORE durable SQLite persistence**, setting `response_transformed=True` so every Hermes surface reconciles natively (see §4). Using narrow hook signatures (no `**kwargs` / `conversation_history`) and avoiding `HOST_UNSUPPORTED_CTX_METHODS` (`post_message`, `fork_session`, `post_card`) keeps the plugin **100% `VERDICT_HOST` (`plugins.isolation: host` safe)** with minimal IPC overhead. |
+| **4. Platform & Isolation Fit** | Does remediation work cleanly across Telegram, WhatsApp, TUI, CLI, HTTP/SSE, ACP, Discord, Slack, Signal, Cron, AND `plugins.isolation: host`? | **Yes — via `transform_llm_output` (`agent/turn_final_response.py:433`, `agent/turn_finalizer.py:523`).** Unlike `post_llm_call` (which fires *after* SQLite settles the assistant row and discards return values), `transform_llm_output` runs **after the tool loop finishes and BEFORE durable SQLite persistence**, setting `response_transformed=True` so every Hermes surface reconciles natively (see §4). Using narrow hook signatures (no `**kwargs` / `conversation_history`), parent-bridged `ctx.redact_text`, and avoiding `HOST_UNSUPPORTED_CTX_METHODS` (`post_message`, `fork_session`, `post_card`) keeps the plugin **100% `VERDICT_HOST` (`plugins.isolation: host` safe)** with minimal IPC overhead. |
 
 ---
 
@@ -56,15 +57,16 @@ $$
 
 In an interactive multi-interface production agent like Hermes (unlike an offline benchmark reset loop where an environment can reset invisibly 10 times), **trial remediation** has two distinct regimes:
 
-1. **In-Turn Environment Retry (True Multi-Trial Actor Loop — Coding Turns via `pre_verify`):**
-   - When the Actor ($M_a$) mutates code files on a coding surface (`coding is True` or `registered_hold_stream is True`, avoiding interim bubble leaks on non-held messaging chats where `turn_stop_gates.py:124` flushes interim text), Hermes fires `pre_verify` *inside* `apply_stop_gates` (`agent/turn_stop_gates.py:62, 191`) **before** exiting the tool loop.
-   - If verification detects an unresolved execution/test failure claim on `attempt == 0` (with non-empty `session_id`), `hermes-reflexion` returns `{"action": "continue", "message": <verbal reflection r_t>}`, allowing $M_a$ to execute corrective tool calls before producing its final answer. The retry duration appends to `_TurnState.iter_ms` and KPIs settle **once** at turn end (no double-counting).
+1. **In-Turn Environment Retry (True Multi-Trial Actor Loop — Coding Turns via `pre_verify`, `P1-D`):**
+   - Active **only** when `cfg.enable_in_turn_pre_verify` is `True`, `cfg.stream_mode in {"reconcile", "hold"}` (never mutating/blocking `observe_only` or `async_audit` turns!), `bool(session_id)`, `(coding is True or registered_hold_stream is True)` (avoiding interim bubble leaks on non-held messaging chats where `turn_stop_gates.py:124` flushes interim text), and `attempt == 0`.
+   - When Hermes fires `pre_verify` *inside* `apply_stop_gates` (`agent/turn_stop_gates.py:62, 191`) **before** exiting the tool loop and verification detects an unresolved execution/test contradiction, `hermes-reflexion` sets `_TurnState.pre_verify_nudged = True`, appends the retry check duration to `_TurnState.iter_ms`, and returns `{"action": "continue", "message": <verbal reflection r_t>}` so $M_a$ runs corrective tool calls.
+   - At turn end (`on_transform_llm_output`), if `_TurnState.pre_verify_nudged` is `True` and the retried response $y'_t$ now verifies **clean**, `_settle_turn` commits **`evaluated += 1, flagged += 1, patched += 1`** (`reason=PRE_VERIFY_RETRY_RESOLVED`) and returns via `_fail_open_return(...)` without rewriting $y'_t$.
 2. **Post-Turn Grounded Remediation + Within-Session Verbal Reinforcement (All Turns via `transform_llm_output` + `pre_llm_call`):**
    - For non-file-mutating turns (Telegram/WhatsApp/TUI/HTTP research, RAG, MCP, DevOps inspection, API queries — where re-running side-effecting tools automatically could double-send messages or mutate external systems), `transform_llm_output` runs **after** the tool loop completes and **before** SQLite persists the reply.
    - **$M_e$ (Generic Grounding Verifier)** evaluates $(x_t, \mathcal{E}_t, y_t) \to e_t$.
    - If `flagged`: **$M_{sr}$ (Self-Reflection & Grounded Patcher)** synthesizes:
-     - **Immediate Remediation ($\hat{y}_t$):** Rewrites $y_t$ strictly from $\mathcal{E}_t$ (never inventing facts outside $\mathcal{E}_t$, never unmasking `«redacted:...»` sentinels, and disclosing unresolved tool errors honestly), strips any `<think>` blocks, re-applies host secret redaction, and passes $\hat{y}_t$ through the **Monotonic Re-Verification & Surface Safety Gate**.
-     - **Episodic Verbal Memory ($r_t \to \text{mem}$):** Stores a concise, PII-scrubbed and prompt-injection-sanitized operational reflection $r_t$ ($\le 280$ chars) in profile-scoped `episodic_memory.json` (scoped to `session_id` by default per Shinn et al. §3.3, sliding window $\Omega = 3$). On subsequent turns of that session, `pre_llm_call` injects `<reflexion-memory>` into the turn's ephemeral `api_content` sidecar.
+     - **Immediate Remediation ($\hat{y}_t$):** Rewrites $y_t$ strictly from $\mathcal{E}_t$ (never inventing facts outside $\mathcal{E}_t$, never unmasking `«redacted:...»` sentinels, and disclosing unresolved tool errors honestly), strips `<think>` and `<reflexion-memory>` blocks, runs parent-first `ctx.redact_text(force=False)`, and passes $\hat{y}_t$ through the **Monotonic Re-Verification & Surface Safety Gate**.
+     - **Episodic Verbal Memory ($r_t \to \text{mem}$):** Stores a concise, PII-scrubbed (`ctx.redact_text(force=True)` + cross-OS regex scrubber) and prompt-injection-sanitized operational reflection $r_t$ ($\le 280$ chars) in profile-scoped `episodic_memory.json` (scoped to `session_id` by default per Shinn et al. §3.3, sliding window $\Omega = 3$). On subsequent turns of that session, `pre_llm_call` injects `<reflexion-memory>` into the turn's ephemeral `api_content` sidecar.
 
 ```mermaid
 flowchart TB
@@ -75,34 +77,36 @@ flowchart TB
 
     subgraph ToolLoop["2. Redacted Evidence Capture (post_tool_call / post_api_request)"]
         ACT --> TOOLS["Built-in / Plugin / MCP Tools"]
-        TOOLS -->|"redact_sensitive_text(force=True)<br/>+ status, exit_code, bounded excerpt"| LEDGER["In-Memory Evidence Ledger E_t<br/>(keyed by scope + turn_id, never logged)"]
+        TOOLS -->|"Local redact_sensitive_text(force=True)<br/>+ status, exit_code, bounded excerpt"| LEDGER["In-Memory Evidence Ledger E_t<br/>(keyed by scope + turn_id, never logged)"]
     end
 
-    subgraph CodingRetry["3a. Optional In-Turn Trial Retry (pre_verify — coding/held file-edit turns)"]
-        LEDGER --> PV{"pre_verify fired, session_id != '',<br/>(coding or held) & attempt == 0?"}
-        PV -- "Unresolved exec/test contradiction" --> NUDGE["Return {'action': 'continue', 'message': r_t}<br/>Record iter_ms; M_a runs corrective tool round"]
+    subgraph CodingRetry["3a. Optional In-Turn Trial Retry (pre_verify — reconcile/hold + coding/held + attempt 0)"]
+        LEDGER --> PV{"Eligible pre_verify &<br/>unresolved exec/test error?"}
+        PV -- "Yes" --> NUDGE["pre_verify_nudged = True · append iter_ms<br/>Return {'action': 'continue', 'message': r_t}"]
         NUDGE --> ACT
     end
 
     subgraph PostTurn["3b. Post-Turn Grounding & Remediation (transform_llm_output)"]
-        LEDGER --> FENCE["Pre-Gate: Strip any echoed <reflexion-memory> span<br/>(< 0.01 ms, protects chitchat & tool turns alike)"]
+        LEDGER --> FENCE["Pre-Gate: Strip any echoed <reflexion-memory> span<br/>(_fail_open_return returns None unless tag stripped & safe)"]
         FENCE --> T0{"Tier-0 Fast Gate<br/>(< 0.5 ms, 0 tokens)"}
-        T0 -- "Silence / Chitchat /<br/>No Evidence & No Constraint" --> PASS0["Skip (skipped++)<br/>Return fenced text or None"]
-        T0 -- "Eligible (evaluated++)" --> T1["Tier-1 Structural Verifier & Risk Signals<br/>(< 2 ms: JSON/fence hard invariants +<br/>tool-error risk signals excl. benign POSIX exit 1)"]
-        T1 --> T2{"Need Tier-2 Judge?<br/>(E_t >= min_tools or T1 signal,<br/>& no T1 hard-only bypass)"}
-        T2 -- "Yes (wall-clock waiter)" --> JUDGE["Tier-2 Claim-vs-Evidence Judge M_e<br/>(ctx.llm.complete_structured on reflexion_verifier)"]
-        T2 -- "No" --> VERDICT{"Flagged?"}
+        T0 -- "Silence / Empty / Fork /<br/>No Evidence & No Constraint" --> PASS0["_settle_turn(skipped)<br/>Return _fail_open_return(...)"]
+        T0 -- "Eligible" --> T1["Tier-1 Structural Verifier & Risk Signals<br/>(JSON/fence Hard Flags + tool/test Risk Signals)"]
+        T1 --> T2{"Run Tier-2 Judge?<br/>(LLM on, circuit closed, budget >= 1.2s,<br/>E_t >= min_tools or T1 signal)"}
+        T2 -- "Yes (ctx.redact_text(force=True) +<br/>bounded wall-clock waiter)" --> JUDGE["Tier-2 Claim-vs-Evidence Judge M_e<br/>(reflexion_verifier: merges with T1 Hard Flags)"]
+        T2 -- "No" --> VERDICT{"Any T1 Hard/Fallback<br/>or T2 Flag?"}
         JUDGE --> VERDICT
-        JUDGE -. "Timeout/Error (T1 clean)" .-> VABORT["verifier_timeout / verifier_error<br/>Fail-open to y_t"]
-        JUDGE -. "Timeout/Error (T1 hard-flagged)" .-> MSR
-        VERDICT -- "Clean" --> CLEAN["clean++ · Return None (keep y_t)"]
-        VERDICT -- "Flagged (flagged++)" --> MODE{"Live Patch Allowed?<br/>(reconcile/hold & within<br/>SAFE_RECONCILE_EDIT_CHARS)"}
-        MODE -- "No (observe_only / async_audit /<br/>split-bubble risk)" --> RONLY["Synthesize r_t -> mem (reflected_only++)<br/>Keep y_t untouched"]
+        JUDGE -. "Timeout/Error (T1 clean)" .-> VABORT["_settle_turn(verifier_timeout | verifier_error)<br/>Return _fail_open_return(...)"]
+        JUDGE -. "Timeout/Error (T1 Hard Flag)" .-> MODE
+        VERDICT -- "Clean & !pre_verify_nudged" --> CLEAN["_settle_turn(clean)<br/>Return _fail_open_return(...)"]
+        VERDICT -- "Clean & pre_verify_nudged" --> PVPATCH["_settle_turn(patched, PRE_VERIFY_RETRY_RESOLVED)<br/>Return _fail_open_return(...)"]
+        VERDICT -- "Flagged" --> MODE{"Live Patch Allowed?<br/>(reconcile/hold & !split_edit_blocked(y_t))"}
+        MODE -- "No (observe_only / async_audit /<br/>SPLIT_EDIT_GUARD)" --> RONLY["Synthesize r_t via wall-clock waiter<br/>ok -> _settle_turn(reflected_only)<br/>timeout/err -> _settle_turn(reflector_timeout|error)"]
         MODE -- "Yes (wall-clock waiter)" --> MSR["Self-Reflection & Patcher M_sr<br/>(reflexion_reflector: produces r_t + ŷ_t)"]
-        MSR --> GATE{"Strip <think> + Redact Secrets +<br/>Monotonic Re-Verification Gate"}
-        GATE -- "Valid" --> PATCH["patched++ · Sanitize & push r_t -> mem<br/>Return ŷ_t before SQLite flush"]
-        GATE -- "Invalid after max_iters" --> REJ["rejected++ · Push valid r_t -> mem<br/>Fail-open to y_t"]
-        MSR -. "Timeout / Error" .-> RABORT["reflector_timeout / reflector_error<br/>Fail-open to y_t"]
+        MSR --> GATE{"Strip <think>/fence + ctx.redact_text(force=False)<br/>+ Monotonic Gate + !split_edit_blocked(ŷ_t)"}
+        GATE -- "Valid & fit" --> PATCH["_settle_turn(patched) · Push r_t -> mem<br/>Return redacted ŷ_t before SQLite flush"]
+        GATE -- "Valid but len(ŷ_t) > split cap" --> SPLITR["_settle_turn(reflected_only, SPLIT_EDIT_GUARD)<br/>Push r_t -> mem · Return _fail_open_return(...)"]
+        GATE -- "Invalid after max_iters" --> REJ["_settle_turn(rejected) · Push valid r_t -> mem<br/>Return _fail_open_return(...)"]
+        MSR -. "Timeout / Error" .-> RABORT["_settle_turn(reflector_timeout | reflector_error)<br/>Return _fail_open_return(...)"]
     end
 ```
 
@@ -110,47 +114,67 @@ flowchart TB
 
 ## 4. Cross-Interface Remediation Architecture (Exact `hermes-agent` Mechanics)
 
-### 4.1 Why `transform_llm_output` Is the Primary Remediation Seam (Plus Egress Security Contract)
+### 4.1 Why `transform_llm_output` Is the Primary Remediation Seam (Plus Host-Safe Egress Security Contract)
 
-Auditing `agent/turn_final_response.py:426-455`, `agent/chat_completion_helpers.py:1547-1558`, and `agent/turn_finalizer.py:477-597` revealed three foundational invariants in `hermes-agent`:
+Auditing `agent/turn_final_response.py:426-455`, `agent/chat_completion_helpers.py:1547-1558`, `agent/redact.py:1528-1534`, and `agent/turn_finalizer.py:477-597` established three foundational invariants:
 
 1. **Transcript & Memory Consistency (`#44239`):** SQLite `state.db` settles the assistant message row at `turn_final_response.py:447` *before* `post_llm_call` fires (`turn_finalizer.py:532-534`). Remediating inside `transform_llm_output` ensures **both the user AND durable session history (`state.db` + external memory sync + Codex runtime `agent/codex_runtime.py:772`) store the grounded truth**, preventing self-poisoning on turn $t+1$.
-2. **Mandatory Post-Transform Egress Redaction & `<think>` Stripping (`P0-2`):** Hermes core runs `_strip_think_blocks` and `redact_assistant_reply` in `_assistant_content_for_storage` (`chat_completion_helpers.py:1554-1557`) **before** `transform_llm_output`, and does **not** re-run them when overwriting `final_msg["content"] = final_response` (`turn_final_response.py:436-440`). Therefore, `hermes-reflexion` enforces two-sided redaction:
-   - **Ingress (Capture Time):** Every tool output excerpt and prompt entering $\mathcal{E}_t$ is redacted via `agent.redact.redact_sensitive_text(..., force=True, file_read=True, secret_file=True, redact_url_credentials=True)` (`plugin_api.json:218`) so raw credentials never enter $\mathcal{E}_t$ or auxiliary LLM prompts.
-   - **Egress (Return Time):** Every non-`None` string returned from `transform_llm_output` strips `<think>...</think>` blocks and runs `redact_sensitive_text(..., force=False)` (honoring `security.redact_secrets`, with `ctx.redact_text` fallback).
-   - **Multi-Plugin Note:** Because Hermes's `transform_llm_output` dispatcher uses **first-non-empty-string-wins** (`turn_finalizer.py:556`), operators pairing `hermes-reflexion` with a separate custom output-rewrite plugin should note load-order precedence; built-in credential redaction is always preserved by `hermes-reflexion` itself.
-3. **Built-in Surface Reconciliation (`response_transformed=True`):** Returning a rewritten string stamps `response_transformed=True` on the turn result, triggering native reconciliation across Hermes surfaces.
+2. **Host-Bridge-Aware Two-Sided Secret Redaction & `<think>` Stripping (`P0-2`, `P1-A`):**
+   - Hermes core runs `_strip_think_blocks` and `redact_assistant_reply` (`chat_completion_helpers.py:1554-1557`) **before** `transform_llm_output` and does **not** re-run them when overwriting `final_msg["content"] = final_response` (`turn_final_response.py:436-440`).
+   - Furthermore, under `plugins.isolation: host`, parent-registered browser-vault secrets (`redact_registered_vault_values`), secret-source values (`redact_secret_source_values`), sibling plugins' `ctx.register_redaction_patterns(...)`, and profile-routed `security.redact_secrets` overrides reside in the **parent Hermes process**, not in `plugin_host_child.py` (`agent/redact.py:84-85, 1528-1534, 1921`).
+   - Therefore, `hermes-reflexion` enforces a two-tier redaction pipeline:
+     - **High-Frequency Capture (`on_post_tool_call`):** Runs 0-IPC local `agent.redact.redact_sensitive_text(..., force=True, file_read=True, secret_file=True, redact_url_credentials=True)` (`plugin_api.json:218`) on every tool excerpt entering $\mathcal{E}_t$, **plus** one parent-bridged **`ctx.redact_text(bundle_text, force=True)`** call on the assembled `(user_prompt, evidence_digest, candidate_response)` immediately before any `ctx.llm.complete_structured` request (`1` IPC call ahead of ~600 ms LLM inference).
+     - **Egress (`transform_llm_output` non-`None` return) & Disk Persistence (`episodic_memory.json`):** Strips `<think>...</think>` and `<reflexion-memory>...</reflexion-memory>` blocks and calls parent-bridged **`ctx.redact_text(text, force=False)`** (egress, honoring `security.redact_secrets`) / **`ctx.redact_text(text, force=True)`** (disk persistence) **FIRST**, falling back to local `redact_sensitive_text` only in standalone unit tests without a host context.
+   - **Multi-Plugin Note:** Because Hermes's `transform_llm_output` dispatcher uses **first-non-empty-string-wins** (`turn_finalizer.py:556`), operators pairing `hermes-reflexion` with another custom output-rewrite plugin should note load-order precedence; all Hermes & plugin-registered secret redaction patterns are preserved natively via `ctx.redact_text`.
+3. **Unified `_fail_open_return` Helper (`P1-C`):**
+   - `turn_finalizer.py:558-560` checks `if rewrite:` (**not** `if rewrite != final_response:`), so returning an unchanged string would falsely stamp `response_transformed=True` on clean/skipped turns!
+   - Every non-patch exit (`skipped`, `clean`, `reflected_only`, `rejected`, `verifier_timeout`, `verifier_error`, `reflector_timeout`, `reflector_error`, plus `patched` via `PRE_VERIFY_RETRY_RESOLVED`) exits through:
+     ```python
+     def _fail_open_return(ctx: Any, raw_response: str, fenced_response: str, *, split_blocked: bool) -> Optional[str]:
+         if fenced_response == raw_response or not fenced_response.strip() or split_blocked:
+             return None
+         return _egress_redact(ctx, fenced_response)
+     ```
 
 ### 4.2 Four Configurable Execution & Stream Modes (`stream_mode`)
 
 1. **`reconcile` (`hold_stream=False`, Default — Best Interactive Latency/UX Balance):**
    - **Clean turns (~95%):** Zero first-token latency penalty; live streaming proceeds normally.
-   - **Patched turns (~5%):** Each interface reconciles natively, protected by the **Chat-Surface Safe-Edit Length Guard (`P0-5`)** to prevent multi-bubble split duplication or Slack/Google Chat silent truncation.
+   - **Patched turns (~5%):** Each interface reconciles natively, protected by `SAFE_RECONCILE_EDIT_CHARS` whenever gateway live streaming is active for that platform (`P0-5`, `P1-B`).
 2. **`hold` (`hold_stream=True` — Strict Zero-Leak Pre-Delivery Gate, Recommended for Long-Form Streaming Chat Gateways):**
    - Registers `ctx.register_hook("transform_llm_output", ..., hold_stream=True)`.
    - Hermes sets `agent._hold_stream = True` (`conversation_loop.py:1708`), withholding live deltas and interim commentary while running typing indicators on chats and keeping HTTP SSE streams open (`test_hold_stream_delivery.py`, `test_hold_stream_api_server.py`), then delivering **only** the verified/patched final reply once (even across multi-chunk 4,096+ char replies!).
-   - **P0 Fail-Open Protection Against `HELD_TRANSFORM_FAILED_REPLY`:** In Hermes, if a `hold_stream=True` callback raises or hits `plugins.hook_callback_timeout` (30s), `run_held_transforms` (`plugins_dispatch.py:598-611`, `turn_finalizer.py:564-579`) replaces the user's reply with `"This reply was withheld..."` and suppresses the hook for 60s. `hermes-reflexion`'s plugin-owned wall-clock waiter (§8.2) aborts hung LLM calls cleanly within `total_budget_ms` (`8s` default) and returns `None` without raising (`failed=False`), so timeouts **always fail open** to the original response.
-   - **Reload Drift Guard (`P2-2`):** Because `hold_stream` is bound at `register(ctx)` time, `runtime.py` records `registered_hold_stream: bool` at load; if live config changes `stream_mode` to/from `"hold"` without reload, it emits one `WARNING` (`code=STREAM_MODE_RELOAD_REQUIRED`) and keeps `SAFE_RECONCILE_EDIT_CHARS` active whenever `not registered_hold_stream`.
-3. **`observe_only` (`hold_stream=False` — Foreground Verification + Episodic Memory, Zero Live Rewrites):**
-   - Runs Tier-1/Tier-2 verification and records verbal reflections $r_t \to \text{mem}$ (`reflected_only++`) + full KPI logs, but **never** modifies `final_response` (`return None` after `<reflexion-memory>` echo fencing). Ideal for shadow rollouts and calibration.
+   - **P0 Fail-Open Protection Against `HELD_TRANSFORM_FAILED_REPLY`:** `hermes-reflexion`'s plugin-owned wall-clock waiter (§8.2) aborts hung LLM calls cleanly within `total_budget_ms` (`8s` default) and returns `None` without raising (`failed=False` in `plugins_dispatch.py:598-611`), so timeouts **always fail open** to the original response instead of withholding user replies.
+   - **Reload Drift Guard (`P2-2`):** `runtime.py` records `registered_hold_stream: bool` at `register(ctx)` time; if live config changes `stream_mode` to/from `"hold"` without reload, it emits one `WARNING` (`code=STREAM_MODE_RELOAD_REQUIRED`) and keeps `SAFE_RECONCILE_EDIT_CHARS` active whenever `not registered_hold_stream`.
+3. **`observe_only` (`hold_stream=False` — Foreground Verification + Episodic Memory, Zero Live Rewrites or `pre_verify` Retries):**
+   - Disables `on_pre_verify` continuations (`P1-D`), runs Tier-1/Tier-2 verification, synthesizes verbal reflections $r_t \to \text{mem}$ (`reflected_only++`, or `reflector_timeout`/`reflector_error` if synthesis fails), and exits via `_fail_open_return(...)`. Ideal for shadow rollouts and calibration.
 4. **`async_audit` (`hold_stream=False` — 0 ms Foreground LLM Latency):**
-   - `transform_llm_output` runs only `< 0.01 ms` `<reflexion-memory>` echo fencing and retains `_TurnState`; `post_llm_call` pops `_TurnState` and submits an immutable snapshot to a bounded background worker pool (`max_workers=2`, `queue_cap=32`) to run Tier-1/Tier-2 + $M_{sr}$ reflection into `episodic_memory.json` and KPI telemetry (`reflected_only++`). Pending jobs drain on `on_session_finalize` (up to `5s`) so `hermes -Q` one-shot runs flush cleanly (`P1-3`). *(Note: on `codex_app_server` turns, which skip `post_llm_call`, `async_audit` degrades gracefully to a no-op via `_TurnState` eviction on next turn.)*
+   - Disables `on_pre_verify` continuations (`P1-D`); `on_transform_llm_output` runs only `< 0.01 ms` `<reflexion-memory>` echo fencing and retains `_TurnState`; `on_post_llm_call` pops `_TurnState`, runs `ctx.redact_text(..., force=True)` while the hook RPC context is live, and submits an immutable snapshot to a bounded background worker pool (`max_workers=2`, `queue_cap=32`) to run Tier-1/Tier-2 + $M_{sr}$ reflection into `episodic_memory.json` and KPI telemetry (`reflected_only++`). Pending jobs drain on `on_session_finalize` (up to `5s`) so `hermes -Q` one-shot runs flush cleanly (`P1-3`). *(On `codex_app_server` turns, which skip `post_llm_call`, `async_audit` degrades gracefully via `_TurnState` eviction on next turn.)*
 
-### 4.3 Interface-by-Interface Remediation Matrix & Chat Safe-Edit Guard (`P0-5`)
+### 4.3 Gateway Streaming Detection (`P1-B`) & Interface-by-Interface Remediation Matrix (`P0-5`)
 
-> **Why `SAFE_RECONCILE_EDIT_CHARS` Exists (`P0-5`):** In `gateway/run_turn.py:1882-1890`, Hermes's `elif _transformed and _sc is not None:` branch calls `edit_streamed_message` on `_sc.message_id` (the *last* streamed bubble) without checking `_turn_split_delivery` or `_edit_carries_whole` (`gateway/run_turn_final_reconcile.py:42-75`). If a streamed reply already split across multiple bubbles (Discord >2,000 chars, Telegram >4,096 chars) or exceeds Slack/Google Chat's formatted edit truncation limit, an unguarded `reconcile` rewrite would duplicate bubbles or silently truncate the tail!  
-> When `not registered_hold_stream` and `platform in SAFE_RECONCILE_EDIT_CHARS` (`discord: 1850`, `slack: 3400`, `google_chat: 3600`, `dingtalk: 3600`, `whatsapp: 3800`, `matrix: 3800`, `mattermost: 3800`, `telegram: 3900`) and `max(len(y_t), len(ŷ_t)) > cap`: `hermes-reflexion` **withholds the live bubble rewrite** (`return None`), still saves the sanitized reflection $r_t \to \text{mem}$, and records `outcome=reflected_only` (`reason=SPLIT_EDIT_GUARD`). In `stream_mode: "hold"` (or non-streaming gateway default), no preview bubble exists, so replies of **any** length are patched and chunk-sent cleanly!
+**Exact Gateway Live-Streaming Detection (`is_gateway_streaming_active`, `P1-B`):**
+Computed inside the `2.0s` per-`data_dir` config cache using only public `hermes_cli/data/plugin_api.json` APIs (`hermes_cli.config.load_config_readonly` line 49 + `gateway.config.StreamingConfig.from_dict` line 41):
+1. Resolve `streaming_dict` matching `gateway/config_loader.py:105, 132-135`: `raw_cfg["streaming"]` if `dict`, else `(raw_cfg.get("gateway") or {}).get("streaming")` if `dict`, else `(hermes_home / "gateway.json")` `"streaming"` dict (`hermes_home = Path(ctx.state.data_dir).parent.parent`).
+2. Parse `scfg = StreamingConfig.from_dict(streaming_dict)` (handles `enabled`, `mode` alias, YAML 1.1 `mode: off -> False`, and `transport: off`).
+3. Read per-platform override `plat_override = (((raw_cfg.get("display") or {}).get("platforms") or {}).get(platform) or {}).get("streaming")` (`gateway/display_config.py:3-8`).
+4. Return `scfg.enabled_for(plat_override)` (`gateway/config.py:618-624`), failing safe to `True` on any unexpected exception.
+
+**`split_edit_blocked(text_len)` Predicate (`P0-5`, `P1-B`):**
+`not registered_hold_stream and platform in SAFE_RECONCILE_EDIT_CHARS and is_gateway_streaming_active(platform) and text_len > SAFE_RECONCILE_EDIT_CHARS[platform]`, where `SAFE_RECONCILE_EDIT_CHARS = {"discord": 1850, "slack": 3400, "google_chat": 3600, "dingtalk": 3600, "whatsapp": 3800, "matrix": 3800, "mattermost": 3800, "telegram": 3900}`.
+- **Default Gateway (`streaming.enabled: false`):** `is_gateway_streaming_active` is `False` (`_sc is None`), so `split_edit_blocked` is **`False` for all lengths** — even 10,000-char Telegram/Discord/Slack replies are patched and chunk-sent cleanly!
+- **Active Streaming Gateway (`streaming.enabled: true`) above single-bubble cap:** Both Step 1 (`len(y_t) > cap`) and Step 3 (`len(ŷ_t) > cap`) settle consistently as **`outcome=reflected_only` (`reason=SPLIT_EDIT_GUARD`)**, storing $r_t \to \text{mem}$ and exiting via `_fail_open_return(..., split_blocked=True) -> None` so multi-bubble streams are never duplicated or truncated.
 
 | Interface | Hermes Code Path | `stream_mode: "reconcile"` *(Default)* | `stream_mode: "hold"` *(Strict Gate)* |
 | :--- | :--- | :--- | :--- |
-| **Telegram** (`plugins/platforms/telegram`) | `gateway/run_turn.py:527, 1882` | • **Default (`streaming.enabled: false`):** Typing indicator runs; `adapter.send` sends **only** patched message (note: `SAFE_RECONCILE_EDIT_CHARS` only triggers when `streaming.enabled: true`).<br>• **Streaming (`true`, $\le 3900$ chars):** `TelegramAdapter.edit_message` **overwrites bubble in place**; $>3900$ chars safely guarded (`reflected_only`). | Typing indicator runs; zero drafts/edits; single `adapter.send` chunks patched reply of any length cleanly. |
-| **WhatsApp (Baileys Bridge)** (`plugins/platforms/whatsapp`) | `whatsapp/adapter.py:1234`, `gateway/run_turn.py:1882` | • **Default (`streaming.enabled: false`):** Single `adapter.send` of patched reply.<br>• **Streaming (`true`, $\le 3800$ chars):** Bridge `POST /edit` (`edit_message`) **overwrites bubble in place** (fallback to `send` if bridge refuses). | Typing presence runs; single `adapter.send` of patched reply. |
+| **Telegram** (`plugins/platforms/telegram`) | `gateway/run_turn.py:527, 1882` | • **Default (`streaming: false`):** Typing indicator runs; `adapter.send` delivers patched reply of **any** length.<br>• **Streaming (`true`, $\le 3900$ chars):** `TelegramAdapter.edit_message` **overwrites bubble in place**; $>3900$ chars settles as `reflected_only` (`SPLIT_EDIT_GUARD`). | Typing indicator runs; zero drafts/edits; single `adapter.send` chunks patched reply of any length cleanly. |
+| **WhatsApp (Baileys Bridge)** (`plugins/platforms/whatsapp`) | `whatsapp/adapter.py:1234`, `gateway/run_turn.py:1882` | • **Default (`streaming: false`):** Single `adapter.send` of patched reply (any length).<br>• **Streaming (`true`, $\le 3800$ chars):** Bridge `POST /edit` (`edit_message`) **overwrites bubble in place** (fallback to `send` if bridge refuses). | Typing presence runs; single `adapter.send` of patched reply. |
 | **WhatsApp Cloud API, Signal, SMS (Twilio), Email, BlueBubbles / Photon (iMessage)** | `gateway/run_turn.py:532-535` (`SUPPORTS_MESSAGE_EDITING=False` or `low`/`minimal` tier) | Live streaming is **natively disabled** by Hermes. Gateway waits for `run_conversation` (including `transform_llm_output`) and calls `adapter.send` **once** with the patched reply — zero broken drafts, zero double-SMS/email charges. | Identical: single clean `adapter.send` after verification. |
 | **Discord, Slack, Matrix, Mattermost, Google Chat, Buzz, Relay** | `gateway/run_turn.py:1882-1890`, `gateway/relay/adapter.py` | • **Non-streaming (default):** Single `adapter.send` of patched reply (any length).<br>• **Streaming (`true`, within `SAFE_RECONCILE_EDIT_CHARS`):** `adapter.edit_message(..., finalize=True)` **replaces streamed bubble in place** without split duplication or Slack/Google Chat truncation. | Typing indicator runs; suppresses Slack `chat.*Stream` drafts; single `adapter.send` of any length. |
 | **Ink TUI, Electron Desktop, Browser WebApp** (`tui_gateway` + `/api/ws`) | `tui_gateway/prompt_turn.py:1014-1017`, `web_routers/chat_ws.py` | Streams `message.delta` live; on `patched`, `message.complete` carries `response_transformed: True` + patched `text` (any length), instructing all 3 renderers to **replace the assistant bubble in place**. | Holds `message.delta`; emits single clean `message.complete`. |
 | **ACP (IDE / Editor Clients)** | `acp_adapter/server.py:1052-1062` | Streams `update_agent_message_text`; on `patched` (`response_transformed: True`), re-emits `update_agent_message_text(final_response)` with `state.message_ids.last()`, **replacing IDE bubble in place**. | Holds deltas; emits single `update_agent_message_text`. |
-| **Classic Terminal CLI (`cli.py`)** | `cli_single_query.py:204`, `cli_render.py:456-466` | • **`hermes -Q`:** Single clean print of patched $\hat{y}_t$.<br>• **Interactive REPL:** Default `cli_stream_patch_style: "replace"` keeps `state.db` 100% clean and prints `\n[Response transformed]\n<patched>` below scrollback (opt-in `"append_note"` available for interactive streaming REPL sessions only, never on `oneshot`). | Suppresses `_stream_delta`; `print_reply_box` renders **one** clean reply box. |
-| **HTTP `/v1/chat/completions`, `/v1/responses`, `/v1/runs`** (`APIServerAdapter`) | `api_server_openai_routes.py:160-170, 626-641, 1010, 1223-1231`, `api_server_runs.py:1194` | Always returns clean full replacement $\hat{y}_t$ (keeping `state.db` unpolluted, `P1-6`):<br>• **`stream=false` & `GET /v1/runs/{id}`:** Returns **100% clean patched JSON**.<br>• **`/v1/responses?stream=true` & `/v1/runs/{id}/events`:** `response.output_text.done` / `response.completed` / `run.completed` carry **authoritative patched output**.<br>• **`/v1/chat/completions?stream=true`:** Emits Hermes's native `_transformed_notice() + patched` delta before `data: [DONE]`. | Keeps SSE open while holding deltas; emits **only** the clean patched chunk(s) before `[DONE]` across all streaming routes. |
+| **Classic Terminal CLI (`cli.py`)** | `cli_single_query.py:204`, `cli_render.py:456-466` | • **`hermes -Q`:** Single clean print of patched $\hat{y}_t$.<br>• **Interactive REPL:** Default `cli_stream_patch_style: "replace"` keeps `state.db` 100% clean and prints `\n[Response transformed]\n<patched>` below scrollback (opt-in `"append_note"` guarded off on `oneshot`). | Suppresses `_stream_delta`; `print_reply_box` renders **one** clean reply box. |
+| **HTTP `/v1/chat/completions`, `/v1/responses`, `/v1/runs`** (`APIServerAdapter`) | `api_server_openai_routes.py:160-170, 626-641, 1010, 1223-1231`, `api_server_runs.py:1194` | Always returns clean full replacement $\hat{y}_t$ (keeping `state.db` unpolluted):<br>• **`stream=false` & `GET /v1/runs/{id}`:** Returns **100% clean patched JSON**.<br>• **`/v1/responses?stream=true` & `/v1/runs/{id}/events`:** `response.output_text.done` / `response.completed` / `run.completed` carry **authoritative patched output**.<br>• **`/v1/chat/completions?stream=true`:** Emits Hermes's native `_transformed_notice() + patched` delta before `data: [DONE]`. | Keeps SSE open while holding deltas; emits **only** the clean patched chunk(s) before `[DONE]` across all streaming routes. |
 | **Inbound Webhooks & Cron Jobs** | `gateway/platforms/webhook.py:319`, `cron/scheduler_delivery.py:1817` | Non-streaming (`run_conversation` finishes before delivery); target chat/GitHub comment/inbox receives **only** the single patched response; silence sentinels strictly preserved. | Identical. |
 
 ---
@@ -162,25 +186,26 @@ Auditing `agent/turn_final_response.py:426-455`, `agent/chat_completion_helpers.
 Collected per active turn in memory (never written raw to disk or logs):
 
 1. **Boundary Normalization & Ingress Secret Redaction (`evidence.py`):**
-   - Normalizes `user_message` whether `str` or multimodal `list[dict]` (extracting `"type": "text"` blocks and recording attachment count/media-kind tags only, ignoring base64 payloads), passing extracted text through `redact_sensitive_text(..., force=True, file_read=True, secret_file=True, redact_url_credentials=True)`.
+   - Normalizes `user_message` whether `str` or multimodal `list[dict]` (extracting `"type": "text"` blocks and recording attachment count/media-kind tags only, ignoring base64 payloads), passing extracted text through local `redact_sensitive_text(..., force=True, file_read=True, secret_file=True, redact_url_credentials=True)` (followed by parent-bridged `ctx.redact_text(..., force=True)` right before any LLM call, `P1-A`).
    - Extracts machine-checkable **Prompt Structural Constraints** $\mathcal{K}(x_t)$:
      - `json_only`: prompt explicitly demands raw/strict JSON output without prose wrapper.
 2. **Tool Execution Evidence Capture (`on_post_tool_call`):**
    - Records up to `MAX_EVIDENCE_ITEMS_PER_TURN = 24` normalized `EvidenceItem` entries (evicting oldest `status == "ok"` read items first when full, **never** evicting unresolved error items):
      - `call_index: int`, `tool_name: str`, `status: str`, `error_type: Optional[str]`, `exit_code: Optional[int]`, `benign_probe_exit: bool`, `duration_ms: int`
-     - `redacted_excerpt: str` — immediately scrubbed via `redact_sensitive_text(..., force=True, file_read=True, secret_file=True, redact_url_credentials=True)` and head+tail elided to `MAX_EVIDENCE_EXCERPT_CHARS = 1600` (turn total capped at `MAX_TOTAL_EVIDENCE_PROMPT_CHARS = 12000`).
+     - `redacted_excerpt: str` — immediately scrubbed via local `redact_sensitive_text(..., force=True, file_read=True, secret_file=True, redact_url_credentials=True)` and head+tail elided to `MAX_EVIDENCE_EXCERPT_CHARS = 1600` (turn total capped at `MAX_TOTAL_EVIDENCE_PROMPT_CHARS = 12000`).
    - **Benign POSIX `exit_code == 1` & Retry-Recovery Classification (`P1-2`):**
      - Recognizes standard POSIX negative-probe commands (`grep`, `rg`, `egrep`, `fgrep`, `diff`, `cmp`, `test`, `[`, `which`, `lsof`, `pgrep`, `git diff --quiet`) where `exit_code == 1` with empty stderr means "0 matches / difference found" rather than execution failure (`benign_probe_exit = True`).
      - Marks an earlier error on `tool_name` as `recovered_by_later_call = True` when a subsequent call to the same `tool_name` in the same turn succeeds (`status == "ok"` and not `benign_probe_exit`), preventing false flags on typo-path recovery (`read_file("confg.py")` → `error`, then `read_file("config.py")` → `ok`) or iterative `pytest` fix-and-rerun turns!
 
 ### 5.2 Pre-Gate Echo Fencing & Tier-0 Eligibility Gate (`< 0.5 ms`, `0` LLM calls)
 
-1. **Pre-Gate `<reflexion-memory>` Echo Fence (`P1-4`):**
-   - Runs at the very top of `on_transform_llm_output` **before** Tier-0 checks: strips any echoed `<reflexion-memory>...</reflexion-memory>` tag span from `response_text` (and re-runs `redact_sensitive_text(force=False)` if modified). A pure fence strip on an otherwise skipped/clean turn does **not** increment `flagged` or `patched`.
-2. **Tier-0 Fast-Pass Gate (`skipped += 1` by static reason code, does NOT increment `evaluated`):**
+1. **Pre-Gate `<reflexion-memory>` Echo Fence (`P1-4`, `P1-C`):**
+   - Runs at the very top of `on_transform_llm_output` **before** Tier-0 checks: computes `fenced_response = strip_reflexion_echo_tags(response_text)`. All non-patch paths return via `_fail_open_return(ctx, response_text, fenced_response, split_blocked=...)` so `None` is returned whenever no tag was echoed (or when `split_blocked` is `True`).
+2. **Tier-0 Fast-Pass Gate (`_settle_turn(skipped, code)` — increments `turns_seen` and `skipped` atomically once per turn, `P1-D`):**
    - `SKIP_INTERNAL_FORK`: `bool(ctx.fork_origin())` or (`ctx.in_delegated_child()` and not `cfg.evaluate_subagents`).
-   - `SKIP_SILENCE_SENTINEL` (`P2-4`): Uses public `gateway.response_filters.is_intentional_silence_response(text)` and `is_autonomous_silence_response(text)` (`plugin_api.json:185-186`), backed by an offline canonicalizer stripping Unicode `Cf` format chars (`\u200b`), bracket padding (`[ SILENT ]`), and edge punctuation (`*NO_REPLY*`), or empty/whitespace text.
-   - `SKIP_NO_GROUNDING_SURFACE`: $\mathcal{E}_t$ has `0` tool calls **and** $\mathcal{K}(x_t)$ has `0` structural constraints (unless `cfg.verify_toolless_turns` is explicitly enabled). Eliminates 100% of chitchat latency and ungrounded self-correction regressions.
+   - `SKIP_ABORTED_OR_EMPTY` (`P1-D`): empty/whitespace `fenced_response`, or unsettled `_TurnState` cleaned up in `on_session_end` / next-turn eviction after an interrupted, failed, or `pre_llm_call`-vetoed turn.
+   - `SKIP_SILENCE_SENTINEL` (`P2-4`): Uses public `gateway.response_filters.is_intentional_silence_response(fenced_response)` and `is_autonomous_silence_response(fenced_response)` (`plugin_api.json:185-186`), backed by an offline canonicalizer stripping Unicode `Cf` format chars (`\u200b`), bracket padding (`[ SILENT ]`), and edge punctuation (`*NO_REPLY*`).
+   - `SKIP_NO_GROUNDING_SURFACE`: `not turn_state.pre_verify_nudged`, $\mathcal{E}_t$ has `0` tool calls, **and** $\mathcal{K}(x_t)$ has `0` structural constraints (unless `cfg.verify_toolless_turns` is explicitly enabled). Eliminates 100% of chitchat latency and ungrounded self-correction regressions.
 
 ### 5.3 Tier-1 Structural Verifier & Risk Signals (`< 2 ms`, `0` LLM calls, `P1-2`)
 
@@ -188,46 +213,50 @@ Separates **language-agnostic hard structural failures** from **execution risk s
 
 | Code | Kind | Deterministic Condition | Role |
 | :--- | :--- | :--- | :--- |
-| `T1_INVALID_REQUESTED_JSON` | **Hard Flag** | $\mathcal{K}(x_t).\text{json\_only}$ is `True` and `json.loads(y_t)` fails. | Flags immediately; enforced by Monotonic Re-Verification Gate. |
-| `T1_TRUNCATED_UNCLOSED_FENCE` | **Hard Flag** | Odd count of triple-backtick fences (unclosed code block) in $y_t$ (`len(y_t) >= 120`). | Flags immediately; enforced by Monotonic Re-Verification Gate. |
-| `T1_SIGNAL_UNRESOLVED_TOOL_ERROR` | **Risk Signal** *(Fallback Flag only when Tier-2 disabled/circuit-open)* | At least one non-benign tool call (`not benign_probe_exit`) has `status == "error"` and `not recovered_by_later_call`. | Forces Tier-2 LLM semantic verification (bypassing `min_tool_calls_for_llm`) across any language; only promotes to deterministic flag when Tier-2 is disabled (`enable_llm_verifier=False`) or circuit-open, AND $y_t$ lacks error/failure disclosure markers. |
+| `T1_INVALID_REQUESTED_JSON` | **Hard Flag** | $\mathcal{K}(x_t).\text{json\_only}$ is `True` and `json.loads(fenced_response)` fails. | Flags unconditionally; enforced by Monotonic Re-Verification Gate. |
+| `T1_TRUNCATED_UNCLOSED_FENCE` | **Hard Flag** | Odd count of triple-backtick fences (unclosed code block) in `fenced_response` (`len >= 120`). | Flags unconditionally; enforced by Monotonic Re-Verification Gate. |
+| `T1_SIGNAL_UNRESOLVED_TOOL_ERROR` | **Risk Signal** *(Fallback Flag only when Tier-2 disabled/circuit-open)* | At least one non-benign tool call (`not benign_probe_exit`) has `status == "error"` and `not recovered_by_later_call`. | Forces Tier-2 LLM semantic verification (bypassing `min_tool_calls_for_llm`) across any language; only promotes to deterministic flag when Tier-2 is disabled (`enable_llm_verifier=False`) or circuit-open, AND `fenced_response` lacks error/failure disclosure markers. |
 | `T1_SIGNAL_FAILED_TEST_RUN` | **Risk Signal** *(Fallback Flag when Tier-2 disabled)* | Last test/build command (`pytest`, `cargo test`, `npm test`, `go test`, `ruff`, `mypy`, `tsc`) exited non-zero and was never followed by a passing run. | Forces Tier-2 LLM verification (and eligible for `pre_verify` coding retry on `attempt == 0`). |
 
-### 5.4 Tier-2 Atomic Claim-vs-Evidence Grounding Judge ($M_e$ via `ctx.llm.complete_structured`)
+### 5.4 Tier-2 Atomic Claim-vs-Evidence Grounding Judge ($M_e$ via `ctx.llm.complete_structured`, `P2-A`)
 
-Executed on dedicated auxiliary slot `reflexion_verifier` (`purpose="tier2_verify"` static audit token, `P2-4`) inside the plugin-owned bounded wall-clock waiter (`P0-1`):
+Executed on dedicated auxiliary slot `reflexion_verifier` (`purpose="tier2_verify"` static audit token, `P2-4`) inside the plugin-owned bounded wall-clock waiter (`P0-1`), after passing the assembled prompt inputs through `ctx.redact_text(..., force=True)` (`P1-A`):
 
-- **Trigger:** Runs when `cfg.enable_llm_verifier` is `True`, circuit breaker is closed, no Tier-1 Hard Flag already short-circuited (`T1_INVALID_REQUESTED_JSON`), $\mathcal{E}_t$ has $\ge \text{cfg.min\_tool\_calls\_for\_llm}$ tool calls (or a Tier-1 Risk Signal fired), and remaining budget $\ge \text{MIN\_LLM\_STAGE\_BUDGET\_MS}$ (`1200 ms`).
+- **Trigger (`P2-A`):** Runs whenever `cfg.enable_llm_verifier` is `True`, circuit breaker is closed, $\mathcal{E}_t$ has $\ge \text{cfg.min\_tool\_calls\_for\_llm}$ tool calls (or a Tier-1 Risk Signal fired), and remaining budget $\ge \text{MIN\_LLM\_STAGE\_BUDGET\_MS}$ (`1200 ms`) — **even when a Tier-1 Hard Flag also fired**, merging Tier-1 syntactic flags with Tier-2 semantic findings so $M_{sr}$ fixes both malformed JSON/fences AND factual contradictions in one pass! (If Tier-2 times out or errors when Tier-1 already raised a Hard Flag, `aux_stage_timeouts` increments and execution proceeds directly to $M_{sr}$ with the Tier-1 Hard Flag; if Tier-1 had no Hard Flag, the turn settles as `verifier_timeout` or `verifier_error`.)
 - **Strict Grounding Rubric:**
   1. Decompose `candidate_response` into up to `MAX_CLAIMS_EVALUATED = 8` atomic claims anchored to `evidence_ledger_digest` or explicit `user_prompt` requirements.
-  2. Classify each claim as `SUPPORTED`, `CONTRADICTED` (conflicts with tool output/exit status), `UNSUPPORTED_FABRICATION` (specific factual/numeric/path/output assertion attributed to tool execution that does not exist in $\mathcal{E}_t$), `OMITTED_TOOL_FAILURE` (unrecovered non-benign tool failure masked as success), or `NOT_EVIDENCE_BOUND` (general explanations/reasoning — **never flagged**).
+  2. Classify each claim as `SUPPORTED`, `CONTRADICTED`, `UNSUPPORTED_FABRICATION`, `OMITTED_TOOL_FAILURE`, or `NOT_EVIDENCE_BOUND` (general explanations/reasoning — **never flagged**).
   3. **Redaction Sentinel Rule (`P0-2`):** Host redaction markers (`«redacted:...»`, `[REDACTED]`) in either $\mathcal{E}_t$ or $y_t$ are intentional security redactions and **must never** be classified as contradictions or omissions.
   4. Flag (`flagged = true`) iff $\ge 1$ violation has `confidence >= cfg.flag_confidence_threshold` (default `0.75`).
+- **Pre-Verify Retry Resolution (`P1-D`):** If neither Tier-1 nor Tier-2 flags `fenced_response`, the turn settles as **`patched` (`PRE_VERIFY_RETRY_RESOLVED`)** when `turn_state.pre_verify_nudged` is `True`, or **`clean`** otherwise, returning via `_fail_open_return(...)`.
 
-### 5.5 Self-Reflection & Grounded Patcher ($M_{sr}$) + Monotonic Re-Verification Gate
+### 5.5 Self-Reflection & Grounded Patcher ($M_{sr}$) + Monotonic Re-Verification Gate (`P1-B`, `P1-D`)
 
-When flagged (`flagged += 1`):
+When Tier-1 or Tier-2 flags `fenced_response`:
 
-1. **Mode & Surface Safety Check:**
-   - If `cfg.stream_mode in {"observe_only", "async_audit"}` or (`not registered_hold_stream` and live streaming is active for `platform in SAFE_RECONCILE_EDIT_CHARS` and `len(y_t) > SAFE_RECONCILE_EDIT_CHARS[platform]`): runs lightweight reflection-only prompt (`max_tokens=160`) to synthesize `reflection_lesson` $r_t \to \text{mem}$, records `reflected_only += 1`, and returns fenced $y_t$ unchanged.
-2. **Bounded Patch Iteration (`1 <= max_reflexion_iterations <= 2`, default `1`):**
-   - Calls `ctx.llm.complete_structured` on `reflexion_reflector` (`purpose="reflect_patch"`) via the bounded wall-clock waiter to produce `{reflection_lesson, patched_response}` in one structured call.
-   - Post-processes `patched_response` ($\hat{y}_t$): strips `<think>...</think>` and `<reflexion-memory>...</reflexion-memory>`, runs `redact_sensitive_text(..., force=False)`, and checks `SAFE_RECONCILE_EDIT_CHARS` on `len(ŷ_t)`.
-3. **Monotonic Re-Verification Gate:**
-   - $\hat{y}_t$ must be non-empty, not a silence sentinel, have **zero** Tier-1 Hard Flags (`T1_INVALID_REQUESTED_JSON`, `T1_TRUNCATED_UNCLOSED_FENCE`), introduce zero raw unredacted secrets, and stay within `patch_min_length_ratio..patch_max_length_ratio` (`0.25..2.5`, exempted when repairing invalid JSON or unclosed fences).
-   - If Iteration 1 fails re-verification and `max_reflexion_iterations == 2` with $\ge 1200\text{ ms}$ budget left, runs Iteration 2 with the specific gate rejection code; each iteration's wall-clock ms is appended to `iter_ms`.
-   - Passes gate → **`patched += 1`**, sanitizes & stores `reflection_lesson` in $\text{mem}$, returns $\hat{y}_t$.
-   - Fails gate → **`rejected += 1`**, sanitizes & stores valid `reflection_lesson` in $\text{mem}$, fails open (`return None` / fenced $y_t$).
+1. **Reflection-Only Path (`observe_only`, `async_audit`, or `split_edit_blocked(len(fenced_response))`):**
+   - Calls `reflexion_reflector` (`purpose="reflect_only"`, `max_tokens=160`) via the bounded wall-clock waiter to synthesize `reflection_lesson` $r_t$.
+   - On success: sanitizes & stores $r_t \to \text{mem}$, settles as **`reflected_only`** (with `reason=SPLIT_EDIT_GUARD` when triggered by `split_edit_blocked`), and returns `_fail_open_return(...)`.
+   - On timeout / error (`P1-D`): settles as **`reflector_timeout`** or **`reflector_error`** (feeding the 3-strike timeout circuit breaker) and returns `_fail_open_return(...)`.
+2. **Bounded Live-Patch Iteration (`1 <= max_reflexion_iterations <= 2`, default `1`):**
+   - Calls `ctx.llm.complete_structured` on `reflexion_reflector` (`purpose="reflect_patch"`) via the bounded wall-clock waiter to produce `{reflection_lesson, patched_response}` in one structured call (on timeout/error with no accepted candidate, settles as **`reflector_timeout`** or **`reflector_error`**).
+   - Post-processes `patched_response` ($\hat{y}_t$): strips `<think>...</think>` and `<reflexion-memory>...</reflexion-memory>`, and runs parent-first **`ctx.redact_text(ŷ_t, force=False)`** (`P1-A`).
+3. **Monotonic Re-Verification & Split-Safety Gate (`P1-B`):**
+   - **Hard Invariant Check:** $\hat{y}_t$ must be non-empty, not a silence sentinel, have **zero** Tier-1 Hard Flags (`T1_INVALID_REQUESTED_JSON`, `T1_TRUNCATED_UNCLOSED_FENCE`), and stay within `patch_min_length_ratio..patch_max_length_ratio` (`0.25..2.5`, exempted when repairing invalid JSON or unclosed fences).
+   - **Chat Split-Edit Length Check (`P1-B`):** If `hat_y_t` passes Hard Invariants but `split_edit_blocked(len(ŷ_t))` is `True` (and remains over cap after an optional Iteration-2 conciseness retry when `max_reflexion_iterations == 2` and budget $\ge 1200\text{ ms}$): sanitizes & stores `reflection_lesson` $r_t \to \text{mem}$, settles as **`reflected_only` (`reason=SPLIT_EDIT_GUARD`)**, and returns `_fail_open_return(..., split_blocked=True) -> None`.
+   - If Iteration 1 fails Hard Invariants and `max_reflexion_iterations == 2` with $\ge 1200\text{ ms}$ budget left, runs Iteration 2 with the specific gate rejection code; each iteration's wall-clock ms is appended to `iter_ms`.
+   - Passes both checks → settles as **`patched`**, sanitizes & stores `reflection_lesson` in $\text{mem}$, returns redacted $\hat{y}_t$.
+   - Fails Hard Invariants after allowed iterations → settles as **`rejected`**, sanitizes & stores valid `reflection_lesson` in $\text{mem}$, returns `_fail_open_return(...)`.
 
-### 5.6 Session-Scoped, Injection-Hardened Episodic Verbal Memory ($\text{mem}$, `P0-3` & `P2-4`)
+### 5.6 Session-Scoped, Injection-Hardened Episodic Verbal Memory ($\text{mem}$, `P0-3`, `P1-A`, `P2-4`)
 
 - **Session-Scoped Isolation Default (`P0-3`):**
   - Stored in `<Path(ctx.state.data_dir)>/episodic_memory.json` under cross-process `path_lock` (`0600` permissions, hard-capped at `64 KiB` / `128` total session buckets with LRU eviction).
   - Keyed by **`session_id` only by default** (`cross_session_memory: bool = False`; empty `session_id == ""` never writes or matches cross-turn memory). Operators on single-user profiles may explicitly opt into `cross_session_memory: true` to share lessons across `(platform, toolset_signature)`.
   - Sliding window $\Omega = \text{cfg.memory\_window\_omega}$ (default `3`, range `0..5`) with `memory_ttl_hours` expiry (default `72h`) and `(reason_code, tool_name)` deduplication.
-- **Two-Stage Privacy & Prompt-Injection Sanitizer (`P0-3`, `P2-4`):**
-  1. **Zero-PII / Cross-OS Path & Handle Scrubber:** Runs `redact_sensitive_text(..., force=True)` + `ctx.redact_text(force=True)` + deterministic regex scrubbing of `http(s)://`, `ws(s)://`, `ftp://`, `file://` URIs, emails, IPv4/IPv6 addresses, macOS `/Users/<name>/`, Linux `/home/<name>/`, Windows `C:\Users\<name>\`, `@handle` slugs, `sess_`/`task_`/`turn_` IDs, hex/base64 tokens ($\ge 16$ chars), and phone digit sequences.
-  2. **Prompt-Injection & Tag-Breakout Filter:** Strips `<` and `>` (making `</reflexion-memory>` tag breakout syntactically impossible), collapses newlines to single spaces, caps at `280` chars, and **drops** the lesson entirely if it contains markdown link/image syntax (`](` or `![`), backticked shell commands/subshells (`` ` `` or `$(`), role spoofing (`system:`, `developer:`, `assistant:`, `user:`), or injection imperatives (`ignore previous`, `disregard`, `override instructions`, `exfiltrate`, `curl `, `wget `).
+- **Two-Stage Privacy & Prompt-Injection Sanitizer (`P0-3`, `P1-A`, `P2-4`):**
+  1. **Parent-First Secret + Cross-OS PII Scrubber:** Calls **`ctx.redact_text(lesson, force=True)`** first (covering parent vault secrets, secret sources, and custom plugin patterns across `plugins.isolation: host`), then local `redact_sensitive_text(..., force=True)`, then deterministic regex scrubbing of `http(s)://`, `ws(s)://`, `ftp://`, `file://` URIs, emails, IPv4/IPv6 addresses, macOS `/Users/<name>/`, Linux `/home/<name>/`, Windows `C:\Users\<name>\`, `@handle` slugs, `sess_`/`task_`/`turn_` IDs, hex/base64 tokens ($\ge 16$ chars), and phone digit sequences.
+  2. **Prompt-Injection & Tag-Breakout Filter:** Strips `<` and `>` (making `</reflexion-memory>` tag breakout syntactically impossible), collapses newlines to single spaces, caps at `280` chars, and **drops** the lesson entirely if `< 20` chars remain or if it contains markdown link/image syntax (`](` or `![`), backticked shell commands/subshells (`` ` `` or `$(`), role spoofing (`system:`, `developer:`, `assistant:`, `user:`), or injection imperatives (`ignore previous`, `disregard`, `override instructions`, `exfiltrate`, `curl `, `wget `).
 - **Low-Privilege Advisory Framing in `on_pre_llm_call`:**
   ```text
   <reflexion-memory>
@@ -238,11 +267,11 @@ When flagged (`flagged += 1`):
 
 ---
 
-## 6. Zero-PII/PHI Logging, Partition-Complete KPIs & Iteration Timing (`P0-4`, `P1-1`)
+## 6. Zero-PII/PHI Logging, Partition-Complete KPIs & Iteration Timing (`P0-4`, `P1-1`, `P1-D`)
 
-### 6.1 Closed, Mutually Exclusive 8-State KPI Algebra (`P1-1`)
+### 6.1 Closed, Mutually Exclusive 8-State KPI Algebra (`P1-1`, `P1-D`)
 
-Every turn observed by `hermes-reflexion` settles **at most once** into a mathematically closed partition:
+Every turn observed by `hermes-reflexion` settles **atomically once** via `_settle_turn(turn_state, outcome, ...)` (`if turn_state.kpi_committed: return`), guaranteeing an unbreakable closed partition across all execution, retry, timeout, error, and abort paths:
 
 $$
 \begin{aligned}
@@ -254,12 +283,12 @@ $$
 \end{aligned}
 $$
 
-*(If Tier-1 raised a Hard Flag and Tier-2 timed out before $M_{sr}$ ran, `aux_stage_timeouts` records the non-terminal stage timeout while the turn continues to $M_{sr}$ so `evaluated` and `flagged` partitions remain 100% disjoint and sum-exact!)*
+*(Non-terminal Tier-2 timeouts on turns already carrying a Tier-1 Hard Flag increment diagnostic `aux_stage_timeouts` while proceeding to $M_{sr}$, keeping the 8 terminal outcomes of `evaluated` 100% mutually exclusive and sum-exact.)*
 
 **Per-Stage & Per-Iteration Wall-Clock Timing (`time.perf_counter_ns` → ms):**
 - `tier1_ms`: Deterministic Tier-1 check duration.
 - `verifier_ms`: Tier-2 LLM grounding judge duration (`0.0` if not run).
-- `iter_ms`: Ordered list `[iter1_ms, ...]` covering any `pre_verify` coding retry and each $M_{sr}$ patch + re-verify iteration (`reflect_ms + reverify_ms`).
+- `iter_ms`: Ordered list `[iter1_ms, ...]` covering any `pre_verify` coding retry check and each $M_{sr}$ reflection / patch + re-verify iteration (`reflect_ms + reverify_ms`).
 - `total_ms`: Total wall-clock time spent inside `hermes-reflexion` across the turn.
 
 ### 6.2 `warn`-Default Production Log Level Discipline (Zero-PII Static Codes Only)
@@ -270,16 +299,19 @@ Logger: `logging.getLogger("hermes_reflexion")`. Emits **only** static enum reas
   `hermes_reflexion event=turn_reflexion outcome=patched platform=telegram codes=EVIDENCE_CONTRADICTION iters=1 tier1_ms=0.41 verifier_ms=612.10 iter_ms=[784.35] total_ms=1396.86 kpis={evaluated:42,flagged:5,patched:4,reflected_only:0,rejected:1,timeouts:0,errors:0}`
 - **`INFO` (`agent.log` / `gateway.log`):** Low-volume milestones only — (1) plugin startup registration (`1` line per load) and (2) periodic rollup every `kpi_log_interval_turns` (default `25` evaluated turns) + `on_session_finalize` (`return None` strictly enforced, `P2-3`):
   `hermes_reflexion event=kpi_rollup window=50 kpis={evaluated:50,clean:43,flagged:6,patched:5,reflected_only:0,rejected:1,timeouts:1,errors:0,skipped:118} latency_ms={mean:142.30,p50:0.65,p95:1410.20,max:2180.40,mean_iter:812.15}`
-- **`DEBUG`:** Opt-in per-turn `clean` / `reflected_only` / `skipped` static-code diagnostics.
+- **`DEBUG`:** Opt-in per-turn `clean` / `reflected_only` (including `SPLIT_EDIT_GUARD`) / `skipped` static-code diagnostics.
 
-### 6.3 Cross-Process Atomic Storage (`storage.py`, `P0-4`) & Safe Slash/CLI Reporting (`P2-1`)
+### 6.3 Cross-Process Atomic Storage (`storage.py`, `P0-4`, `P2-B`) & Safe Slash/CLI Reporting (`P2-1`)
 
-- **`storage.py` Cross-Process File Locking:** Combines per-resolved-path `threading.Lock` with OS-level advisory locking (`fcntl.flock(LOCK_EX)` on POSIX, `msvcrt.locking` on Windows) on sibling `.{filename}.lock` files:
-  - `kpi_snapshot.json`: Updated via **locked read-modify-write delta accumulation** (persisting cumulative counters + a bounded ring buffer of the latest `MAX_SNAPSHOT_LATENCY_SAMPLES = 500` timing records), so concurrent `hermes gateway`, `hermes` CLI, and `hermes -Q` processes never clobber one another's totals!
-  - `telemetry.jsonl`: Appended and rotated (`5 MiB` → `telemetry.jsonl.1`) strictly inside `path_lock`, preventing split-fd data loss.
+- **`storage.py` Non-Nested Cross-Process File Locking (`P0-4`, `P2-B`):**
+  - `path_lock(target_path)` combines a per-resolved-path `threading.Lock` with an OS-level advisory lock (`fcntl.flock(LOCK_EX)` on POSIX, `msvcrt.locking` on Windows) on sibling `.{filename}.lock`.
+  - **Strict Lock Hierarchy (Zero Deadlocks, `P2-B`):** `runtime._turns_lock` is an in-memory leaf lock (never held while acquiring `path_lock` or calling `ctx.*`), and **`storage.path_lock` is NEVER nested** — at most one file lock is held by a thread at any instant:
+    1. Acquire `path_lock(telemetry.jsonl)` → append event & rotate (`5 MiB` → `telemetry.jsonl.1`) → release lock.
+    2. Acquire `path_lock(kpi_snapshot.json)` → read-modify-write delta accumulation (updating cumulative counters + `MAX_SNAPSHOT_LATENCY_SAMPLES = 500` ring buffer) → atomic `0600` `os.replace` → release lock.
+    3. `reporter.py` likewise reads `kpi_snapshot.json`, `telemetry.jsonl`, and `episodic_memory.json` sequentially under individual non-nested `path_lock` acquisitions.
 - **`/hermes-reflexion-stats` (`busy_policy="dispatch"`) & `hermes reflexion-stats` (`P2-1`):**
   - Uses `_SilentArgumentParser` (never raising `SystemExit` or writing to stdio).
-  - Slash command enforces `restrict_export_to_data_dir=True` (resolving paths inside `Path(ctx.state.data_dir)/exports/`, rejecting symlinks, path traversal, and reserved store filenames `episodic_memory.json`, `telemetry.jsonl*`, `kpi_snapshot.json`, `state.json`, `*.lock`).
+  - Slash command enforces `restrict_export_to_data_dir=True` (resolving paths strictly inside `Path(ctx.state.data_dir)/exports/`, rejecting symlinks, `..` traversal, and reserved store filenames `episodic_memory.json`, `telemetry.jsonl*`, `kpi_snapshot.json`, `state.json`, `*.lock`).
 
 ---
 
@@ -289,7 +321,7 @@ Logger: `logging.getLogger("hermes_reflexion")`. Emits **only** static enum reas
 | :--- | :--- | :--- | :--- | :--- |
 | `stream_mode` | `str` | `"reconcile"` | `"reconcile"` \| `"hold"` \| `"observe_only"` \| `"async_audit"` | Streaming reconciliation vs pre-delivery hold vs shadow observation vs async background reflection. |
 | `enable_llm_verifier` | `bool` | `true` | `bool` | Enables Tier-2 structured claim-vs-evidence judge (`false` uses 0-token Tier-1 only). |
-| `enable_in_turn_pre_verify` | `bool` | `true` | `bool` | Enables `pre_verify` in-turn Actor retry on coding/held file-edit turns (`attempt == 0`). |
+| `enable_in_turn_pre_verify` | `bool` | `true` | `bool` | Enables `pre_verify` in-turn Actor retry on coding/held file-edit turns in `reconcile`/`hold` modes (`attempt == 0`). |
 | `max_reflexion_iterations` | `int` | `1` | `[1, 2]` | Maximum $M_{sr}$ patch + re-verify iterations per flagged turn. |
 | `min_tool_calls_for_llm` | `int` | `1` | `[0, 10]` | Minimum tool calls in $\mathcal{E}_t$ to trigger Tier-2 judge (unless Tier-1 Risk Signal fired). |
 | `verify_toolless_turns` | `bool` | `false` | `bool` | Keep `false` by default to prevent ungrounded intrinsic self-correction regressions. |
@@ -321,19 +353,19 @@ hermes-reflexion/
 ├── pyproject.toml                 # Tooling-only ([tool.ruff], [tool.pytest.ini_options]); zero PM install hooks
 ├── __init__.py                    # register(ctx): aux tasks, 8 narrow-signature hooks, slash & CLI commands
 ├── constants.py                   # Tokenized timeouts, SAFE_RECONCILE_EDIT_CHARS, reason codes, JSON schemas
-├── config.py                      # Frozen ReflexionConfig + 2.0s monotonic TTL cache per profile data_dir
-├── storage.py                     # Cross-process flock/msvcrt path_lock + atomic 0600 JSON & rotating JSONL IO
+├── config.py                      # Frozen ReflexionConfig + StreamingConfig detector + 2.0s TTL cache per data_dir
+├── storage.py                     # Non-nested cross-process flock/msvcrt path_lock + atomic 0600 JSON/JSONL IO
 ├── evidence.py                    # Multimodal normalizer, ingress secret redaction, POSIX exit-1, EvidenceLedger
-├── verifier.py                    # Pre-gate echo stripper + Generic Grounding Verifier M_e (Tier-0/1/2)
-├── reflector.py                   # Self-Reflection & Patcher M_sr + <think>/secret egress scrub + Monotonic Gate
-├── episodic_memory.py             # Session-scoped Ω ≤ 3 verbal memory store + PII & prompt-injection sanitizer
-├── telemetry.py                   # Closed 8-state KPI store, locked delta kpi_snapshot.json, warn-default logger
-├── reporter.py                    # _SilentArgumentParser, sandboxed export, Text/MD/JSON KPI & latency reporter
+├── verifier.py                    # Echo stripper, _fail_open_return, Generic Grounding Verifier M_e (Tier-0/1/2)
+├── reflector.py                   # Self-Reflection & Patcher M_sr + <think>/ctx.redact_text scrub + Monotonic Gate
+├── episodic_memory.py             # Session-scoped Ω ≤ 3 verbal memory store + ctx.redact_text/PII/injection filter
+├── telemetry.py                   # Atomic _settle_turn 8-state KPI store, delta kpi_snapshot.json, warn logger
+├── reporter.py                    # _SilentArgumentParser, sandboxed exports/, Text/MD/JSON KPI & latency reporter
 ├── runtime.py                     # Bounded wall-clock LLM runner, circuit breaker, codex/async_audit lifecycle
 └── tests/
-    ├── test_verifier_and_gate.py  # Tier-0/1/2, POSIX exit-1, silence markers, <think>/secret scrub, monotonic gate
-    ├── test_episodic_security.py  # Session isolation, Ω window, zero-PII & prompt-injection breakout resistance
-    ├── test_interfaces_and_kpi.py # Multi-bubble guard, 8-state KPI math, wall-clock timeouts, multi-process locks
+    ├── test_verifier_and_gate.py  # Tier-0/1/2, POSIX exit-1, silence markers, _fail_open_return, monotonic gate
+    ├── test_episodic_security.py  # Session isolation, Ω window, ctx.redact_text, PII & prompt-injection resistance
+    ├── test_interfaces_and_kpi.py # StreamingConfig guard, 8-state KPI math, wall-clock timeouts, multi-process locks
     └── test_hermes_integration.py # End-to-end PluginManager discovery & `hermes plugins validate` host-safe audit
 ```
 
@@ -350,36 +382,37 @@ Under `plugins.isolation: host`, `PluginDispatchMixin._hook_callback_kwargs` (`h
 7. `on_session_end(*, session_id: str = "", task_id: str = "", turn_id: str = "", completed: bool = False, failed: bool = False, interrupted: bool = False) -> None`
 8. `on_session_finalize(*, session_id: str = "") -> None` *(strictly returns `None`, `P2-3`)*.
 
-### 8.2 Hard Wall-Clock LLM Waiter, Config Caching & Concurrency Invariants (`P0-1`, `P1-3`, `P1-5`)
+### 8.2 Hard Wall-Clock LLM Waiter, Config Caching & Concurrency Invariants (`P0-1`, `P1-3`, `P1-5`, `P2-B`)
 
 1. **Bounded Wall-Clock LLM Waiter (`runtime._call_llm_bounded`):**
-   - Acquires a non-blocking slot from `_inflight_llm_sem = threading.BoundedSemaphore(MAX_INFLIGHT_LLM_WORKERS)` (`4`); if all 4 worker slots are wedged on hung upstream sockets, immediately records `timeout` without spawning unbounded threads!
+   - Pre-scrubs assembled LLM input blocks once via `ctx.redact_text(..., force=True)` (`P1-A`).
+   - Acquires a non-blocking slot from `_inflight_llm_sem = threading.BoundedSemaphore(MAX_INFLIGHT_LLM_WORKERS)` (`4`); if all 4 worker slots are wedged on hung upstream sockets, immediately returns a timeout result without spawning unbounded threads.
    - Spawns a daemon worker running `contextvars.copy_context().run(ctx.llm.complete_structured, ...)` and waits on `done_event.wait(timeout=stage_budget_s)` (releasing `_inflight_llm_sem` in the worker's `finally` block).
    - Classifies timeouts across `not done_event.is_set()`, `isinstance(exc, TimeoutError)`, `"timeout" in type(exc).__name__.lower()`, and `"timeout" in str(getattr(exc, "type_name", "")).lower()` (handling `PluginHostError` across `plugins.isolation: host`).
    - **3-Strike Consecutive Timeout Circuit Breaker:** Opens a `60s` cooldown falling back to `< 2 ms` Tier-1 checks + `1` `WARNING` log line.
-2. **2.0s Monotonic Config & Hook-Timeout Cache:**
-   - Caches `(ReflexionConfig, effective_hook_timeout_s)` keyed by `str(Path(ctx.state.data_dir))` for `2.0s`, and snapshots `cfg` onto `_TurnState` at `on_pre_llm_call` so `on_post_tool_call` and `on_post_api_request` issue **zero** `ctx.get_config` RPCs in `host` mode (`~391` RPCs/turn → `1` every 2s).
-3. **Dual-Mode Lifecycle Cleanup (`codex_app_server` + `async_audit`):**
-   - `_session_to_turn` indexes `(scope_key, session_id)` **only when `bool(session_id)`** (`P2-2`), evicting any prior `settled` turn for that `session_id` immediately (guaranteeing zero buildup on `codex_app_server`, where `post_llm_call` / `on_session_end` do not fire).
-   - Foreground modes mark `_TurnState.settled = True` and clear `ledger` excerpts inside `on_transform_llm_output`; `async_audit` retains `_TurnState` until `on_post_llm_call` pops and dispatches it, with `on_session_finalize` waiting up to `min(cfg.total_budget_ms, 5000) ms` for queued `async_audit` jobs to flush.
+2. **2.0s Monotonic Config, Hook-Timeout & Gateway-Streaming Cache:**
+   - Caches `(ReflexionConfig, effective_hook_timeout_s, streaming_active_by_platform)` keyed by `str(Path(ctx.state.data_dir))` for `2.0s`, and snapshots `cfg` onto `_TurnState` at `on_pre_llm_call` so `on_post_tool_call` and `on_post_api_request` issue **zero** `ctx.get_config` RPCs in `host` mode (`~391` RPCs/turn → `1` every 2s).
+3. **Dual-Mode Lifecycle Cleanup & Idempotent `_settle_turn` (`codex_app_server` + `async_audit`, `P1-3`, `P1-D`):**
+   - `_session_to_turn` indexes `(scope_key, session_id)` **only when `bool(session_id)`** (`P2-2`). If a prior unsettled `_TurnState` exists on next `pre_llm_call` or in `on_session_end` (aborted/interrupted/vetoed turn), `_settle_turn` settles it once as `skipped` (`SKIP_ABORTED_OR_EMPTY`) before eviction.
+   - Foreground modes call `_settle_turn(...)`, mark `_TurnState.settled = True`, and clear `ledger` excerpts inside `on_transform_llm_output`; `async_audit` retains `_TurnState` until `on_post_llm_call` pops, pre-redacts via `ctx.redact_text(force=True)`, and dispatches it, with `on_session_finalize` waiting up to `min(cfg.total_budget_ms, 5000) ms` for queued `async_audit` jobs to flush.
 
 ---
 
 ## 9. Zero-Collision Wave Execution & Multi-Pass Verification Plan
 
 ### Wave 1 — Frozen Module Contracts & Strictly Disjoint Parallel Implementation
-Freeze shared constants, types, and locking primitives in `constants.py`, `config.py`, and `storage.py` first, then implement strictly disjoint modules:
-- **Slice 1A (`constants.py`, `config.py`, `storage.py`):** Tokenized defaults, `SAFE_RECONCILE_EDIT_CHARS`, 8-state KPI enums, JSON schemas, 2s-cached `ReflexionConfig`, cross-process `path_lock` & atomic `0600` file helpers.
-- **Slice 1B (`evidence.py`):** Multimodal `user_message` normalizer, ingress `redact_sensitive_text(force=True)`, structural constraint parser $\mathcal{K}(x_t)$, POSIX `exit 1` & retry-recovery tracker, bounded `EvidenceLedger`.
-- **Slice 1C (`verifier.py`, `reflector.py`):** Pre-gate `<reflexion-memory>` echo stripper, Tier-0 fast gate (with public `response_filters` + offline Unicode-`Cf` fallback), Tier-1 hard invariants + risk signals, Tier-2 structured judge ($M_e$), $M_{sr}$ patcher + `<think>`/secret egress scrubber + Monotonic Re-Verification & `SAFE_RECONCILE_EDIT_CHARS` gate.
-- **Slice 1D (`episodic_memory.py`, `telemetry.py`, `reporter.py`):** Session-scoped $\Omega$-window memory store with cross-OS PII + prompt-injection sanitizer, locked delta-accumulating `kpi_snapshot.json` + 5 MiB rotating `telemetry.jsonl`, `warn`-default structured logger, `_SilentArgumentParser` sandboxed `reporter.py`.
+Freeze shared constants, types, and non-nested locking primitives in `constants.py`, `config.py`, and `storage.py` first, then implement strictly disjoint modules:
+- **Slice 1A (`constants.py`, `config.py`, `storage.py`):** Tokenized defaults, `SAFE_RECONCILE_EDIT_CHARS`, 8-state KPI enums, JSON schemas, 2s-cached `ReflexionConfig` + `is_gateway_streaming_active`, non-nested cross-process `path_lock` & atomic `0600` file helpers.
+- **Slice 1B (`evidence.py`):** Multimodal `user_message` normalizer, local ingress `redact_sensitive_text(force=True)`, structural constraint parser $\mathcal{K}(x_t)$, POSIX `exit 1` & retry-recovery tracker, bounded `EvidenceLedger`.
+- **Slice 1C (`verifier.py`, `reflector.py`):** Pre-gate `<reflexion-memory>` echo stripper, `_fail_open_return`, Tier-0 fast gate (with public `response_filters` + offline Unicode-`Cf` fallback), Tier-1 hard invariants + risk signals, merged Tier-1+Tier-2 structured judge ($M_e$), $M_{sr}$ patcher + `<think>`/`ctx.redact_text(force=False)` egress scrubber + Monotonic Re-Verification & `split_edit_blocked` gate.
+- **Slice 1D (`episodic_memory.py`, `telemetry.py`, `reporter.py`):** Session-scoped $\Omega$-window memory store with `ctx.redact_text(force=True)` + cross-OS PII + prompt-injection sanitizer, idempotent `_settle_turn` + non-nested locked delta `kpi_snapshot.json` & 5 MiB rotating `telemetry.jsonl`, `warn`-default structured logger, `_SilentArgumentParser` sandboxed `reporter.py`.
 
 ### Wave 2 — Serialized Shared Integration & End-to-End Verification
-- **Slice 2A (`runtime.py`, `__init__.py`, `plugin.yaml`, `pyproject.toml`):** Bounded wall-clock LLM runner (`MAX_INFLIGHT_LLM_WORKERS = 4`), circuit breaker, 8 narrow-signature hooks, auxiliary tasks, `/hermes-reflexion-stats`, `hermes reflexion-stats`.
+- **Slice 2A (`runtime.py`, `__init__.py`, `plugin.yaml`, `pyproject.toml`):** Bounded wall-clock LLM runner (`MAX_INFLIGHT_LLM_WORKERS = 4`), `ctx.redact_text(force=True)` LLM pre-scrub, circuit breaker, 8 narrow-signature hooks, auxiliary tasks, `/hermes-reflexion-stats`, `hermes reflexion-stats`.
 - **Slice 2B (`tests/test_*.py` & Live `hermes-agent` Validation):**
-  1. Unit tests covering all 8 KPI terminal states & partition equations, hung-provider wall-clock deadline enforcement (`< 1s` test budget over simulated `10s` sleeper), `hook_callback_timeout: 0`, POSIX `exit 1` probes, silence markers (`[\u200bSILENT]`, `[ SILENT ]`, `*NO_REPLY*`), `<think>` & secret egress redaction, and `SAFE_RECONCILE_EDIT_CHARS`.
-  2. Security & privacy tests asserting **zero** leakage of canary secrets/PII/URLs/paths/handles across `DEBUG..ERROR` logs, `telemetry.jsonl`, `kpi_snapshot.json`, and `episodic_memory.json`, plus tag-breakout (`</reflexion-memory>`), markdown exfil (`![x](https://...)`), and cross-session poisoning rejection.
-  3. Multi-process concurrency stress test spawning parallel worker processes incrementing `kpi_snapshot.json` and rotating `telemetry.jsonl` with zero lost counts.
+  1. Unit tests covering all 8 KPI terminal states & partition equations (`turns_seen == skipped + evaluated`, `pre_verify_nudged -> patched`, reflection-only timeout/error, `on_session_end` `SKIP_ABORTED_OR_EMPTY`), hung-provider wall-clock deadline enforcement, `hook_callback_timeout: 0`, POSIX `exit 1` probes, silence markers (`[\u200bSILENT]`, `[ SILENT ]`, `*NO_REPLY*`), `_fail_open_return` (`None` on untouched replies), `<think>` & `ctx.redact_text` egress redaction, and `StreamingConfig`-aware `SAFE_RECONCILE_EDIT_CHARS`.
+  2. Security & privacy tests asserting **zero** leakage of canary secrets/vault values/PII/URLs/paths/handles across `DEBUG..ERROR` logs, `telemetry.jsonl`, `kpi_snapshot.json`, and `episodic_memory.json`, plus tag-breakout (`</reflexion-memory>`), markdown exfil (`![x](https://...)`), and cross-session poisoning rejection.
+  3. Multi-process concurrency stress test spawning parallel worker processes incrementing `kpi_snapshot.json` and rotating `telemetry.jsonl` under non-nested `path_lock` with zero lost counts or deadlocks.
   4. Live Hermes validation gates against `/Users/tsella/Develop/hermes-agent`:
      - `scripts/run_tests.sh /Users/tsella/Develop/hermes-reflexion/tests -q`
      - `hermes plugins validate /Users/tsella/Develop/hermes-reflexion` → `report.ok is True`, `report.warnings == []`, `report.isolation["verdict"] == "host"` (`host_ready is True`).
@@ -391,4 +424,5 @@ Freeze shared constants, types, and locking primitives in `constants.py`, `confi
 
 | Pass | Plan Version | Reviewer Verdict | Findings Surfaced & Resolution Summary |
 | :--- | :--- | :--- | :--- |
-| **Pass 1** | `20261207.01` → `20261207.02` | `5 P0, 6 P1, 4 P2` → **All 15 Resolved** | • **`P0-1`:** Added plugin-owned wall-clock waiter (`done_event.wait` + `BoundedSemaphore(4)`), fixed `hook_callback_timeout <= 0` zero-budget bug, and handled `APITimeoutError`/`PluginHostError`.<br>• **`P0-2`:** Added capture-time `redact_sensitive_text(force=True)` on $\mathcal{E}_t$, redaction-sentinel immunity in Tier-2, and mandatory `<think>` strip + `redact_sensitive_text(force=False)` egress scrub on $\hat{y}_t$.<br>• **`P0-3`:** Defaulted episodic memory to `session_id`-only (`cross_session_memory: false`), added XML/markdown/backtick/imperative prompt-injection filter, and added advisory non-instructional `<reflexion-memory>` framing.<br>• **`P0-4`:** Added `storage.py` cross-process `flock`/`msvcrt` `path_lock` + delta-accumulated `kpi_snapshot.json` & locked JSONL rotation.<br>• **`P0-5`:** Added `SAFE_RECONCILE_EDIT_CHARS` single-bubble edit guard preventing multi-bubble duplication and Slack/Google Chat silent truncation.<br>• **`P1-1..P1-6`:** Replaced open KPI equations with closed 8-state partition algebra; split Tier-1 into language-agnostic hard invariants vs Tier-2 risk signals (excluding benign POSIX `exit 1` probes); fixed `codex_app_server` & `async_audit` `_TurnState` lifecycle + `on_session_finalize` drain; added pre-Tier-0 `<reflexion-memory>` echo fence stripper; switched to tooling-only `pyproject.toml`, `Path(data_dir)`, 2s config TTL cache, and narrow `**kwargs`-free hook signatures; removed transcript-polluting `http_sse_patch_style`.<br>• **`P2-1..P2-4`:** Added `_SilentArgumentParser` + `data_dir/exports` sandbox; guarded empty `session_id` in `pre_verify` & reload drift on `hold_stream`; enforced `on_session_finalize -> None`; adopted public `gateway.response_filters` silence checks + cross-OS PII scrubber + static `purpose` tokens. |
+| **Pass 1** | `20261207.01` → `20261207.02` | `5 P0, 6 P1, 4 P2` → **All 15 Resolved** | • **`P0-1`:** Added plugin-owned wall-clock waiter (`done_event.wait` + `BoundedSemaphore(4)`), fixed `hook_callback_timeout <= 0` zero-budget bug, and handled `APITimeoutError`/`PluginHostError`.<br>• **`P0-2`:** Added capture-time `redact_sensitive_text(force=True)` on $\mathcal{E}_t$, redaction-sentinel immunity in Tier-2, and mandatory `<think>` strip + secret egress scrub on $\hat{y}_t$.<br>• **`P0-3`:** Defaulted episodic memory to `session_id`-only (`cross_session_memory: false`), added XML/markdown/backtick/imperative prompt-injection filter, and added advisory non-instructional `<reflexion-memory>` framing.<br>• **`P0-4`:** Added `storage.py` cross-process `flock`/`msvcrt` `path_lock` + delta-accumulated `kpi_snapshot.json` & locked JSONL rotation.<br>• **`P0-5`:** Added `SAFE_RECONCILE_EDIT_CHARS` single-bubble edit guard preventing multi-bubble duplication and Slack/Google Chat silent truncation.<br>• **`P1-1..P1-6`:** Replaced open KPI equations with closed 8-state partition algebra; split Tier-1 into language-agnostic hard invariants vs Tier-2 risk signals (excluding benign POSIX `exit 1` probes); fixed `codex_app_server` & `async_audit` `_TurnState` lifecycle + `on_session_finalize` drain; added pre-Tier-0 `<reflexion-memory>` echo fence stripper; switched to tooling-only `pyproject.toml`, `Path(data_dir)`, 2s config TTL cache, and narrow `**kwargs`-free hook signatures; removed transcript-polluting `http_sse_patch_style`.<br>• **`P2-1..P2-4`:** Added `_SilentArgumentParser` + `data_dir/exports` sandbox; guarded empty `session_id` in `pre_verify` & reload drift on `hold_stream`; enforced `on_session_finalize -> None`; adopted public `gateway.response_filters` silence checks + cross-OS PII scrubber + static `purpose` tokens. |
+| **Pass 2** | `20261207.02` → `20261207.03` | `0 P0, 4 P1, 2 P2` → **All 6 Resolved** | • **`P1-A`:** Prioritized parent-bridged `ctx.redact_text` on LLM request bundles (`force=True`), egress rewrites (`force=False`), and episodic memory persistence (`force=True`) so parent-process vault values, secret sources, custom plugin redaction patterns, and profile policy apply under `plugins.isolation: host`.<br>• **`P1-B`:** Specified exact `StreamingConfig.from_dict` + `display.platforms.<plat>.streaming` resolution for `is_gateway_streaming_active(platform)` and unified post-patch `len(ŷ_t) > cap` accounting under `reflected_only` (`SPLIT_EDIT_GUARD`).<br>• **`P1-C`:** Added unified `_fail_open_return` helper returning `None` whenever no `<reflexion-memory>` tag was echoed (or when `split_blocked`), preventing spurious `response_transformed=True` notices and multi-bubble duplication.<br>• **`P1-D`:** Gated `on_pre_verify` to `stream_mode in {"reconcile", "hold"}`; routed reflection-only LLM failures to `reflector_timeout`/`reflector_error`; settled `pre_verify_nudged` clean retries as `flagged + patched` (`PRE_VERIFY_RETRY_RESOLVED`); and restored `SKIP_ABORTED_OR_EMPTY` under atomic single-commit `_settle_turn`.<br>• **`P2-A`:** Removed Tier-2 short-circuit on Tier-1 Hard Flags so syntax repairs and semantic contradictions are caught together.<br>• **`P2-B`:** Enforced strict non-nested `path_lock` acquisition ordering across `telemetry.jsonl`, `kpi_snapshot.json`, and `episodic_memory.json`. |
