@@ -21,6 +21,7 @@ import contextvars
 import inspect
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -39,6 +40,17 @@ try:
         CIRCUIT_BREAKER_COOLDOWN_SECONDS,
         CIRCUIT_BREAKER_STRIKE_THRESHOLD,
         CONFIG_CACHE_TTL_SECONDS,
+        ERR_LLM_BUDGET_EXHAUSTED,
+        ERR_LLM_CIRCUIT_OPEN,
+        ERR_LLM_DEADLINE_TIMEOUT,
+        ERR_LLM_EMPTY_OUTPUT,
+        ERR_LLM_JSON_INVALID,
+        ERR_LLM_JSON_TRUNCATED,
+        ERR_LLM_NON_OBJECT_JSON,
+        ERR_LLM_PROVIDER_ERROR,
+        ERR_LLM_SCHEMA_INVALID,
+        ERR_LLM_THINK_TRUNCATED,
+        ERR_LLM_UNAVAILABLE,
         LOGGER_NAME,
         MAX_INFLIGHT_LLM_WORKERS,
         MAX_INFLIGHT_TURNS,
@@ -86,6 +98,17 @@ except ImportError:
         CIRCUIT_BREAKER_COOLDOWN_SECONDS,
         CIRCUIT_BREAKER_STRIKE_THRESHOLD,
         CONFIG_CACHE_TTL_SECONDS,
+        ERR_LLM_BUDGET_EXHAUSTED,
+        ERR_LLM_CIRCUIT_OPEN,
+        ERR_LLM_DEADLINE_TIMEOUT,
+        ERR_LLM_EMPTY_OUTPUT,
+        ERR_LLM_JSON_INVALID,
+        ERR_LLM_JSON_TRUNCATED,
+        ERR_LLM_NON_OBJECT_JSON,
+        ERR_LLM_PROVIDER_ERROR,
+        ERR_LLM_SCHEMA_INVALID,
+        ERR_LLM_THINK_TRUNCATED,
+        ERR_LLM_UNAVAILABLE,
         LOGGER_NAME,
         MAX_INFLIGHT_LLM_WORKERS,
         MAX_INFLIGHT_TURNS,
@@ -142,15 +165,34 @@ ASYNC_AUDIT_MAX_WORKERS: Final[int] = 2
 ASYNC_AUDIT_MAX_PENDING: Final[int] = 32
 ASYNC_AUDIT_FINALIZE_CAP_MS: Final[int] = 5000
 MAX_CACHED_TELEMETRY_SCOPES: Final[int] = 64
+MAX_JSON_SCAN_OFFSETS: Final[int] = 32
 MIN_DIRECT_WAIT_TIMEOUT_S: Final[float] = 0.05
 CIRCUIT_OPEN_CODE: Final[str] = "LLM_TIMEOUT_CIRCUIT_OPEN"
 SKIP_ASYNC_QUEUE_SATURATED: Final[str] = "SKIP_ASYNC_QUEUE_SATURATED"
 SINGLE_QUERY_ENV_VAR: Final[str] = "HERMES_SINGLE_QUERY_SESSION"
 EPISODIC_MEMORY_FILENAME: Final[str] = "episodic_memory.json"
 _FALSY_STRINGS: Final[frozenset[str]] = frozenset({"0", "false", "no", "off"})
+_UNAVAILABLE_EXC_NAMES: Final[frozenset[str]] = frozenset({
+    "PluginLlmTrustError",
+    "AuxiliaryClientUnavailable",
+    "PluginHostUnavailable",
+    "PluginHostUnsupported",
+})
 _UNEXPECTED_KWARG_RE: Final[re.Pattern[str]] = re.compile(
     r"unexpected keyword argument\s+['\"`]([A-Za-z_][A-Za-z0-9_]*)['\"`]"
 )
+_JSON_FENCE_RE: Final[re.Pattern[str]] = re.compile(
+    r"```(?:json)?\s*(.*?)```",
+    re.DOTALL | re.IGNORECASE,
+)
+_THINK_OPEN_AT_POS_RE: Final[re.Pattern[str]] = re.compile(
+    r"<(think(?:ing)?)(?=$|[\s>/])[^>]*>?",
+    re.IGNORECASE,
+)
+_THINK_CLOSE_TAG_RE_BY_NAME: Final[dict[str, re.Pattern[str]]] = {
+    "think": re.compile(r"</think\s*>", re.IGNORECASE),
+    "thinking": re.compile(r"</thinking\s*>", re.IGNORECASE),
+}
 
 
 def call_with_supported_kwargs(
@@ -237,6 +279,16 @@ def _is_llm_timeout_exception(exc: BaseException) -> bool:
     return "timeout" in str(getattr(exc, "type_name", "")).lower()
 
 
+def _is_llm_unavailable_exception(exc: BaseException) -> bool:
+    exc_name = type(exc).__name__
+    if exc_name in _UNAVAILABLE_EXC_NAMES:
+        return True
+    remote_type = str(getattr(exc, "type_name", "") or "").strip()
+    if remote_type in _UNAVAILABLE_EXC_NAMES:
+        return True
+    return isinstance(exc, PermissionError) and str(exc).startswith("PluginLlmTrustError:")
+
+
 def _extract_llm_total_tokens(result: Any) -> int:
     usage = result.get("usage") if isinstance(result, Mapping) else getattr(result, "usage", None)
     if isinstance(usage, Mapping):
@@ -256,33 +308,260 @@ def _extract_llm_total_tokens(result: Any) -> int:
     return _safe_nonneg_int(getattr(result, "total_tokens", 0))
 
 
-def _extract_llm_parsed_and_text(result: Any) -> tuple[dict[str, Any] | None, str]:
-    if result is None:
-        return None, ""
-    if isinstance(result, Mapping):
-        raw_text = str(result.get("text") or "")
-        if "parsed" in result:
-            cand = result.get("parsed")
-            if isinstance(cand, Mapping):
-                return dict(cand), raw_text
-        else:
-            return dict(result), raw_text
-    else:
-        raw_text = str(getattr(result, "text", "") or "")
-        if hasattr(result, "parsed"):
-            cand = getattr(result, "parsed", None)
-            if isinstance(cand, Mapping):
-                return dict(cand), raw_text
+def _normalize_structured_payload(payload: Any, schema_name: str) -> dict[str, Any] | None:
+    """Validate and normalize a candidate structured dict against ``schema_name`` semantics."""
+    if not isinstance(payload, Mapping):
+        return None
+    d = dict(payload)
 
-    stripped = raw_text.strip()
-    if stripped.startswith("{"):
+    if schema_name == "reflexion.verifier":
+        if "flagged" not in d:
+            return None
+        raw_flagged = d.get("flagged")
+        if isinstance(raw_flagged, bool):
+            flagged = raw_flagged
+        elif isinstance(raw_flagged, str):
+            tok = raw_flagged.strip().lower()
+            if tok == "true":
+                flagged = True
+            elif tok == "false":
+                flagged = False
+            else:
+                return None
+        else:
+            return None
+
+        raw_issues = d.get("issues")
+        if raw_issues is None:
+            issues_list: list[dict[str, Any]] = []
+        elif isinstance(raw_issues, list):
+            issues_list = []
+            for item in raw_issues:
+                if not isinstance(item, Mapping):
+                    return None
+                if item.get("code") is not None and not isinstance(item.get("code"), str):
+                    return None
+                if item.get("evidence_ref") is not None and not isinstance(item.get("evidence_ref"), str):
+                    return None
+                if item.get("fix_directive") is not None and not isinstance(item.get("fix_directive"), str):
+                    return None
+                raw_conf = item.get("confidence")
+                if raw_conf is not None:
+                    if isinstance(raw_conf, bool) or not isinstance(raw_conf, (int, float, str)):
+                        return None
+                    try:
+                        conf_val = float(raw_conf)
+                    except (TypeError, ValueError):
+                        return None
+                    if not math.isfinite(conf_val):
+                        return None
+                issues_list.append(dict(item))
+        else:
+            return None
+
+        for legacy_key in ("claims", "violations", "findings"):
+            legacy_entries = d.get(legacy_key)
+            if legacy_entries is not None:
+                if not isinstance(legacy_entries, list):
+                    return None
+                for entry in legacy_entries:
+                    if not isinstance(entry, Mapping):
+                        return None
+                    if entry.get("code") is not None and not isinstance(entry.get("code"), str):
+                        return None
+                    if entry.get("verdict") is not None and not isinstance(entry.get("verdict"), str):
+                        return None
+
+        d["flagged"] = flagged
+        d["issues"] = issues_list
+        return d
+
+    if schema_name == "reflexion.reflect_patch":
+        raw_patch = d.get("patched_response")
+        if not isinstance(raw_patch, str):
+            return None
+        raw_lesson = d.get("reflection_lesson")
+        if raw_lesson is None:
+            d["reflection_lesson"] = ""
+        elif isinstance(raw_lesson, str):
+            d["reflection_lesson"] = raw_lesson
+        else:
+            return None
+        return d
+
+    if schema_name == "reflexion.reflect_only":
+        raw_lesson = d.get("reflection_lesson")
+        if not isinstance(raw_lesson, str) or not raw_lesson.strip():
+            return None
+        return d
+
+    return d
+
+
+def _strip_think_outside_json_strings(raw_text: str) -> tuple[str, bool]:
+    """Strip closed ``<think>...</think>`` blocks outside JSON strings and stop at unclosed ``<think``.
+
+    Preserves literal ``<think`` / ``</think>`` substrings inside RFC 8259 double-quoted JSON
+    string values while guaranteeing scratchpad text inside an unclosed ``<think>`` block is
+    discarded and flagged via ``has_unclosed_think = True``.
+    """
+    out: list[str] = []
+    n = len(raw_text)
+    i = 0
+    container_depth = 0
+    in_json_string = False
+    has_unclosed_think = False
+
+    while i < n:
+        ch = raw_text[i]
+        if in_json_string:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(raw_text[i + 1])
+                i += 2
+                continue
+            if ch == '"' or ch in ("\n", "\r"):
+                in_json_string = False
+            i += 1
+            continue
+
+        if ch == "<":
+            open_match = _THINK_OPEN_AT_POS_RE.match(raw_text, i)
+            if open_match is not None:
+                open_tok = open_match.group(0)
+                if open_tok.endswith("/>"):
+                    i = open_match.end()
+                    continue
+                if not open_tok.endswith(">"):
+                    has_unclosed_think = True
+                    break
+                tag_key = open_match.group(1).lower()
+                close_match = _THINK_CLOSE_TAG_RE_BY_NAME[tag_key].search(raw_text, open_match.end())
+                if close_match is None:
+                    has_unclosed_think = True
+                    break
+                if out and not out[-1].isspace():
+                    out.append("\n")
+                i = close_match.end()
+                continue
+
+        if ch in ("{", "["):
+            container_depth += 1
+        elif ch in ("}", "]") and container_depth > 0:
+            container_depth -= 1
+        elif ch == '"' and container_depth > 0:
+            in_json_string = True
+
+        out.append(ch)
+        i += 1
+
+    return "".join(out), has_unclosed_think
+
+
+def _recover_or_classify_structured_output(
+    raw_result: Any,
+    *,
+    schema_name: str,
+) -> tuple[dict[str, Any] | None, str, str | None]:
+    """Recover ``<think>``-wrapped or fenced JSON for ``schema_name``, or return a closed error code."""
+    if raw_result is None:
+        return None, "", ERR_LLM_EMPTY_OUTPUT
+
+    if isinstance(raw_result, Mapping):
+        if "parsed" not in raw_result and "text" not in raw_result:
+            norm = _normalize_structured_payload(raw_result, schema_name)
+            if norm is not None:
+                return norm, "", None
+            return None, "", ERR_LLM_NON_OBJECT_JSON
+        raw_text = str(raw_result.get("text") or "")
+        pre_parsed = raw_result.get("parsed")
+    else:
+        raw_text = str(getattr(raw_result, "text", "") or "")
+        pre_parsed = getattr(raw_result, "parsed", None)
+
+    if not raw_text.strip():
+        if pre_parsed is not None:
+            norm = _normalize_structured_payload(pre_parsed, schema_name)
+            if norm is not None:
+                return norm, raw_text, None
+            return None, raw_text, ERR_LLM_NON_OBJECT_JSON
+        return None, raw_text, ERR_LLM_EMPTY_OUTPUT
+
+    scan_target, has_unclosed_think = _strip_think_outside_json_strings(raw_text)
+    had_outer_think = has_unclosed_think or (scan_target != raw_text)
+    if pre_parsed is not None and not had_outer_think:
+        norm = _normalize_structured_payload(pre_parsed, schema_name)
+        if norm is not None:
+            return norm, raw_text, None
+
+    scan_stripped = scan_target.strip()
+    if not scan_stripped:
+        return (
+            None,
+            raw_text,
+            ERR_LLM_THINK_TRUNCATED if has_unclosed_think else ERR_LLM_EMPTY_OUTPUT,
+        )
+
+    saw_valid_json = (pre_parsed is not None) and not had_outer_think
+
+    # (a) Direct JSON parse of cleaned reply
+    try:
+        loaded = json.loads(scan_stripped)
+    except ValueError:
+        pass
+    else:
+        saw_valid_json = True
+        norm = _normalize_structured_payload(loaded, schema_name)
+        if norm is not None:
+            return norm, raw_text, None
+        if not has_unclosed_think:
+            return None, raw_text, ERR_LLM_NON_OBJECT_JSON
+
+    # (b) Fenced ```json ... ``` blocks in reverse order (preferring final conclusion block)
+    for block in reversed(_JSON_FENCE_RE.findall(scan_target)):
+        candidate = block.strip()
+        if not candidate:
+            continue
         try:
-            loaded = json.loads(stripped)
-            if isinstance(loaded, dict):
-                return loaded, raw_text
+            loaded = json.loads(candidate)
         except ValueError:
-            pass
-    return None, raw_text
+            continue
+        saw_valid_json = True
+        norm = _normalize_structured_payload(loaded, schema_name)
+        if norm is not None:
+            return norm, raw_text, None
+
+    # (c) Balanced JSONDecoder.raw_decode across up to 32 '{' offsets (preferring schema_name match)
+    decoder = json.JSONDecoder()
+    search_pos = 0
+    scanned = 0
+    while scanned < MAX_JSON_SCAN_OFFSETS:
+        brace_idx = scan_target.find("{", search_pos)
+        if brace_idx == -1:
+            break
+        search_pos = brace_idx + 1
+        scanned += 1
+        try:
+            loaded, _end = decoder.raw_decode(scan_target, brace_idx)
+        except ValueError:
+            continue
+        saw_valid_json = True
+        norm = _normalize_structured_payload(loaded, schema_name)
+        if norm is not None:
+            return norm, raw_text, None
+
+    if has_unclosed_think:
+        return None, raw_text, ERR_LLM_THINK_TRUNCATED
+    if saw_valid_json:
+        return None, raw_text, ERR_LLM_NON_OBJECT_JSON
+    if "{" in scan_target:
+        return None, raw_text, ERR_LLM_JSON_TRUNCATED
+    return None, raw_text, ERR_LLM_JSON_INVALID
+
+
+def _extract_llm_parsed_and_text(result: Any) -> tuple[dict[str, Any] | None, str]:
+    parsed, raw_text, _ = _recover_or_classify_structured_output(result, schema_name="")
+    return parsed, raw_text
 
 
 @dataclass
@@ -773,6 +1052,17 @@ class ReflexionRuntime:
         resolved_dir = data_dir if data_dir is not None else self._data_dir()
         scope = _scope_key(resolved_dir)
 
+        if stage_budget_ms <= 0:
+            return BoundedLlmResponse(
+                ok=False,
+                parsed=None,
+                timed_out=True,
+                error_type="StageBudgetExhausted",
+                duration_ms=0.0,
+                total_tokens=0,
+                error_code=ERR_LLM_BUDGET_EXHAUSTED,
+            )
+
         if self._is_circuit_open(scope):
             return BoundedLlmResponse(
                 ok=False,
@@ -781,6 +1071,7 @@ class ReflexionRuntime:
                 error_type="CircuitBreakerOpen",
                 duration_ms=0.0,
                 total_tokens=0,
+                error_code=ERR_LLM_CIRCUIT_OPEN,
             )
 
         llm_facade = getattr(self.ctx, "llm", None)
@@ -793,6 +1084,7 @@ class ReflexionRuntime:
                 error_type="LlmUnavailable",
                 duration_ms=0.0,
                 total_tokens=0,
+                error_code=ERR_LLM_UNAVAILABLE,
             )
 
         aux_task = AUX_TASK_VERIFIER if task_slot == "verifier" else AUX_TASK_REFLECTOR
@@ -807,6 +1099,7 @@ class ReflexionRuntime:
                 error_type="MaxInflightWorkersExceeded",
                 duration_ms=0.0,
                 total_tokens=0,
+                error_code=ERR_LLM_CIRCUIT_OPEN,
             )
 
         done_event = threading.Event()
@@ -860,6 +1153,7 @@ class ReflexionRuntime:
                 error_type=type(exc).__name__,
                 duration_ms=elapsed_ms,
                 total_tokens=0,
+                error_code=ERR_LLM_PROVIDER_ERROR,
             )
 
         completed = done_event.wait(timeout=stage_timeout_s)
@@ -874,12 +1168,52 @@ class ReflexionRuntime:
                 error_type="WallClockTimeoutError",
                 duration_ms=elapsed_ms,
                 total_tokens=0,
+                error_code=ERR_LLM_DEADLINE_TIMEOUT,
             )
 
         exc = outcome_box.get("exc")
         if exc is not None:
+            if isinstance(exc, ValueError) and "did not match schema" in str(exc):
+                cause = getattr(exc, "__cause__", None)
+                has_empty_path = (
+                    cause is not None
+                    and hasattr(cause, "path")
+                    and not getattr(cause, "path", None)
+                )
+                cause_instance = getattr(cause, "instance", None) if has_empty_path else None
+                if has_empty_path and isinstance(cause_instance, Mapping):
+                    normalized = _normalize_structured_payload(dict(cause_instance), schema_name)
+                    if normalized is not None:
+                        self._record_circuit_outcome(scope=scope, timed_out=False)
+                        return BoundedLlmResponse(
+                            ok=True,
+                            parsed=normalized,
+                            raw_text="",
+                            timed_out=False,
+                            error_type=None,
+                            duration_ms=elapsed_ms,
+                            total_tokens=0,
+                            error_code=None,
+                        )
+                self._record_circuit_outcome(scope=scope, timed_out=False)
+                return BoundedLlmResponse(
+                    ok=False,
+                    parsed=None,
+                    timed_out=False,
+                    error_type=type(exc).__name__,
+                    duration_ms=elapsed_ms,
+                    total_tokens=0,
+                    error_code=ERR_LLM_SCHEMA_INVALID,
+                )
+
             is_timeout = _is_llm_timeout_exception(exc)
             self._record_circuit_outcome(scope=scope, timed_out=is_timeout)
+            if is_timeout:
+                exc_error_code = ERR_LLM_DEADLINE_TIMEOUT
+            elif _is_llm_unavailable_exception(exc):
+                exc_error_code = ERR_LLM_UNAVAILABLE
+            else:
+                exc_error_code = ERR_LLM_PROVIDER_ERROR
             return BoundedLlmResponse(
                 ok=False,
                 parsed=None,
@@ -887,11 +1221,15 @@ class ReflexionRuntime:
                 error_type=type(exc).__name__,
                 duration_ms=elapsed_ms,
                 total_tokens=0,
+                error_code=exc_error_code,
             )
 
         raw_result = outcome_box.get("result")
         tokens = _extract_llm_total_tokens(raw_result)
-        parsed_dict, raw_text = _extract_llm_parsed_and_text(raw_result)
+        parsed_dict, raw_text, parse_error_code = _recover_or_classify_structured_output(
+            raw_result,
+            schema_name=schema_name,
+        )
         self._record_circuit_outcome(scope=scope, timed_out=False)
 
         if parsed_dict is None:
@@ -903,6 +1241,7 @@ class ReflexionRuntime:
                 error_type="StructuredParseError",
                 duration_ms=elapsed_ms,
                 total_tokens=tokens,
+                error_code=parse_error_code or ERR_LLM_JSON_INVALID,
             )
 
         return BoundedLlmResponse(
@@ -913,6 +1252,7 @@ class ReflexionRuntime:
             error_type=None,
             duration_ms=elapsed_ms,
             total_tokens=tokens,
+            error_code=None,
         )
 
     def _make_llm_runner(self, data_dir: Path) -> Callable[..., BoundedLlmResponse]:
@@ -955,13 +1295,19 @@ class ReflexionRuntime:
     ) -> None:
         if not raw_lesson or cfg.memory_window_omega <= 0:
             return
+        norm_code = str(reason_code or "").strip().upper()
+        safe_reason = (
+            "GROUNDING_REFLECTION"
+            if not norm_code or norm_code.startswith("ERR_LLM_")
+            else reason_code
+        )
         try:
             EpisodicMemoryStore(Path(data_dir) / EPISODIC_MEMORY_FILENAME).record_lesson(
                 ctx=ctx_for_redact,
                 session_id=session_id,
                 platform=platform,
                 tool_names=tool_names,
-                reason_code=reason_code,
+                reason_code=safe_reason,
                 raw_lesson=raw_lesson,
                 omega=cfg.memory_window_omega,
                 ttl_hours=cfg.memory_ttl_hours,
@@ -1145,14 +1491,17 @@ class ReflexionRuntime:
         )
 
         if patch_outcome.reflection_lesson:
-            primary_reason = (
-                verdict.reason_codes[0]
-                if verdict.reason_codes
-                else (
-                    patch_outcome.reason_codes[0]
-                    if patch_outcome.reason_codes
-                    else "GROUNDING_REFLECTION"
-                )
+            primary_reason = next(
+                (
+                    code
+                    for code in (
+                        *verdict.reason_codes,
+                        *(iss.code for iss in verdict.issues),
+                        *patch_outcome.reason_codes,
+                    )
+                    if code and not str(code).strip().upper().startswith("ERR_LLM_")
+                ),
+                "GROUNDING_REFLECTION",
             )
             self._persist_lesson_safely(
                 ctx_for_redact=ctx_for_redact,
@@ -1256,6 +1605,7 @@ class ReflexionRuntime:
                 self._settle_turn(
                     turn_state,
                     outcome=OUTCOME_VERIFIER_ERROR,
+                    reason_codes=(ERR_LLM_PROVIDER_ERROR,),
                     total_ms=total_ms,
                     evidence_items=scrubbed_ledger.tool_call_count,
                 )

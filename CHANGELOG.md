@@ -4,6 +4,22 @@ All notable changes to `hermes-reflexion` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2] - 2026-12-08
+
+### Fixed
+- **Zero-Config Reasoning-Model Reliability & `<think>`-Aware Structured Output Recovery (`runtime.py`, `verifier.py`, `reflector.py`, `constants.py`)**:
+  - Resolved zero-config `verifier_timeout` and `verifier_error` failures when `ctx.llm.complete_structured` routes through frontier/reasoning main models (`o3`, Claude extended thinking, Gemini 2.5 Pro, DeepSeek-R1, Qwen3) with no `auxiliary.reflexion_*` model overrides configured.
+  - Rebalanced default wall-clock budgets to `total_budget_ms = 12000` (was `8000`, remaining strictly below `0.5 * 30000 = 15000 ms` default `hook_callback_timeout`), `verifier_timeout_ms = 6000` (was `3500`), and `reflector_timeout_ms = 6500` (was `4000`, preventing Stage-2 starvation after a `4.5–5.5s` verifier pass).
+  - Tokenized reasoning-model-safe `max_tokens` limits (`VERIFIER_MAX_TOKENS = 2048`, `REFLECT_ONLY_MAX_TOKENS = 1024`, `CLI_APPEND_NOTE_MAX_TOKENS = 1024`, `REFLECT_PATCH_MIN_MAX_TOKENS = 2048`, `REFLECT_PATCH_MAX_MAX_TOKENS = 4096`, and `(target_chars // 2) + 1280` patch headroom) so chain-of-thought tokens no longer exhaust `max_tokens` before JSON emission.
+  - Added `_recover_or_classify_structured_output` and `_normalize_structured_payload` in `runtime.py` to recover valid structured JSON from `<think>...</think>` / `<thinking>...</thinking>` reasoning traces, reverse-ordered markdown code fences, balanced `JSONDecoder.raw_decode` brace scanning, and top-level `jsonschema.ValidationError.instance` prompt-compliance envelopes while rejecting unclosed `<think>` scratchpads and malformed nested field types.
+- **Cross-Provider Portable, Violations-Only JSON Schemas (`constants.py`, `verifier.py`, `reflector.py`)**:
+  - Replaced `VERIFIER_SCHEMA` with a compact, violations-only schema (`required: ["flagged", "issues"]`, omitting `"claims"` so clean turns emit only `{"flagged": false, "issues": []}` in ~12 output tokens) while keeping `_parse_tier2_issues` 100% backwards-compatible with legacy/prompt-compliance shapes (`claims`, `violations`, `findings`, `CONTRADICTED`, `null` fields, string floats).
+  - Enforced `"additionalProperties": false` on every `"type": "object"` node and eliminated `"minimum"`/`"maximum"` numeric keywords and `["string", "null"]` union type arrays across `VERIFIER_SCHEMA`, `REFLECTOR_PATCH_SCHEMA`, and `REFLECTOR_ONLY_SCHEMA` for strict HTTP-400-free compatibility across OpenAI `json_schema`, Anthropic `output_config.format.json_schema`, Gemini `response_schema`, OpenRouter, and `jsonschema.validate`.
+
+### Added
+- **Closed Zero-PII Diagnostic Error & Timeout Sub-Codes (`constants.py`, `runtime.py`, `verifier.py`, `reflector.py`)**:
+  - Added `error_code: str | None = None` to `BoundedLlmResponse` and 11 closed static diagnostic reason codes (`ERR_LLM_EMPTY_OUTPUT`, `ERR_LLM_THINK_TRUNCATED`, `ERR_LLM_JSON_TRUNCATED`, `ERR_LLM_JSON_INVALID`, `ERR_LLM_NON_OBJECT_JSON`, `ERR_LLM_SCHEMA_INVALID`, `ERR_LLM_UNAVAILABLE`, `ERR_LLM_PROVIDER_ERROR`, `ERR_LLM_DEADLINE_TIMEOUT`, `ERR_LLM_BUDGET_EXHAUSTED`, `ERR_LLM_CIRCUIT_OPEN`) propagated into `VerificationVerdict.reason_codes`, `ReflexionPatchOutcome.reason_codes`, `telemetry.jsonl`, `kpi_snapshot.json` (`by_reason_code`), `WARNING` logs, and `/hermes-reflexion-stats reasons` with zero raw LLM text or exception message leakage.
+
 ## [0.1.1] - 2026-12-07
 
 ### Fixed

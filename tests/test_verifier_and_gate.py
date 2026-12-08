@@ -15,6 +15,15 @@ if str(PLUGIN_DIR) not in sys.path:
 
 from config import ReflexionConfig
 from constants import (
+    CLI_APPEND_NOTE_MAX_TOKENS,
+    DEFAULT_REFLECTOR_TIMEOUT_MS,
+    DEFAULT_STREAM_MODE,
+    DEFAULT_TOTAL_BUDGET_MS,
+    DEFAULT_VERIFIER_TIMEOUT_MS,
+    ERR_LLM_BUDGET_EXHAUSTED,
+    ERR_LLM_DEADLINE_TIMEOUT,
+    ERR_LLM_NON_OBJECT_JSON,
+    ERR_LLM_PROVIDER_ERROR,
     EVIDENCE_CONTRADICTION,
     GATE_EMPTY_PATCH,
     GATE_HARD_INVARIANT_FAILED,
@@ -25,9 +34,16 @@ from constants import (
     OMITTED_TOOL_FAILURE,
     OUTCOME_PATCHED,
     OUTCOME_REFLECTED_ONLY,
+    OUTCOME_REFLECTOR_ERROR,
+    OUTCOME_REFLECTOR_TIMEOUT,
     OUTCOME_REJECTED,
     PURPOSE_REFLECT_PATCH,
     PURPOSE_TIER2_VERIFY,
+    REFLECT_ONLY_MAX_TOKENS,
+    REFLECT_PATCH_MAX_MAX_TOKENS,
+    REFLECT_PATCH_MIN_MAX_TOKENS,
+    REFLECTOR_ONLY_SCHEMA,
+    REFLECTOR_PATCH_SCHEMA,
     SKIP_ABORTED_OR_EMPTY,
     SKIP_INTERNAL_FORK,
     SKIP_NO_GROUNDING_SURFACE,
@@ -37,6 +53,7 @@ from constants import (
     T1_SIGNAL_FAILED_TEST_RUN,
     T1_SIGNAL_UNRESOLVED_TOOL_ERROR,
     T1_TRUNCATED_UNCLOSED_FENCE,
+    VERIFIER_MAX_TOKENS,
     VERIFIER_SCHEMA,
     BoundedLlmResponse,
 )
@@ -46,10 +63,12 @@ from evidence import (
     normalize_user_message,
 )
 from reflector import (
+    _compute_patch_max_tokens,
     run_reflector_and_gate,
     verify_candidate_patch,
 )
 from verifier import (
+    _parse_tier2_issues,
     evaluate_tier0,
     evaluate_tier1,
     fail_open_return,
@@ -307,18 +326,95 @@ def test_multimodal_normalization_posix_exit1_mcp_errors_and_retry_recovery() ->
     assert cap_ledger.unresolved_errors()[0].tool_name == "custom_api"
 
 
+def _assert_cross_provider_portable_schema(schema: dict[str, Any]) -> None:
+    """Assert OpenAI / Anthropic / Gemini / OpenRouter strict JSON-schema portability invariants."""
+    forbidden_numeric_bounds = {"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"}
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, dict):
+            assert forbidden_numeric_bounds.isdisjoint(node.keys()), (
+                f"numeric bound keywords forbidden by Anthropic json_schema: {node.keys()}"
+            )
+            node_type = node.get("type")
+            assert not isinstance(node_type, list), (
+                f"union type arrays forbidden by Gemini response_schema: {node_type!r}"
+            )
+            if node_type == "object":
+                assert node.get("additionalProperties") is False, (
+                    "every object node must declare additionalProperties: False for Anthropic/OpenAI"
+                )
+                props = node.get("properties")
+                assert isinstance(props, dict) and props
+                assert set(node.get("required") or ()) == set(props.keys())
+            for val in node.values():
+                _walk(val)
+        elif isinstance(node, list):
+            for item in node:
+                _walk(item)
+
+    _walk(schema)
+
+
 def test_tier1_tier2_merge_schema_validation_and_sentinel_immunity() -> None:
     import jsonschema
 
-    # Validate flexible LLM outputs against VERIFIER_SCHEMA (including CONTRADICTED, nulls, >8 claims)
-    flexible_payload = {
+    # 1. Cross-provider portability check across all 3 structured LLM schemas (v0.1.2)
+    assert "claims" not in VERIFIER_SCHEMA["properties"]
+    for portable_schema in (VERIFIER_SCHEMA, REFLECTOR_PATCH_SCHEMA, REFLECTOR_ONLY_SCHEMA):
+        _assert_cross_provider_portable_schema(portable_schema)
+
+    clean_payload = {"flagged": False, "issues": []}
+    jsonschema.validate(clean_payload, VERIFIER_SCHEMA)
+
+    strict_flagged_payload = {
+        "flagged": True,
+        "issues": [
+            {
+                "code": EVIDENCE_CONTRADICTION,
+                "confidence": 0.92,
+                "evidence_ref": "call#1:db_query",
+                "fix_directive": "Report 17 rows instead of 42.",
+            },
+            {
+                "code": OMITTED_TOOL_FAILURE,
+                "confidence": 0.88,
+                "evidence_ref": "call#2:terminal",
+                "fix_directive": "Disclose the non-zero exit code.",
+            },
+        ],
+    }
+    jsonschema.validate(strict_flagged_payload, VERIFIER_SCHEMA)
+    jsonschema.validate(
+        {
+            "reflection_lesson": "Verify exact row counts against db_query output.",
+            "patched_response": '{"rows": 17}',
+        },
+        REFLECTOR_PATCH_SCHEMA,
+    )
+    jsonschema.validate(
+        {"reflection_lesson": "Verify exact row counts against db_query output."},
+        REFLECTOR_ONLY_SCHEMA,
+    )
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate({"flagged": False, "issues": [], "extra": 1}, VERIFIER_SCHEMA)
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(
+            {"reflection_lesson": "x", "patched_response": "y", "extra": 1},
+            REFLECTOR_PATCH_SCHEMA,
+        )
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate({"reflection_lesson": "x", "extra": 1}, REFLECTOR_ONLY_SCHEMA)
+
+    # 2. Backwards-compatible _parse_tier2_issues for recovered prompt-compliance payloads
+    # (including legacy claims/violations/findings, CONTRADICTED, nulls, string floats, >8 claims)
+    flexible_payload: dict[str, Any] = {
         "flagged": True,
         "claims": [
             {
                 "claim": f"claim-{i}",
                 "verdict": "CONTRADICTED",
                 "code": "CONTRADICTED",
-                "confidence": 0.92,
+                "confidence": "0.92",
                 "evidence_ref": None,
                 "fix_directive": "Report 17 rows instead of 42.",
             }
@@ -334,7 +430,8 @@ def test_tier1_tier2_merge_schema_validation_and_sentinel_immunity() -> None:
             }
         ],
     }
-    jsonschema.validate(flexible_payload, VERIFIER_SCHEMA)
+    parsed_legacy = _parse_tier2_issues(flexible_payload, threshold=0.75)
+    assert {iss.code for iss in parsed_legacy} == {EVIDENCE_CONTRADICTION, OMITTED_TOOL_FAILURE}
 
     # Merged Tier-1 Hard Flag (invalid requested JSON) + Tier-2 semantic contradiction (P2-A)
     ledger = EvidenceLedger()
@@ -608,3 +705,149 @@ def test_monotonic_gate_rejections_egress_redaction_and_two_iteration_repair() -
     assert rej_outcome.outcome == OUTCOME_REJECTED
     assert GATE_LENGTH_DRIFT in rej_outcome.reason_codes
     assert "preserve full grounded context" in rej_outcome.reflection_lesson
+
+
+def test_v012_default_budgets_max_tokens_and_diagnostic_reason_codes() -> None:
+    cfg = ReflexionConfig()
+    assert cfg.stream_mode == DEFAULT_STREAM_MODE == "reconcile"
+    assert cfg.total_budget_ms == DEFAULT_TOTAL_BUDGET_MS == 12000
+    assert cfg.verifier_timeout_ms == DEFAULT_VERIFIER_TIMEOUT_MS == 6000
+    assert cfg.reflector_timeout_ms == DEFAULT_REFLECTOR_TIMEOUT_MS == 6500
+    # 12000 ms stays strictly below 0.5 * 30000 ms (15000 ms) default hook_callback_timeout cap
+    assert cfg.effective_budget_ms(30.0) == 12000
+
+    assert VERIFIER_MAX_TOKENS == 2048
+    assert REFLECT_ONLY_MAX_TOKENS == 1024
+    assert CLI_APPEND_NOTE_MAX_TOKENS == 1024
+    assert REFLECT_PATCH_MIN_MAX_TOKENS == 2048
+    assert REFLECT_PATCH_MAX_MAX_TOKENS == 4096
+    assert (
+        _compute_patch_max_tokens(original_len=200, split_cap=None, cli_append_note_mode=False)
+        == 2048
+    )
+    assert (
+        _compute_patch_max_tokens(original_len=2000, split_cap=None, cli_append_note_mode=False)
+        == (2000 // 2) + 1280
+    )
+    assert (
+        _compute_patch_max_tokens(original_len=2000, split_cap=None, cli_append_note_mode=True)
+        == 1024
+    )
+
+    ledger = EvidenceLedger()
+    ledger.record_tool_call("terminal", {"command": "ls"}, '{"exit_code": 0}', status="ok")
+    t1 = evaluate_tier1(fenced_response="Done.", constraints=PromptConstraints(), ledger=ledger)
+
+    # Verifier timeout / error default sub-codes when error_code is None
+    v_to = run_tier2_verifier(
+        ctx=None,
+        llm_runner=lambda **_kw: BoundedLlmResponse(ok=False, timed_out=True, duration_ms=6000.0),
+        user_text="Run ls",
+        constraints=PromptConstraints(),
+        ledger=ledger,
+        fenced_response="Done.",
+        tier1=t1,
+        cfg=cfg,
+        budget_ms=6000,
+    )
+    assert v_to.llm_timed_out is True
+    assert v_to.reason_codes == (ERR_LLM_DEADLINE_TIMEOUT,)
+
+    v_err = run_tier2_verifier(
+        ctx=None,
+        llm_runner=lambda **_kw: BoundedLlmResponse(ok=False, timed_out=False, duration_ms=100.0),
+        user_text="Run ls",
+        constraints=PromptConstraints(),
+        ledger=ledger,
+        fenced_response="Done.",
+        tier1=t1,
+        cfg=cfg,
+        budget_ms=6000,
+    )
+    assert v_err.llm_errored is True
+    assert v_err.reason_codes == (ERR_LLM_PROVIDER_ERROR,)
+
+    flagged_verdict = run_tier2_verifier(
+        ctx=None,
+        llm_runner=lambda **_kw: BoundedLlmResponse(
+            ok=True,
+            parsed={"flagged": True, "issues": [{"code": EVIDENCE_CONTRADICTION, "confidence": 0.95}]},
+        ),
+        user_text="Run ls",
+        constraints=PromptConstraints(),
+        ledger=ledger,
+        fenced_response="Done.",
+        tier1=t1,
+        cfg=cfg,
+        budget_ms=6000,
+    )
+
+    # Stage-2 budget exhausted (<= 0) tags ERR_LLM_BUDGET_EXHAUSTED in both modes
+    r_exhaust_patch = run_reflector_and_gate(
+        ctx=None,
+        llm_runner=lambda **_kw: pytest.fail("must not invoke LLM when budget <= 0"),
+        user_text="Run ls",
+        constraints=PromptConstraints(),
+        ledger=ledger,
+        fenced_response="Done.",
+        verdict=flagged_verdict,
+        cfg=cfg,
+        remaining_budget_ms=0,
+    )
+    assert r_exhaust_patch.outcome == OUTCOME_REFLECTOR_TIMEOUT
+    assert r_exhaust_patch.reason_codes == (EVIDENCE_CONTRADICTION, ERR_LLM_BUDGET_EXHAUSTED)
+
+    r_exhaust_only = run_reflector_and_gate(
+        ctx=None,
+        llm_runner=lambda **_kw: pytest.fail("must not invoke LLM when budget <= 0"),
+        user_text="Run ls",
+        constraints=PromptConstraints(),
+        ledger=ledger,
+        fenced_response="Done.",
+        verdict=flagged_verdict,
+        cfg=cfg,
+        remaining_budget_ms=0,
+        reflection_only=True,
+    )
+    assert r_exhaust_only.outcome == OUTCOME_REFLECTOR_TIMEOUT
+    assert r_exhaust_only.reason_codes == (EVIDENCE_CONTRADICTION, ERR_LLM_BUDGET_EXHAUSTED)
+
+    # Empty reflection_only lesson & non-str patched_response tag ERR_LLM_NON_OBJECT_JSON
+    r_empty_lesson = run_reflector_and_gate(
+        ctx=None,
+        llm_runner=lambda **_kw: BoundedLlmResponse(
+            ok=True,
+            parsed={"reflection_lesson": "<think>only thinking</think>"},
+        ),
+        user_text="Run ls",
+        constraints=PromptConstraints(),
+        ledger=ledger,
+        fenced_response="Done.",
+        verdict=flagged_verdict,
+        cfg=cfg,
+        remaining_budget_ms=5000,
+        reflection_only=True,
+    )
+    assert r_empty_lesson.outcome == OUTCOME_REFLECTOR_ERROR
+    assert r_empty_lesson.reason_codes == (EVIDENCE_CONTRADICTION, ERR_LLM_NON_OBJECT_JSON)
+
+    r_bad_patch_type = run_reflector_and_gate(
+        ctx=None,
+        llm_runner=lambda **_kw: BoundedLlmResponse(
+            ok=True,
+            parsed={"reflection_lesson": "Check tool outputs.", "patched_response": 12345},
+        ),
+        user_text="Run ls",
+        constraints=PromptConstraints(),
+        ledger=ledger,
+        fenced_response="Done.",
+        verdict=flagged_verdict,
+        cfg=cfg,
+        remaining_budget_ms=5000,
+    )
+    assert r_bad_patch_type.outcome == OUTCOME_REFLECTOR_ERROR
+    assert r_bad_patch_type.reason_codes == (EVIDENCE_CONTRADICTION, ERR_LLM_NON_OBJECT_JSON)
+
+    # Standalone _parse_tier2_issues must reject string "false" and integer 1/0 for top_flagged
+    assert _parse_tier2_issues({"flagged": "false", "code": "CONTRADICTED"}, threshold=0.75) == ()
+    assert _parse_tier2_issues({"flagged": 1, "code": "CONTRADICTED"}, threshold=0.75) == ()

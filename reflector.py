@@ -30,8 +30,14 @@ from typing import Any, Final
 
 try:
     from .constants import (
+        CLI_APPEND_NOTE_MAX_TOKENS,
         DEFAULT_MAX_REFLEXION_ITERATIONS,
         DEFAULT_REFLECTOR_TIMEOUT_MS,
+        ERR_LLM_BUDGET_EXHAUSTED,
+        ERR_LLM_DEADLINE_TIMEOUT,
+        ERR_LLM_NON_OBJECT_JSON,
+        ERR_LLM_PROVIDER_ERROR,
+        ERR_LLM_UNAVAILABLE,
         GATE_EMPTY_PATCH,
         GATE_HARD_INVARIANT_FAILED,
         GATE_LENGTH_DRIFT,
@@ -51,6 +57,10 @@ try:
         PATCH_MIN_LENGTH_RATIO,
         PURPOSE_REFLECT_ONLY,
         PURPOSE_REFLECT_PATCH,
+        REFLECT_ONLY_MAX_TOKENS,
+        REFLECT_PATCH_HEADROOM_TOKENS,
+        REFLECT_PATCH_MAX_MAX_TOKENS,
+        REFLECT_PATCH_MIN_MAX_TOKENS,
         REFLECTOR_ONLY_SCHEMA,
         REFLECTOR_PATCH_SCHEMA,
         SPLIT_EDIT_GUARD,
@@ -62,8 +72,14 @@ try:
 except ImportError:
     try:
         from constants import (  # type: ignore[no-redef]
+            CLI_APPEND_NOTE_MAX_TOKENS,
             DEFAULT_MAX_REFLEXION_ITERATIONS,
             DEFAULT_REFLECTOR_TIMEOUT_MS,
+            ERR_LLM_BUDGET_EXHAUSTED,
+            ERR_LLM_DEADLINE_TIMEOUT,
+            ERR_LLM_NON_OBJECT_JSON,
+            ERR_LLM_PROVIDER_ERROR,
+            ERR_LLM_UNAVAILABLE,
             GATE_EMPTY_PATCH,
             GATE_HARD_INVARIANT_FAILED,
             GATE_LENGTH_DRIFT,
@@ -83,6 +99,10 @@ except ImportError:
             PATCH_MIN_LENGTH_RATIO,
             PURPOSE_REFLECT_ONLY,
             PURPOSE_REFLECT_PATCH,
+            REFLECT_ONLY_MAX_TOKENS,
+            REFLECT_PATCH_HEADROOM_TOKENS,
+            REFLECT_PATCH_MAX_MAX_TOKENS,
+            REFLECT_PATCH_MIN_MAX_TOKENS,
             REFLECTOR_ONLY_SCHEMA,
             REFLECTOR_PATCH_SCHEMA,
             SPLIT_EDIT_GUARD,
@@ -97,7 +117,12 @@ except ImportError:
         DEFAULT_MAX_REFLEXION_ITERATIONS = 1
         MIN_REFLEXION_ITERATIONS = 1
         MAX_REFLEXION_ITERATIONS = 2
-        DEFAULT_REFLECTOR_TIMEOUT_MS = 4000
+        DEFAULT_REFLECTOR_TIMEOUT_MS = 6500
+        REFLECT_ONLY_MAX_TOKENS = 1024
+        CLI_APPEND_NOTE_MAX_TOKENS = 1024
+        REFLECT_PATCH_MIN_MAX_TOKENS = 2048
+        REFLECT_PATCH_MAX_MAX_TOKENS = 4096
+        REFLECT_PATCH_HEADROOM_TOKENS = 1280
         MIN_STAGE_TIMEOUT_MS = 500
         MIN_LLM_STAGE_BUDGET_MS = 1200
         STAGE_DEADLINE_SAFETY_MARGIN_MS = 250
@@ -117,6 +142,11 @@ except ImportError:
         SPLIT_EDIT_GUARD = "SPLIT_EDIT_GUARD"
         T1_INVALID_REQUESTED_JSON = "T1_INVALID_REQUESTED_JSON"
         T1_TRUNCATED_UNCLOSED_FENCE = "T1_TRUNCATED_UNCLOSED_FENCE"
+        ERR_LLM_NON_OBJECT_JSON = "ERR_LLM_NON_OBJECT_JSON"
+        ERR_LLM_UNAVAILABLE = "ERR_LLM_UNAVAILABLE"
+        ERR_LLM_PROVIDER_ERROR = "ERR_LLM_PROVIDER_ERROR"
+        ERR_LLM_DEADLINE_TIMEOUT = "ERR_LLM_DEADLINE_TIMEOUT"
+        ERR_LLM_BUDGET_EXHAUSTED = "ERR_LLM_BUDGET_EXHAUSTED"
         REFLECTOR_PATCH_SCHEMA = {
             "type": "object",
             "properties": {
@@ -124,6 +154,7 @@ except ImportError:
                 "patched_response": {"type": "string"},
             },
             "required": ["reflection_lesson", "patched_response"],
+            "additionalProperties": False,
         }
         REFLECTOR_ONLY_SCHEMA = {
             "type": "object",
@@ -131,6 +162,7 @@ except ImportError:
                 "reflection_lesson": {"type": "string"},
             },
             "required": ["reflection_lesson"],
+            "additionalProperties": False,
         }
 
         @dataclass(frozen=True)
@@ -142,6 +174,7 @@ except ImportError:
             error_type: str | None = None
             duration_ms: float = 0.0
             total_tokens: int = 0
+            error_code: str | None = None
 
 
 try:
@@ -214,10 +247,6 @@ REFLECTOR_TASK_SLOT: Final[str] = "reflector"
 REFLECT_PATCH_SCHEMA_NAME: Final[str] = "reflexion.reflect_patch"
 REFLECT_ONLY_SCHEMA_NAME: Final[str] = "reflexion.reflect_only"
 
-REFLECT_ONLY_MAX_TOKENS: Final[int] = 160
-REFLECT_PATCH_MIN_MAX_TOKENS: Final[int] = 1024
-REFLECT_PATCH_MAX_MAX_TOKENS: Final[int] = 4096
-CLI_APPEND_NOTE_MAX_TOKENS: Final[int] = 512
 CLI_APPEND_NOTE_MAX_EXTRA_CHARS: Final[int] = 512
 
 MAX_USER_PROMPT_REFLECT_CHARS: Final[int] = 4000
@@ -581,7 +610,7 @@ def _compute_patch_max_tokens(
     target_chars = original_len
     if split_cap is not None and split_cap > 0:
         target_chars = min(max(target_chars, 512), split_cap)
-    estimated = (target_chars // 2) + 640
+    estimated = (target_chars // 2) + REFLECT_PATCH_HEADROOM_TOKENS
     return max(REFLECT_PATCH_MIN_MAX_TOKENS, min(REFLECT_PATCH_MAX_MAX_TOKENS, estimated))
 
 
@@ -618,13 +647,39 @@ def _invoke_reflector_llm(
         )
     except Exception as exc:
         elapsed_ms = round((time.perf_counter_ns() - t0_ns) / 1_000_000.0, 3)
+        is_to = _is_timeout_exception(exc)
+        exc_name = type(exc).__name__
+        remote_type = str(getattr(exc, "type_name", "") or "").strip()
+        if is_to:
+            err_code_exc = ERR_LLM_DEADLINE_TIMEOUT
+        elif (
+            exc_name
+            in (
+                "PluginLlmTrustError",
+                "AuxiliaryClientUnavailable",
+                "PluginHostUnavailable",
+                "PluginHostUnsupported",
+            )
+            or remote_type
+            in (
+                "PluginLlmTrustError",
+                "AuxiliaryClientUnavailable",
+                "PluginHostUnavailable",
+                "PluginHostUnsupported",
+            )
+            or (isinstance(exc, PermissionError) and str(exc).startswith("PluginLlmTrustError:"))
+        ):
+            err_code_exc = ERR_LLM_UNAVAILABLE
+        else:
+            err_code_exc = ERR_LLM_PROVIDER_ERROR
         return BoundedLlmResponse(
             ok=False,
             parsed=None,
-            timed_out=_is_timeout_exception(exc),
-            error_type=type(exc).__name__,
+            timed_out=is_to,
+            error_type=exc_name,
             duration_ms=elapsed_ms,
             total_tokens=0,
+            error_code=err_code_exc,
         )
 
 
@@ -663,7 +718,7 @@ def run_reflector_and_gate(
                 outcome=OUTCOME_REFLECTOR_TIMEOUT,
                 patched_text=None,
                 reflection_lesson="",
-                reason_codes=reflect_codes,
+                reason_codes=_merge_codes(reflect_codes, (ERR_LLM_BUDGET_EXHAUSTED,)),
                 iter_ms=(),
                 aux_tokens=0,
             )
@@ -698,11 +753,18 @@ def run_reflector_and_gate(
 
         if not resp.ok or not isinstance(resp.parsed, dict):
             fail_outcome = OUTCOME_REFLECTOR_TIMEOUT if resp.timed_out else OUTCOME_REFLECTOR_ERROR
+            raw_err = getattr(resp, "error_code", None)
+            if isinstance(raw_err, str) and raw_err.strip():
+                diag_code = raw_err.strip()
+            elif not resp.ok:
+                diag_code = ERR_LLM_DEADLINE_TIMEOUT if resp.timed_out else ERR_LLM_PROVIDER_ERROR
+            else:
+                diag_code = ERR_LLM_DEADLINE_TIMEOUT if resp.timed_out else ERR_LLM_NON_OBJECT_JSON
             return ReflexionPatchOutcome(
                 outcome=fail_outcome,
                 patched_text=None,
                 reflection_lesson="",
-                reason_codes=reflect_codes,
+                reason_codes=_merge_codes(reflect_codes, (diag_code,)),
                 iter_ms=(iter_duration,),
                 aux_tokens=tokens,
             )
@@ -713,7 +775,7 @@ def run_reflector_and_gate(
                 outcome=OUTCOME_REFLECTOR_ERROR,
                 patched_text=None,
                 reflection_lesson="",
-                reason_codes=reflect_codes,
+                reason_codes=_merge_codes(reflect_codes, (ERR_LLM_NON_OBJECT_JSON,)),
                 iter_ms=(iter_duration,),
                 aux_tokens=tokens,
             )
@@ -735,7 +797,7 @@ def run_reflector_and_gate(
             outcome=OUTCOME_REFLECTOR_TIMEOUT,
             patched_text=None,
             reflection_lesson="",
-            reason_codes=base_codes,
+            reason_codes=_merge_codes(base_codes, (ERR_LLM_BUDGET_EXHAUSTED,)),
             iter_ms=(),
             aux_tokens=0,
         )
@@ -810,11 +872,18 @@ def run_reflector_and_gate(
             iter_elapsed = round(max(float(resp.duration_ms), wall_ms), 3)
             iter_timings.append(iter_elapsed)
             fail_outcome = OUTCOME_REFLECTOR_TIMEOUT if resp.timed_out else OUTCOME_REFLECTOR_ERROR
+            raw_err = getattr(resp, "error_code", None)
+            if isinstance(raw_err, str) and raw_err.strip():
+                diag_code = raw_err.strip()
+            elif not resp.ok:
+                diag_code = ERR_LLM_DEADLINE_TIMEOUT if resp.timed_out else ERR_LLM_PROVIDER_ERROR
+            else:
+                diag_code = ERR_LLM_DEADLINE_TIMEOUT if resp.timed_out else ERR_LLM_NON_OBJECT_JSON
             return ReflexionPatchOutcome(
                 outcome=fail_outcome,
                 patched_text=None,
                 reflection_lesson=last_valid_lesson,
-                reason_codes=base_codes,
+                reason_codes=_merge_codes(base_codes, (diag_code,)),
                 iter_ms=tuple(iter_timings),
                 aux_tokens=total_tokens,
             )
@@ -832,7 +901,7 @@ def run_reflector_and_gate(
                 outcome=OUTCOME_REFLECTOR_ERROR,
                 patched_text=None,
                 reflection_lesson=last_valid_lesson,
-                reason_codes=base_codes,
+                reason_codes=_merge_codes(base_codes, (ERR_LLM_NON_OBJECT_JSON,)),
                 iter_ms=tuple(iter_timings),
                 aux_tokens=total_tokens,
             )

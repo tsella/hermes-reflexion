@@ -11,7 +11,7 @@
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776ab?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
 [![Host Isolation Safe](https://img.shields.io/badge/Plugin%20Isolation-Host%20Safe-0ea5e9?style=for-the-badge)](https://github.com/NousResearch/hermes-agent)
 [![Zero-PII Telemetry](https://img.shields.io/badge/Telemetry-Zero--PII%20KPIs-14b8a6?style=for-the-badge)](./docs/IMPLEMENTATION_PLAN.md#6-zero-piiphi-logging-partition-complete-kpis--iteration-timing-p0-4-p1-1-p1-d)
-[![Version 0.1.1](https://img.shields.io/badge/Version-0.1.1-d97706?style=for-the-badge)](./CHANGELOG.md)
+[![Version 0.1.2](https://img.shields.io/badge/Version-0.1.2-d97706?style=for-the-badge)](./CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-f59e0b?style=for-the-badge)](./LICENSE)
 
 </div>
@@ -114,7 +114,9 @@ plugins:
         enable_llm_verifier: true         # Tier-2 atomic claim-vs-evidence judge (false = 0-token Tier-1 only)
         enable_in_turn_pre_verify: true   # In-turn Actor retry on file-editing coding turns
         max_reflexion_iterations: 1       # Bounded M_sr patch + re-verify iterations (1 or 2)
-        total_budget_ms: 8000             # Hard wall-clock deadline per turn
+        total_budget_ms: 12000            # Hard wall-clock deadline per turn (< 0.5 * 30s hook cap)
+        verifier_timeout_ms: 6000         # Per-call Tier-2 reflexion_verifier deadline
+        reflector_timeout_ms: 6500        # Per-call M_sr reflexion_reflector deadline
         memory_window_omega: 3            # Shinn et al. sliding episodic memory buffer Ω (0..5)
         cross_session_memory: false       # Session-isolated by default against cross-user poisoning
         kpi_log_interval_turns: 25        # Low-volume INFO KPI rollup cadence
@@ -127,6 +129,24 @@ auxiliary:
   reflexion_reflector:
     provider: auto
     model: ""
+```
+
+#### Zero-Config Reasoning Models vs. Fast Auxiliary Routing (`auxiliary.reflexion_*`)
+
+`v0.1.2` works reliably out-of-the-box under **zero-config defaults** (`hermes plugins enable hermes-reflexion` with no custom settings) even when your main session model is a frontier reasoning model (`o3`, `claude-sonnet-4-6` with extended thinking, `gemini-2.5-pro`, `deepseek-r1`, `qwen3`), thanks to compact violations-only schemas (`~12` output tokens on clean turns), reasoning-safe token headroom (`2,048..4,096` tokens), `<think>`-aware JSON recovery, and `12,000 ms` turn budgets.
+
+For **sub-second verification latency and minimal auxiliary token cost**, bind `auxiliary.reflexion_verifier` and `auxiliary.reflexion_reflector` in `~/.hermes/config.yaml` to a fast non-reasoning flash/haiku/mini model (or set `reasoning_effort: low`):
+
+```yaml
+auxiliary:
+  reflexion_verifier:
+    provider: openrouter                  # or openai, anthropic, google, auto
+    model: google/gemini-2.5-flash        # e.g. gpt-4.1-mini, claude-haiku-4-5, gemini-2.5-flash
+    reasoning_effort: low                 # optional: minimize thinking tokens on hybrid models
+  reflexion_reflector:
+    provider: openrouter
+    model: google/gemini-2.5-flash
+    reasoning_effort: low
 ```
 
 > **Multi-Plugin `transform_llm_output` Note:** Hermes's `transform_llm_output` dispatcher uses **first-non-empty-string-wins** load-order precedence. `hermes-reflexion` returns `None` on every clean, skipped, or reflection-only turn so downstream output hooks continue unimpeded, and preserves all Hermes vault secrets plus sibling plugins' registered redaction patterns via parent-bridged `ctx.redact_text`. If you run multiple output-rewrite plugins, list them in `plugins.enabled` in your desired rewrite precedence order.
@@ -193,9 +213,9 @@ Configure under `plugins.entries.hermes-reflexion.settings` in `~/.hermes/config
 | `min_tool_calls_for_llm` | `int` | `1` | `0..10` | Minimum tool calls in $\mathcal{E}_t$ required to trigger Tier-2 LLM verification unless a Tier-1 Risk Signal fired. |
 | `verify_toolless_turns` | `bool` | `false` | `true` \| `false` | Verify turns with zero tool calls and zero structural constraints (keep `false` to prevent ungrounded self-critique regressions). |
 | `flag_confidence_threshold` | `float` | `0.75` | `0.50..0.99` | Minimum Tier-2 violation confidence required to flag a draft response. |
-| `total_budget_ms` | `int` | `8000` | `1000..20000` | Hard per-turn wall-clock budget in ms (automatically clamped below `0.5 * hook_callback_timeout` whenever `hook_callback_timeout > 0`). |
-| `verifier_timeout_ms` | `int` | `3500` | `500..15000` | Per-call wall-clock deadline in ms for `reflexion_verifier`. |
-| `reflector_timeout_ms` | `int` | `4000` | `500..15000` | Per-call wall-clock deadline in ms for `reflexion_reflector`. |
+| `total_budget_ms` | `int` | `12000` | `1000..20000` | Hard per-turn wall-clock budget in ms (automatically clamped below `0.5 * hook_callback_timeout` whenever `hook_callback_timeout > 0`). |
+| `verifier_timeout_ms` | `int` | `6000` | `500..15000` | Per-call wall-clock deadline in ms for `reflexion_verifier`. |
+| `reflector_timeout_ms` | `int` | `6500` | `500..15000` | Per-call wall-clock deadline in ms for `reflexion_reflector`. |
 | `memory_window_omega` | `int` | `3` | `0..5` | Shinn et al. sliding episodic verbal memory window $\Omega$ (`0` disables episodic injection). |
 | `memory_ttl_hours` | `int` | `72` | `1..720` | Expiry horizon in hours for stored verbal reflection lessons. |
 | `cross_session_memory` | `bool` | `false` | `true` \| `false` | `false` isolates episodic memory strictly per hashed `session_id`; `true` shares lessons per platform on single-user profiles. |

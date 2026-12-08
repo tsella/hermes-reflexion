@@ -6,8 +6,10 @@ import functools
 import importlib
 import inspect
 import json
+import logging
 import shutil
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -21,8 +23,27 @@ if str(PLUGIN_DIR) not in sys.path:
 from constants import (
     AUX_TASK_REFLECTOR,
     AUX_TASK_VERIFIER,
+    ERR_LLM_BUDGET_EXHAUSTED,
+    ERR_LLM_CIRCUIT_OPEN,
+    ERR_LLM_DEADLINE_TIMEOUT,
+    ERR_LLM_EMPTY_OUTPUT,
+    ERR_LLM_JSON_INVALID,
+    ERR_LLM_JSON_TRUNCATED,
+    ERR_LLM_NON_OBJECT_JSON,
+    ERR_LLM_PROVIDER_ERROR,
+    ERR_LLM_SCHEMA_INVALID,
+    ERR_LLM_THINK_TRUNCATED,
+    ERR_LLM_UNAVAILABLE,
     EVIDENCE_CONTRADICTION,
+    LOGGER_NAME,
+    OUTCOME_CLEAN,
+    OUTCOME_PATCHED,
+    OUTCOME_REFLECTOR_TIMEOUT,
+    OUTCOME_VERIFIER_ERROR,
+    OUTCOME_VERIFIER_TIMEOUT,
     PLUGIN_VERSION,
+    VERIFIER_MAX_TOKENS,
+    VERIFIER_SCHEMA,
 )
 
 
@@ -388,7 +409,7 @@ def test_legacy_in_process_plugin_context_without_busy_policy_or_newer_kwargs(
     tmp_path: Path,
 ) -> None:
     """Verify register(ctx) succeeds on pre-f476899bbd and older legacy PluginContext signatures."""
-    assert PLUGIN_VERSION == "0.1.1"
+    assert PLUGIN_VERSION == "0.1.2"
     plugin_mod = _load_plugin_init_module()
 
     def _wrapped(fn: Any) -> Any:
@@ -658,4 +679,495 @@ def test_remote_plugin_context_partial_proxy_unexpected_kwarg_fallback(tmp_path:
             lambda **kw: _buggy_callee(**kw),
             optional_kwargs={"busy_policy": "dispatch"},
         )
+
+
+def test_v012_reasoning_model_think_recovery_schema_coercion_and_diagnostic_codes(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Regression suite for v0.1.2 zero-config reasoning models via real make_plugin_llm_for_test."""
+    from agent.plugin_llm import _TrustPolicy, make_plugin_llm_for_test
+
+    from reporter import handle_slash_command
+    from runtime import ReflexionRuntime
+    from storage import read_jsonl_tail
+    from telemetry import TelemetryManager, verify_kpi_partition
+
+    raw_reply: dict[str, Any] = {
+        "text": "",
+        "tokens": 0,
+        "exc": None,
+        "sleep_s": 0.0,
+        "seen_kwargs": [],
+    }
+
+    def _sync_caller(**kw: Any) -> tuple[str, str, Any]:
+        raw_reply["seen_kwargs"].append(kw)
+        if raw_reply["sleep_s"] > 0:
+            time.sleep(raw_reply["sleep_s"])
+        if raw_reply["exc"] is not None:
+            raise raw_reply["exc"]
+        resp = SimpleNamespace(
+            model="reasoning-frontier-v1",
+            choices=[SimpleNamespace(message=SimpleNamespace(content=raw_reply["text"]))],
+            usage=SimpleNamespace(
+                prompt_tokens=1000,
+                completion_tokens=max(0, int(raw_reply["tokens"]) - 1000),
+                total_tokens=int(raw_reply["tokens"]),
+            ),
+        )
+        return ("openrouter", "reasoning-frontier-v1", resp)
+
+    real_plugin_llm = make_plugin_llm_for_test(
+        plugin_id="hermes-reflexion",
+        policy=_TrustPolicy(plugin_id="hermes-reflexion"),
+        sync_caller=_sync_caller,
+    )
+
+    cfg_overrides: dict[str, Any] = {"kpi_log_interval_turns": 0}
+    data_dir = tmp_path / "v012_data"
+    ctx = SimpleNamespace(
+        state=SimpleNamespace(data_dir=str(data_dir)),
+        get_config=lambda k, d=None: cfg_overrides.get(k, d),
+        redact_text=lambda s, force=False: s,
+        fork_origin=lambda: "",
+        in_delegated_child=lambda: False,
+        session_source=lambda: "cli",
+        llm=real_plugin_llm,
+    )
+    # aux_tasks_registered=False mirrors zero-config main-model routing without global _aux_tasks state
+    rt = ReflexionRuntime(ctx, registered_hold_stream=False, aux_tasks_registered=False)
+    caplog.set_level(logging.WARNING, logger=LOGGER_NAME)
+
+    def _drive_turn(turn_id: str, draft: str = "Service check returned 12 healthy nodes.") -> str | None:
+        rt.on_pre_llm_call(session_id="s-v012", turn_id=turn_id, user_message="Check nodes", platform="cli")
+        rt.on_post_tool_call(
+            tool_name="terminal",
+            args={"command": "kubectl get nodes"},
+            result='{"exit_code": 0, "output": "12 healthy nodes"}',
+            session_id="s-v012",
+            turn_id=turn_id,
+            status="ok",
+        )
+        out = rt.on_transform_llm_output(
+            response_text=draft,
+            session_id="s-v012",
+            turn_id=turn_id,
+            platform="cli",
+        )
+        rt.on_post_llm_call(
+            session_id="s-v012",
+            turn_id=turn_id,
+            assistant_response=out or draft,
+            platform="cli",
+        )
+        rt.on_session_end(session_id="s-v012", turn_id=turn_id, completed=True)
+        return out
+
+    # 1. Reasoning model emitting unfenced <think>...</think>\n{"flagged": false, "issues": []}
+    # Verify real PluginLlm returns parsed=None, content_type="text", usage.total_tokens=4200,
+    # and ReflexionRuntime recovers outcome="clean" with aux_tokens=4200 and max_tokens=2048!
+    think_clean_text = (
+        "<think>Checking <evidence_ledger_digest>: call#1 returned 12 healthy nodes. "
+        "Draft says 12 healthy nodes -> SUPPORTED.</think>\n"
+        '{"flagged": false, "issues": []}'
+    )
+    raw_reply.update(text=think_clean_text, tokens=4200, exc=None, sleep_s=0.0)
+    probe = real_plugin_llm.complete_structured(
+        instructions="Verify claims",
+        input=[{"type": "text", "text": "sample"}],
+        json_schema=VERIFIER_SCHEMA,
+        schema_name="reflexion.verifier",
+    )
+    assert probe.parsed is None
+    assert probe.content_type == "text"
+    assert probe.usage.total_tokens == 4200
+
+    raw_reply["seen_kwargs"].clear()
+    assert _drive_turn("t-think-clean") is None
+    assert raw_reply["seen_kwargs"][-1]["max_tokens"] == VERIFIER_MAX_TOKENS == 2048
+
+    events = read_jsonl_tail(data_dir / "telemetry.jsonl", limit=10)
+    assert events[-1]["outcome"] == OUTCOME_CLEAN
+    assert events[-1]["aux_tokens"] == 4200
+    assert events[-1]["codes"] == []
+
+    # 2. Prompt-compliance model emitting {"flagged": false} (missing "issues") or extra "claims": [...]
+    # Real PluginLlm raises ValueError from jsonschema.ValidationError; runtime recovers clean!
+    for idx, prompt_compliant_json in enumerate(
+        (
+            '{"flagged": false}',
+            '{"flagged": false, "claims": [{"claim": "12 nodes", "verdict": "SUPPORTED"}]}',
+        )
+    ):
+        raw_reply.update(text=prompt_compliant_json, tokens=1800, exc=None, sleep_s=0.0)
+        with pytest.raises(ValueError, match="did not match schema"):
+            real_plugin_llm.complete_structured(
+                instructions="Verify claims",
+                input=[{"type": "text", "text": "sample"}],
+                json_schema=VERIFIER_SCHEMA,
+                schema_name="reflexion.verifier",
+            )
+        assert _drive_turn(f"t-prompt-comp-{idx}") is None
+        ev = read_jsonl_tail(data_dir / "telemetry.jsonl", limit=1)[-1]
+        assert ev["outcome"] == OUTCOME_CLEAN
+        assert ev["codes"] == []
+
+    # Also verify <think>-wrapped flagged verifier + <thinking>-wrappedprose/fenced reflector patch!
+    call_step = {"n": 0}
+
+    def _two_stage_think_caller(**_kw: Any) -> tuple[str, str, Any]:
+        call_step["n"] += 1
+        if call_step["n"] == 1:
+            txt = (
+                "<think>Draft claims 99 nodes, ledger shows 12.</think>\n"
+                'Note: found 1 mismatch ({"detail": "count"}).\n'
+                '{"flagged": "true", "claims": [{"verdict": "CONTRADICTED", "confidence": "0.94", '
+                '"fix_directive": "Report 12 healthy nodes."}]}'
+            )
+            toks = 2600
+        else:
+            txt = (
+                "<thinking>Drafting grounded replacement.</thinking>\n"
+                "```json\n"
+                '{"reflection_lesson": "Match node counts strictly to kubectl output.", '
+                '"patched_response": "Service check returned 12 healthy nodes."}\n'
+                "```"
+            )
+            toks = 2900
+        resp = SimpleNamespace(
+            model="reasoning-frontier-v1",
+            choices=[SimpleNamespace(message=SimpleNamespace(content=txt))],
+            usage=SimpleNamespace(prompt_tokens=1000, completion_tokens=toks - 1000, total_tokens=toks),
+        )
+        return ("openrouter", "reasoning-frontier-v1", resp)
+
+    ctx.llm = make_plugin_llm_for_test(
+        plugin_id="hermes-reflexion",
+        policy=_TrustPolicy(plugin_id="hermes-reflexion"),
+        sync_caller=_two_stage_think_caller,
+    )
+    assert (
+        _drive_turn("t-think-patched", draft="Service check returned 99 healthy nodes.")
+        == "Service check returned 12 healthy nodes."
+    )
+    ev_patch = read_jsonl_tail(data_dir / "telemetry.jsonl", limit=1)[-1]
+    assert ev_patch["outcome"] == OUTCOME_PATCHED
+    assert ev_patch["aux_tokens"] == 5500
+    assert EVIDENCE_CONTRADICTION in ev_patch["codes"]
+    ctx.llm = real_plugin_llm
+
+    # 3. Empty output ("", aux_tokens=3100) -> verifier_error with ERR_LLM_EMPTY_OUTPUT across
+    # telemetry.jsonl, kpi_snapshot.json (by_reason_code), WARNING log, and /hermes-reflexion-stats reasons
+    caplog.clear()
+    raw_reply.update(text="", tokens=3100, exc=None, sleep_s=0.0)
+    assert _drive_turn("t-empty-out") is None
+    ev_empty = read_jsonl_tail(data_dir / "telemetry.jsonl", limit=1)[-1]
+    assert ev_empty["outcome"] == OUTCOME_VERIFIER_ERROR
+    assert ev_empty["aux_tokens"] == 3100
+    assert ev_empty["codes"] == [ERR_LLM_EMPTY_OUTPUT]
+    snap = TelemetryManager(data_dir).read_snapshot()
+    assert snap["by_reason_code"][ERR_LLM_EMPTY_OUTPUT] == 1
+    assert any(
+        "outcome=verifier_error" in rec.getMessage() and ERR_LLM_EMPTY_OUTPUT in rec.getMessage()
+        for rec in caplog.records
+    )
+    reasons_text = handle_slash_command("reasons", default_data_dir=data_dir)
+    assert ERR_LLM_EMPTY_OUTPUT in reasons_text
+
+    # 4. Unclosed <think>Checking claims... (even with draft JSON inside thought!) -> ERR_LLM_THINK_TRUNCATED
+    for trunc_idx, unclosed_think_payload in enumerate(
+        (
+            '<think>Should I output {"flagged": false, "issues": []}? Wait, call#1 failed...',
+            '<think>Step 1 ok.</think>\n<thinking>Maybe {"flagged": false, "issues": []}? Wait...',
+            'Let me verify:\n<think>```json\n{"flagged": false, "issues": []}\n``` wait...',
+        )
+    ):
+        raw_reply.update(
+            text=unclosed_think_payload,
+            tokens=2048,
+            exc=None,
+            sleep_s=0.0,
+        )
+        assert _drive_turn(f"t-think-trunc-{trunc_idx}") is None
+        ev_think_trunc = read_jsonl_tail(data_dir / "telemetry.jsonl", limit=1)[-1]
+        assert ev_think_trunc["outcome"] == OUTCOME_VERIFIER_ERROR
+        assert ev_think_trunc["codes"] == [ERR_LLM_THINK_TRUNCATED]
+
+    # Also verify a fenced ```json draft inside a CLOSED <think>...</think> block never overrides
+    # the real post-</think> JSON conclusion (even though PluginLlm._strip_code_fences picks first fence)!
+    fenced_draft_in_closed_think = (
+        "<think>Initial hypothesis:\n```json\n"
+        '{"flagged": true, "issues": [{"code": "EVIDENCE_CONTRADICTION", "confidence": 0.99, '
+        '"evidence_ref": "call#1:terminal", "fix_directive": "wrong scratchpad draft"}]}\n'
+        "```\nWait — re-checking call#1, 12 healthy nodes is accurate!</think>\n"
+        '{"flagged": false, "issues": []}'
+    )
+    raw_reply.update(text=fenced_draft_in_closed_think, tokens=1900, exc=None, sleep_s=0.0)
+    assert _drive_turn("t-fenced-draft-inside-closed-think") is None
+    ev_closed_fence = read_jsonl_tail(data_dir / "telemetry.jsonl", limit=1)[-1]
+    assert ev_closed_fence["outcome"] == OUTCOME_CLEAN
+    assert ev_closed_fence["codes"] == []
+
+    # 4b. Valid JSON mentioning literal "<think" inside string values (with or without leading
+    # closed <think>...</think> block, or split "<think>" / "</think>" across JSON fields) MUST NOT
+    # be falsely rejected as ERR_LLM_THINK_TRUNCATED!
+    from runtime import _recover_or_classify_structured_output
+
+    for prefix in ("", "<think>Checked ledger carefully.</think>\n"):
+        valid_patch_with_think_literal = (
+            prefix
+            + '{"reflection_lesson": "Preserve markdown examples accurately without fabricating outputs.", '
+            '"patched_response": "The tag <think is stripped on egress across all surfaces."}'
+        )
+        recovered_patch, _, err_code = _recover_or_classify_structured_output(
+            SimpleNamespace(text=valid_patch_with_think_literal, parsed=None),
+            schema_name="reflexion.reflect_patch",
+        )
+        assert err_code is None
+        assert recovered_patch is not None
+        assert (
+            recovered_patch["patched_response"]
+            == "The tag <think is stripped on egress across all surfaces."
+        )
+
+    split_tag_verifier_json = (
+        "<think>Found contradiction.</think>\n"
+        '{"flagged": true, "issues": [{"code": "EVIDENCE_CONTRADICTION", "confidence": 0.95, '
+        '"evidence_ref": "call#1:<think>", "fix_directive": "Remove stray </think> reference."}]}'
+    )
+    recovered_ver, _, ver_err = _recover_or_classify_structured_output(
+        SimpleNamespace(text=split_tag_verifier_json, parsed=None),
+        schema_name="reflexion.verifier",
+    )
+    assert ver_err is None
+    assert recovered_ver is not None and recovered_ver["flagged"] is True
+
+    # End-to-end reflect_patch via real make_plugin_llm_for_test where <think>...</think> precedes
+    # unfenced JSON whose patched_response contains literal "<think" (and fenced code snippet).
+    lit_step = {"n": 0}
+
+    def _literal_think_in_patch_caller(**_kw: Any) -> tuple[str, str, Any]:
+        lit_step["n"] += 1
+        if lit_step["n"] == 1:
+            txt = (
+                "<think>Draft says 99 nodes, ledger shows 12.</think>\n"
+                '{"flagged": true, "issues": [{"code": "EVIDENCE_CONTRADICTION", '
+                '"confidence": 0.96, "evidence_ref": "call#1:terminal", '
+                '"fix_directive": "Report 12 healthy nodes."}]}'
+            )
+        else:
+            txt = (
+                "<think>Preserving literal <think explanation while fixing node count.</think>\n"
+                '{"reflection_lesson": "Preserve markdown examples accurately without fabricating outputs.", '
+                '"patched_response": "Service check returned 12 healthy nodes. '
+                'The tag <think is stripped on egress."}'
+            )
+        resp = SimpleNamespace(
+            model="reasoning-frontier-v1",
+            choices=[SimpleNamespace(message=SimpleNamespace(content=txt))],
+            usage=SimpleNamespace(prompt_tokens=800, completion_tokens=400, total_tokens=1200),
+        )
+        return ("openrouter", "reasoning-frontier-v1", resp)
+
+    ctx.llm = make_plugin_llm_for_test(
+        plugin_id="hermes-reflexion",
+        policy=_TrustPolicy(plugin_id="hermes-reflexion"),
+        sync_caller=_literal_think_in_patch_caller,
+    )
+    assert (
+        _drive_turn(
+            "t-literal-think-in-json",
+            draft="Service check returned 99 healthy nodes. The tag <think is stripped on egress.",
+        )
+        == "Service check returned 12 healthy nodes. The tag <think is stripped on egress."
+    )
+    ctx.llm = real_plugin_llm
+
+    # 5. Mid-JSON truncation -> ERR_LLM_JSON_TRUNCATED (plus ERR_LLM_JSON_INVALID & ERR_LLM_NON_OBJECT_JSON)
+    raw_reply.update(
+        text='{"flagged": true, "issues": [{"code": "EVIDENCE_',
+        tokens=2048,
+        exc=None,
+        sleep_s=0.0,
+    )
+    assert _drive_turn("t-json-trunc") is None
+    ev_json_trunc = read_jsonl_tail(data_dir / "telemetry.jsonl", limit=1)[-1]
+    assert ev_json_trunc["outcome"] == OUTCOME_VERIFIER_ERROR
+    assert ev_json_trunc["codes"] == [ERR_LLM_JSON_TRUNCATED]
+
+    raw_reply.update(text="Unable to verify response at this time.", tokens=400, exc=None, sleep_s=0.0)
+    assert _drive_turn("t-json-invalid") is None
+    assert read_jsonl_tail(data_dir / "telemetry.jsonl", limit=1)[-1]["codes"] == [ERR_LLM_JSON_INVALID]
+
+    raw_reply.update(text="<think>done</think>\n[1, 2, 3]", tokens=400, exc=None, sleep_s=0.0)
+    assert _drive_turn("t-non-object") is None
+    assert read_jsonl_tail(data_dir / "telemetry.jsonl", limit=1)[-1]["codes"] == [ERR_LLM_NON_OBJECT_JSON]
+
+    # Plain integer flagged=1 must NOT coerce to bool True -> ERR_LLM_NON_OBJECT_JSON
+    raw_reply.update(text='<think>done</think>\n{"flagged": 1, "issues": []}', tokens=400, exc=None)
+    assert _drive_turn("t-int-flagged") is None
+    assert read_jsonl_tail(data_dir / "telemetry.jsonl", limit=1)[-1]["codes"] == [ERR_LLM_NON_OBJECT_JSON]
+
+    # 6. Nested schema ValidationError ({"flagged": True, "issues": [{"code": 123}]})
+    # settles as verifier_error with ERR_LLM_SCHEMA_INVALID.
+    raw_reply.update(
+        text='{"flagged": true, "issues": [{"code": 123}]}',
+        tokens=500,
+        exc=None,
+        sleep_s=0.0,
+    )
+    assert _drive_turn("t-schema-invalid") is None
+    ev_schema = read_jsonl_tail(data_dir / "telemetry.jsonl", limit=1)[-1]
+    assert ev_schema["outcome"] == OUTCOME_VERIFIER_ERROR
+    assert ev_schema["codes"] == [ERR_LLM_SCHEMA_INVALID]
+
+    # Unregistered task trust rejection (real PluginLlmTrustError) & provider RuntimeError
+    rt_unowned_task = ReflexionRuntime(ctx, registered_hold_stream=False, aux_tasks_registered=True)
+    rt_unowned_task.on_pre_llm_call(
+        session_id="s-trust", turn_id="t-trust", user_message="Check", platform="cli"
+    )
+    rt_unowned_task.on_post_tool_call(
+        tool_name="terminal", result='{"exit_code": 0}', session_id="s-trust", turn_id="t-trust", status="ok"
+    )
+    assert (
+        rt_unowned_task.on_transform_llm_output(
+            response_text="12 healthy nodes.", session_id="s-trust", turn_id="t-trust", platform="cli"
+        )
+        is None
+    )
+    assert read_jsonl_tail(data_dir / "telemetry.jsonl", limit=1)[-1]["codes"] == [ERR_LLM_UNAVAILABLE]
+
+    secret_exc_canary = "UPSTREAM_RAW_SECRET_BODY_9911"
+    raw_reply.update(text="", tokens=0, exc=RuntimeError(secret_exc_canary), sleep_s=0.0)
+    assert _drive_turn("t-provider-err") is None
+    assert read_jsonl_tail(data_dir / "telemetry.jsonl", limit=1)[-1]["codes"] == [ERR_LLM_PROVIDER_ERROR]
+    assert secret_exc_canary not in "\n".join(rec.getMessage() for rec in caplog.records)
+
+    # 7a. Deadline timeout -> verifier_timeout with ERR_LLM_DEADLINE_TIMEOUT
+    cfg_overrides["verifier_timeout_ms"] = 500
+    rt._cfg_cache.invalidate()
+    raw_reply.update(text="", tokens=0, exc=TimeoutError("provider deadline"), sleep_s=0.0)
+    assert _drive_turn("t-deadline-to") is None
+    ev_to = read_jsonl_tail(data_dir / "telemetry.jsonl", limit=1)[-1]
+    assert ev_to["outcome"] == OUTCOME_VERIFIER_TIMEOUT
+    assert ev_to["codes"] == [ERR_LLM_DEADLINE_TIMEOUT]
+
+    # 7b. Saturated worker semaphore / open circuit -> verifier_timeout with ERR_LLM_CIRCUIT_OPEN
+    held_slots = 0
+    while rt._inflight_llm_sem.acquire(blocking=False):
+        held_slots += 1
+    try:
+        assert _drive_turn("t-circuit-sem") is None
+    finally:
+        for _ in range(held_slots):
+            rt._inflight_llm_sem.release()
+    ev_circ = read_jsonl_tail(data_dir / "telemetry.jsonl", limit=1)[-1]
+    assert ev_circ["outcome"] == OUTCOME_VERIFIER_TIMEOUT
+    assert ev_circ["codes"] == [ERR_LLM_CIRCUIT_OPEN]
+
+    # Reset circuit strikes and test Stage-2 budget exhaustion -> reflector_timeout
+    # with ERR_LLM_BUDGET_EXHAUSTED.
+    rt._circuits.clear()
+    cfg_overrides.update({"total_budget_ms": 1250, "verifier_timeout_ms": 1500})
+    rt._cfg_cache.invalidate()
+    flagged_valid = json.dumps(
+        {
+            "flagged": True,
+            "issues": [
+                {
+                    "code": EVIDENCE_CONTRADICTION,
+                    "confidence": 0.95,
+                    "evidence_ref": "call#1:terminal",
+                    "fix_directive": "Report 12 healthy nodes.",
+                }
+            ],
+        }
+    )
+    # Stage-1 verifier gets stage_budget_ms = 1250 - 250 = 1000 ms; 0.36s pre-redact + 0.91s LLM
+    # completes Stage-1 cleanly (< 1000 ms) while total turn elapsed (1270 ms) >= 1250 ms budget!
+    ctx.redact_text = lambda s, force=False: (time.sleep(0.36) or s)
+    raw_reply.update(text=flagged_valid, tokens=900, exc=None, sleep_s=0.91)
+    assert _drive_turn("t-stage2-exhaust", draft="Service check returned 99 healthy nodes.") is None
+    ctx.redact_text = lambda s, force=False: s
+    ev_exhaust = read_jsonl_tail(data_dir / "telemetry.jsonl", limit=1)[-1]
+    assert ev_exhaust["outcome"] == OUTCOME_REFLECTOR_TIMEOUT
+    assert ev_exhaust["codes"] == [EVIDENCE_CONTRADICTION, ERR_LLM_BUDGET_EXHAUSTED]
+
+    final_snap = TelemetryManager(data_dir).read_snapshot()
+    assert verify_kpi_partition(final_snap["kpis"]) is True
+
+    # 8. Episodic memory reason_code NEVER records ERR_LLM_* diagnostic tokens even if
+    # _persist_lesson_safely is passed ERR_LLM_* or verdict.reason_codes is empty!
+    import runtime as runtime_mod
+    from episodic_memory import EpisodicMemoryStore
+    from verifier import VerificationVerdict
+
+    rt._persist_lesson_safely(
+        ctx_for_redact=ctx,
+        data_dir=data_dir,
+        session_id="s-mem-err-guard",
+        platform="cli",
+        tool_names=("terminal",),
+        reason_code=ERR_LLM_DEADLINE_TIMEOUT,
+        raw_lesson="Always verify command exit status before reporting completion.",
+        cfg=rt._cfg_cache.get(ctx, data_dir).cfg,
+    )
+
+    # Also test 2-iteration _run_verification_pipeline with empty verdict.reason_codes where
+    # iter 1 produces a valid lesson (gate-rejected) and iter 2 fails with TimeoutError:
+    cfg_overrides.update(
+        {"total_budget_ms": 12000, "verifier_timeout_ms": 6000, "max_reflexion_iterations": 2}
+    )
+    rt._cfg_cache.invalidate()
+    rt._circuits.clear()
+    orig_run_t2 = runtime_mod.run_tier2_verifier
+    iter_step = {"n": 0}
+
+    def _empty_codes_flagged_verifier(**_kw: Any) -> VerificationVerdict:
+        return VerificationVerdict(
+            flagged=True,
+            issues=(),
+            reason_codes=(),
+            tier1_ms=0.2,
+            verifier_ms=10.0,
+            used_llm=True,
+        )
+
+    def _iter1_lesson_iter2_timeout(**_kw: Any) -> tuple[str, str, Any]:
+        iter_step["n"] += 1
+        if iter_step["n"] == 1:
+            txt = json.dumps(
+                {
+                    "reflection_lesson": "Verify exact node counts against kubectl output every turn.",
+                    "patched_response": "x",  # fails GATE_LENGTH_DRIFT -> triggers iter 2
+                }
+            )
+            resp = SimpleNamespace(
+                model="reasoning-frontier-v1",
+                choices=[SimpleNamespace(message=SimpleNamespace(content=txt))],
+                usage=SimpleNamespace(prompt_tokens=200, completion_tokens=50, total_tokens=250),
+            )
+            return ("openrouter", "reasoning-frontier-v1", resp)
+        raise TimeoutError("iter 2 deadline")
+
+    runtime_mod.run_tier2_verifier = _empty_codes_flagged_verifier
+    try:
+        ctx.llm = make_plugin_llm_for_test(
+            plugin_id="hermes-reflexion",
+            policy=_TrustPolicy(plugin_id="hermes-reflexion"),
+            sync_caller=_iter1_lesson_iter2_timeout,
+        )
+        assert _drive_turn("t-empty-verdict-iter2-to") is None
+    finally:
+        runtime_mod.run_tier2_verifier = orig_run_t2
+        ctx.llm = real_plugin_llm
+
+    ev_empty_verdict = read_jsonl_tail(data_dir / "telemetry.jsonl", limit=1)[-1]
+    assert ev_empty_verdict["outcome"] == OUTCOME_REFLECTOR_TIMEOUT
+    assert ev_empty_verdict["codes"] == [ERR_LLM_DEADLINE_TIMEOUT]
+
+    mem_stats = EpisodicMemoryStore(data_dir / "episodic_memory.json").summary_stats()
+    assert all(not code.startswith("ERR_LLM_") for code in mem_stats["by_reason_code"])
+    assert mem_stats["by_reason_code"].get("GROUNDING_REFLECTION", 0) >= 1
+    assert verify_kpi_partition(TelemetryManager(data_dir).read_snapshot()["kpis"]) is True
 

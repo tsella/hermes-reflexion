@@ -1,5 +1,5 @@
 name: hermes-reflexion
-version: 0.1.1
+version: 0.1.2
 manifest_version: 2
 description: "Post-turn Reflexion (arXiv:2303.11366) plugin with generic evidence-grounding verification, cross-interface remediation, session episodic verbal memory, and zero-PII KPI & iteration latency telemetry"
 author: Tom Sella
@@ -53,15 +53,15 @@ config_schema:
     description: "Minimum Tier-2 claim violation confidence required to flag a draft response (clamped to 0.50..0.99)"
   total_budget_ms:
     type: int
-    default: 8000
+    default: 12000
     description: "Hard per-turn wall-clock budget in milliseconds across verification and reflection stages (clamped to 1000..20000 and below 0.5 * hook_callback_timeout when > 0)"
   verifier_timeout_ms:
     type: int
-    default: 3500
+    default: 6000
     description: "Per-call wall-clock deadline in milliseconds for the Tier-2 reflexion_verifier auxiliary LLM call (clamped to 500..15000)"
   reflector_timeout_ms:
     type: int
-    default: 4000
+    default: 6500
     description: "Per-call wall-clock deadline in milliseconds for the M_sr reflexion_reflector auxiliary LLM call (clamped to 500..15000)"
   memory_window_omega:
     type: int

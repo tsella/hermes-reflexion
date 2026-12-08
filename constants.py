@@ -7,7 +7,7 @@ from typing import Any, Final
 
 # Plugin identity & logger namespace
 PLUGIN_ID: Final[str] = "hermes-reflexion"
-PLUGIN_VERSION: Final[str] = "0.1.1"
+PLUGIN_VERSION: Final[str] = "0.1.2"
 LOGGER_NAME: Final[str] = "hermes_reflexion"
 
 # Registered Hermes auxiliary LLM task slots
@@ -64,14 +64,22 @@ SAFE_RECONCILE_EDIT_CHARS: dict[str, int] = {
 }
 
 # Operational wall-clock budgets, concurrency limits, and storage caps
-DEFAULT_TOTAL_BUDGET_MS: Final[int] = 8000
+DEFAULT_TOTAL_BUDGET_MS: Final[int] = 12000
 MIN_TOTAL_BUDGET_MS: Final[int] = 1000
 MAX_TOTAL_BUDGET_MS: Final[int] = 20000
 
-DEFAULT_VERIFIER_TIMEOUT_MS: Final[int] = 3500
-DEFAULT_REFLECTOR_TIMEOUT_MS: Final[int] = 4000
+DEFAULT_VERIFIER_TIMEOUT_MS: Final[int] = 6000
+DEFAULT_REFLECTOR_TIMEOUT_MS: Final[int] = 6500
 MIN_STAGE_TIMEOUT_MS: Final[int] = 500
 MAX_STAGE_TIMEOUT_MS: Final[int] = 15000
+
+# Reasoning-model-safe auxiliary LLM max_tokens budgets
+VERIFIER_MAX_TOKENS: Final[int] = 2048
+REFLECT_ONLY_MAX_TOKENS: Final[int] = 1024
+CLI_APPEND_NOTE_MAX_TOKENS: Final[int] = 1024
+REFLECT_PATCH_MIN_MAX_TOKENS: Final[int] = 2048
+REFLECT_PATCH_MAX_MAX_TOKENS: Final[int] = 4096
+REFLECT_PATCH_HEADROOM_TOKENS: Final[int] = 1280
 
 MIN_LLM_STAGE_BUDGET_MS: Final[int] = 1200
 STAGE_DEADLINE_SAFETY_MARGIN_MS: Final[int] = 250
@@ -176,6 +184,19 @@ GATE_SILENCE_PATCH: Final[str] = "GATE_SILENCE_PATCH"
 GATE_HARD_INVARIANT_FAILED: Final[str] = "GATE_HARD_INVARIANT_FAILED"
 GATE_LENGTH_DRIFT: Final[str] = "GATE_LENGTH_DRIFT"
 
+# Closed zero-PII diagnostic error & timeout sub-codes
+ERR_LLM_EMPTY_OUTPUT: Final[str] = "ERR_LLM_EMPTY_OUTPUT"
+ERR_LLM_THINK_TRUNCATED: Final[str] = "ERR_LLM_THINK_TRUNCATED"
+ERR_LLM_JSON_TRUNCATED: Final[str] = "ERR_LLM_JSON_TRUNCATED"
+ERR_LLM_JSON_INVALID: Final[str] = "ERR_LLM_JSON_INVALID"
+ERR_LLM_NON_OBJECT_JSON: Final[str] = "ERR_LLM_NON_OBJECT_JSON"
+ERR_LLM_SCHEMA_INVALID: Final[str] = "ERR_LLM_SCHEMA_INVALID"
+ERR_LLM_UNAVAILABLE: Final[str] = "ERR_LLM_UNAVAILABLE"
+ERR_LLM_PROVIDER_ERROR: Final[str] = "ERR_LLM_PROVIDER_ERROR"
+ERR_LLM_DEADLINE_TIMEOUT: Final[str] = "ERR_LLM_DEADLINE_TIMEOUT"
+ERR_LLM_BUDGET_EXHAUSTED: Final[str] = "ERR_LLM_BUDGET_EXHAUSTED"
+ERR_LLM_CIRCUIT_OPEN: Final[str] = "ERR_LLM_CIRCUIT_OPEN"
+
 # Gateway silence sentinels, POSIX negative-probe commands, test runners, and reserved filenames
 LIVE_GATEWAY_SILENT_MARKERS: Final[frozenset[str]] = frozenset({
     "[SILENT]",
@@ -227,7 +248,10 @@ RESERVED_DATA_FILENAMES: Final[frozenset[str]] = frozenset({
     "state.json",
 })
 
-# Structured LLM JSON Schemas for ctx.llm.complete_structured
+# Cross-provider portable JSON Schemas for ctx.llm.complete_structured
+# (OpenAI json_schema, Anthropic output_config.format.json_schema, Gemini response_schema,
+# OpenRouter, and jsonschema.validate: additionalProperties=False on every object,
+# zero minimum/maximum bounds, and zero union type arrays.)
 VERIFIER_SCHEMA: Final[dict[str, Any]] = {
     "type": "object",
     "properties": {
@@ -238,43 +262,41 @@ VERIFIER_SCHEMA: Final[dict[str, Any]] = {
                 "or explicit prompt constraint at or above the confidence threshold."
             ),
         },
-        "claims": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "claim": {"type": ["string", "null"]},
-                    "verdict": {"type": ["string", "null"]},
-                    "code": {"type": ["string", "null"]},
-                    "confidence": {
-                        "type": ["number", "null"],
-                        "minimum": 0.0,
-                        "maximum": 1.0,
-                    },
-                    "evidence_ref": {"type": ["string", "null"]},
-                    "fix_directive": {"type": ["string", "null"]},
-                },
-            },
-        },
         "issues": {
             "type": "array",
+            "description": "Empty array [] when flagged is false; otherwise 1..4 grounded violations.",
             "items": {
                 "type": "object",
                 "properties": {
-                    "code": {"type": ["string", "null"]},
-                    "severity": {"type": ["string", "null"]},
-                    "confidence": {
-                        "type": ["number", "null"],
-                        "minimum": 0.0,
-                        "maximum": 1.0,
+                    "code": {
+                        "type": "string",
+                        "description": (
+                            "Violation code: EVIDENCE_CONTRADICTION, UNSUPPORTED_FABRICATION, "
+                            "OMITTED_TOOL_FAILURE, or OMITTED_PROMPT_CONSTRAINT."
+                        ),
                     },
-                    "evidence_ref": {"type": ["string", "null"]},
-                    "fix_directive": {"type": ["string", "null"]},
+                    "confidence": {
+                        "type": "number",
+                        "description": "Confidence score between 0.0 and 1.0.",
+                    },
+                    "evidence_ref": {
+                        "type": "string",
+                        "description": "Concise ledger reference (e.g. 'call#2:terminal') or empty string.",
+                    },
+                    "fix_directive": {
+                        "type": "string",
+                        "description": (
+                            "Concise factual correction grounded strictly in the Evidence Ledger."
+                        ),
+                    },
                 },
+                "required": ["code", "confidence", "evidence_ref", "fix_directive"],
+                "additionalProperties": False,
             },
         },
     },
-    "required": ["flagged"],
+    "required": ["flagged", "issues"],
+    "additionalProperties": False,
 }
 
 REFLECTOR_PATCH_SCHEMA: Final[dict[str, Any]] = {
@@ -296,6 +318,7 @@ REFLECTOR_PATCH_SCHEMA: Final[dict[str, Any]] = {
         },
     },
     "required": ["reflection_lesson", "patched_response"],
+    "additionalProperties": False,
 }
 
 REFLECTOR_ONLY_SCHEMA: Final[dict[str, Any]] = {
@@ -310,6 +333,7 @@ REFLECTOR_ONLY_SCHEMA: Final[dict[str, Any]] = {
         },
     },
     "required": ["reflection_lesson"],
+    "additionalProperties": False,
 }
 
 
@@ -324,3 +348,4 @@ class BoundedLlmResponse:
     error_type: str | None = None
     duration_ms: float = 0.0
     total_tokens: int = 0
+    error_code: str | None = None
