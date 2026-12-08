@@ -1,0 +1,93 @@
+name: hermes-reflexion
+version: 0.1.0
+manifest_version: 2
+description: "Post-turn Reflexion (arXiv:2303.11366) plugin with generic evidence-grounding verification, cross-interface remediation, session episodic verbal memory, and zero-PII KPI & iteration latency telemetry"
+author: Tom Sella
+license: MIT
+homepage: https://github.com/tsella/hermes-reflexion
+provides_hooks:
+  - pre_llm_call
+  - post_tool_call
+  - post_api_request
+  - pre_verify
+  - transform_llm_output
+  - post_llm_call
+  - on_session_end
+  - on_session_finalize
+tags:
+  - reflexion
+  - grounding
+  - verification
+  - hallucination-detection
+  - episodic-memory
+  - telemetry
+  - guardrails
+config_schema:
+  stream_mode:
+    type: str
+    default: reconcile
+    description: "Execution and delivery mode: 'reconcile' (default, 0 ms streaming delay on clean turns + in-place surface reconciliation), 'hold' (strict zero-leak pre-delivery hold_stream gate), 'observe_only' (foreground verification + verbal memory without live rewrites), or 'async_audit' (0 ms foreground LLM latency, background verification + verbal memory)"
+  enable_llm_verifier:
+    type: bool
+    default: true
+    description: "Enable Tier-2 structured atomic claim-vs-evidence grounding judge via reflexion_verifier (false runs 0-token deterministic Tier-1 checks only)"
+  enable_in_turn_pre_verify:
+    type: bool
+    default: true
+    description: "Enable in-turn Actor retry via pre_verify on coding or held file-edit turns in reconcile and hold modes (attempt 0)"
+  max_reflexion_iterations:
+    type: int
+    default: 1
+    description: "Maximum Self-Reflection (M_sr) patch and monotonic re-verification iterations per flagged turn (clamped to 1..2)"
+  min_tool_calls_for_llm:
+    type: int
+    default: 1
+    description: "Minimum tool calls in the turn Evidence Ledger required to trigger Tier-2 LLM verification unless a Tier-1 Risk Signal fired (clamped to 0..10)"
+  verify_toolless_turns:
+    type: bool
+    default: false
+    description: "Verify turns with zero tool calls and zero structural prompt constraints (keep false to prevent ungrounded intrinsic self-correction regressions)"
+  flag_confidence_threshold:
+    type: float
+    default: 0.75
+    description: "Minimum Tier-2 claim violation confidence required to flag a draft response (clamped to 0.50..0.99)"
+  total_budget_ms:
+    type: int
+    default: 8000
+    description: "Hard per-turn wall-clock budget in milliseconds across verification and reflection stages (clamped to 1000..20000 and below 0.5 * hook_callback_timeout when > 0)"
+  verifier_timeout_ms:
+    type: int
+    default: 3500
+    description: "Per-call wall-clock deadline in milliseconds for the Tier-2 reflexion_verifier auxiliary LLM call (clamped to 500..15000)"
+  reflector_timeout_ms:
+    type: int
+    default: 4000
+    description: "Per-call wall-clock deadline in milliseconds for the M_sr reflexion_reflector auxiliary LLM call (clamped to 500..15000)"
+  memory_window_omega:
+    type: int
+    default: 3
+    description: "Shinn et al. sliding episodic verbal memory window size Omega injected via KV-cache-safe pre_llm_call context (clamped to 0..5; 0 disables episodic injection)"
+  memory_ttl_hours:
+    type: int
+    default: 72
+    description: "Time-to-live expiry horizon in hours for stored verbal reflection lessons (clamped to 1..720)"
+  cross_session_memory:
+    type: bool
+    default: false
+    description: "Share sanitized verbal reflections across sessions by platform instead of isolating strictly per session_id (keep false on multi-user gateways)"
+  cli_stream_patch_style:
+    type: str
+    default: replace
+    description: "Classic CLI interactive REPL patch style: 'replace' (default, keeps state.db pure) or 'append_note' (appends concise grounding note on interactive REPL turns)"
+  kpi_log_interval_turns:
+    type: int
+    default: 25
+    description: "Evaluated-turn cadence for low-volume INFO KPI rollup log lines (clamped to 0..1000; 0 disables periodic rollups)"
+  rolling_window:
+    type: int
+    default: 50
+    description: "Default rolling window W of evaluated turns for latency percentiles (p50/p95/max) and /hermes-reflexion-stats reports (clamped to 5..500)"
+  evaluate_subagents:
+    type: bool
+    default: false
+    description: "Evaluate delegated subagent child turns (ctx.in_delegated_child()) instead of fast-skipping them"

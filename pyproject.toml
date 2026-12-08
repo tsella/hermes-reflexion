@@ -1,0 +1,18 @@
+# Tooling-only developer configuration for ruff and pytest.
+# Intentionally omits [project] and [build-system] so Hermes PM treats this
+# directory as a zero-dependency native Manifest v2 plugin without uv workspace builds.
+
+[tool.ruff]
+target-version = "py311"
+line-length = 110
+
+[tool.ruff.lint]
+# N999: Hermes plugin directory name is hyphenated ('hermes-reflexion').
+# BLE001 / S110: Fail-open hook boundaries and best-effort OS permission/fsync guards.
+ignore = ["N999", "BLE001", "S110"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*.py" = ["E402"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

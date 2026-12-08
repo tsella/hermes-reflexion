@@ -1,0 +1,326 @@
+"""Tokenized defaults, caps, reason codes, KPI enums, and JSON schemas for ``hermes-reflexion``."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Final
+
+# Plugin identity & logger namespace
+PLUGIN_ID: Final[str] = "hermes-reflexion"
+PLUGIN_VERSION: Final[str] = "0.1.0"
+LOGGER_NAME: Final[str] = "hermes_reflexion"
+
+# Registered Hermes auxiliary LLM task slots
+AUX_TASK_VERIFIER: Final[str] = "reflexion_verifier"
+AUX_TASK_REFLECTOR: Final[str] = "reflexion_reflector"
+
+# Static zero-PII audit purpose tokens passed to ctx.llm.complete_structured
+PURPOSE_TIER2_VERIFY: Final[str] = "tier2_verify"
+PURPOSE_REFLECT_PATCH: Final[str] = "reflect_patch"
+PURPOSE_REFLECT_ONLY: Final[str] = "reflect_only"
+
+# Execution / delivery modes & classic CLI patch styles
+STREAM_MODES: Final[tuple[str, ...]] = ("reconcile", "hold", "observe_only", "async_audit")
+CLI_PATCH_STYLES: Final[tuple[str, ...]] = ("replace", "append_note")
+
+DEFAULT_STREAM_MODE: Final[str] = "reconcile"
+DEFAULT_CLI_PATCH_STYLE: Final[str] = "replace"
+DEFAULT_ENABLE_LLM_VERIFIER: Final[bool] = True
+DEFAULT_ENABLE_IN_TURN_PRE_VERIFY: Final[bool] = True
+DEFAULT_MAX_REFLEXION_ITERATIONS: Final[int] = 1
+MIN_REFLEXION_ITERATIONS: Final[int] = 1
+MAX_REFLEXION_ITERATIONS: Final[int] = 2
+DEFAULT_MIN_TOOL_CALLS_FOR_LLM: Final[int] = 1
+MIN_MIN_TOOL_CALLS_FOR_LLM: Final[int] = 0
+MAX_MIN_TOOL_CALLS_FOR_LLM: Final[int] = 10
+DEFAULT_VERIFY_TOOLLESS_TURNS: Final[bool] = False
+DEFAULT_FLAG_CONFIDENCE_THRESHOLD: Final[float] = 0.75
+MIN_FLAG_CONFIDENCE_THRESHOLD: Final[float] = 0.50
+MAX_FLAG_CONFIDENCE_THRESHOLD: Final[float] = 0.99
+MIN_MEMORY_WINDOW_OMEGA: Final[int] = 0
+MIN_MEMORY_TTL_HOURS: Final[int] = 1
+MAX_MEMORY_TTL_HOURS: Final[int] = 720
+DEFAULT_CROSS_SESSION_MEMORY: Final[bool] = False
+MIN_KPI_LOG_INTERVAL_TURNS: Final[int] = 0
+MAX_KPI_LOG_INTERVAL_TURNS: Final[int] = 1000
+MIN_ROLLING_WINDOW: Final[int] = 5
+MAX_ROLLING_WINDOW: Final[int] = 500
+DEFAULT_EVALUATE_SUBAGENTS: Final[bool] = False
+
+# Host hook timeout defaults (matching hermes_cli.plugins_dispatch)
+DEFAULT_HOOK_CALLBACK_TIMEOUT_SECONDS: Final[float] = 30.0
+MAX_HOOK_CALLBACK_TIMEOUT_SECONDS: Final[float] = 600.0
+
+# Single-bubble safe in-place edit character limits when gateway streaming is active (P0-5, P1-B)
+SAFE_RECONCILE_EDIT_CHARS: dict[str, int] = {
+    "discord": 1850,
+    "slack": 3400,
+    "google_chat": 3600,
+    "dingtalk": 3600,
+    "whatsapp": 3800,
+    "matrix": 3800,
+    "mattermost": 3800,
+    "telegram": 3900,
+}
+
+# Operational wall-clock budgets, concurrency limits, and storage caps
+DEFAULT_TOTAL_BUDGET_MS: Final[int] = 8000
+MIN_TOTAL_BUDGET_MS: Final[int] = 1000
+MAX_TOTAL_BUDGET_MS: Final[int] = 20000
+
+DEFAULT_VERIFIER_TIMEOUT_MS: Final[int] = 3500
+DEFAULT_REFLECTOR_TIMEOUT_MS: Final[int] = 4000
+MIN_STAGE_TIMEOUT_MS: Final[int] = 500
+MAX_STAGE_TIMEOUT_MS: Final[int] = 15000
+
+MIN_LLM_STAGE_BUDGET_MS: Final[int] = 1200
+STAGE_DEADLINE_SAFETY_MARGIN_MS: Final[int] = 250
+
+MAX_INFLIGHT_LLM_WORKERS: Final[int] = 4
+MAX_INFLIGHT_TURNS: Final[int] = 256
+TURN_STATE_TTL_SECONDS: Final[float] = 3600.0
+
+CIRCUIT_BREAKER_STRIKE_THRESHOLD: Final[int] = 3
+CIRCUIT_BREAKER_COOLDOWN_SECONDS: Final[float] = 60.0
+CONFIG_CACHE_TTL_SECONDS: Final[float] = 2.0
+
+MAX_EVIDENCE_ITEMS_PER_TURN: Final[int] = 24
+MAX_EVIDENCE_EXCERPT_CHARS: Final[int] = 1600
+MAX_TOTAL_EVIDENCE_PROMPT_CHARS: Final[int] = 12000
+MAX_CLAIMS_EVALUATED: Final[int] = 8
+
+PATCH_MIN_LENGTH_RATIO: Final[float] = 0.25
+PATCH_MAX_LENGTH_RATIO: Final[float] = 2.5
+
+DEFAULT_MEMORY_WINDOW_OMEGA: Final[int] = 3
+MAX_MEMORY_WINDOW_OMEGA: Final[int] = 5
+DEFAULT_MEMORY_TTL_HOURS: Final[int] = 72
+MAX_REFLECTION_LESSON_CHARS: Final[int] = 280
+MIN_REFLECTION_LESSON_CHARS: Final[int] = 20
+MAX_MEMORY_INJECT_CHARS: Final[int] = 900
+MAX_EPISODIC_FILE_BYTES: Final[int] = 65536
+MAX_EPISODIC_BUCKETS: Final[int] = 128
+
+MAX_TELEMETRY_BYTES: Final[int] = 5 * 1024 * 1024
+MAX_SNAPSHOT_LATENCY_SAMPLES: Final[int] = 500
+DEFAULT_KPI_LOG_INTERVAL_TURNS: Final[int] = 25
+DEFAULT_ROLLING_WINDOW: Final[int] = 50
+
+STORE_FILE_MODE: Final[int] = 0o600
+STORE_DIR_MODE: Final[int] = 0o700
+JSONL_TAIL_CHUNK_BYTES: Final[int] = 65536
+
+# Closed 8-state KPI outcomes & partition tuples (Plan §6.1, P1-1, P1-D)
+OUTCOME_SKIPPED: Final[str] = "skipped"
+OUTCOME_CLEAN: Final[str] = "clean"
+OUTCOME_VERIFIER_TIMEOUT: Final[str] = "verifier_timeout"
+OUTCOME_VERIFIER_ERROR: Final[str] = "verifier_error"
+OUTCOME_PATCHED: Final[str] = "patched"
+OUTCOME_REFLECTED_ONLY: Final[str] = "reflected_only"
+OUTCOME_REJECTED: Final[str] = "rejected"
+OUTCOME_REFLECTOR_TIMEOUT: Final[str] = "reflector_timeout"
+OUTCOME_REFLECTOR_ERROR: Final[str] = "reflector_error"
+
+EVALUATED_OUTCOMES: Final[tuple[str, ...]] = (
+    OUTCOME_CLEAN,
+    OUTCOME_VERIFIER_TIMEOUT,
+    OUTCOME_VERIFIER_ERROR,
+    OUTCOME_PATCHED,
+    OUTCOME_REFLECTED_ONLY,
+    OUTCOME_REJECTED,
+    OUTCOME_REFLECTOR_TIMEOUT,
+    OUTCOME_REFLECTOR_ERROR,
+)
+FLAGGED_OUTCOMES: Final[tuple[str, ...]] = (
+    OUTCOME_PATCHED,
+    OUTCOME_REFLECTED_ONLY,
+    OUTCOME_REJECTED,
+    OUTCOME_REFLECTOR_TIMEOUT,
+    OUTCOME_REFLECTOR_ERROR,
+)
+TIMEOUT_OUTCOMES: Final[tuple[str, ...]] = (
+    OUTCOME_VERIFIER_TIMEOUT,
+    OUTCOME_REFLECTOR_TIMEOUT,
+)
+ERROR_OUTCOMES: Final[tuple[str, ...]] = (
+    OUTCOME_VERIFIER_ERROR,
+    OUTCOME_REFLECTOR_ERROR,
+)
+
+# Tier-0 skip codes
+SKIP_INTERNAL_FORK: Final[str] = "SKIP_INTERNAL_FORK"
+SKIP_ABORTED_OR_EMPTY: Final[str] = "SKIP_ABORTED_OR_EMPTY"
+SKIP_SILENCE_SENTINEL: Final[str] = "SKIP_SILENCE_SENTINEL"
+SKIP_NO_GROUNDING_SURFACE: Final[str] = "SKIP_NO_GROUNDING_SURFACE"
+
+# Tier-1 hard structural invariants & execution risk signals
+T1_INVALID_REQUESTED_JSON: Final[str] = "T1_INVALID_REQUESTED_JSON"
+T1_TRUNCATED_UNCLOSED_FENCE: Final[str] = "T1_TRUNCATED_UNCLOSED_FENCE"
+T1_SIGNAL_UNRESOLVED_TOOL_ERROR: Final[str] = "T1_SIGNAL_UNRESOLVED_TOOL_ERROR"
+T1_SIGNAL_FAILED_TEST_RUN: Final[str] = "T1_SIGNAL_FAILED_TEST_RUN"
+
+# Tier-2 semantic grounding violation codes
+EVIDENCE_CONTRADICTION: Final[str] = "EVIDENCE_CONTRADICTION"
+UNSUPPORTED_FABRICATION: Final[str] = "UNSUPPORTED_FABRICATION"
+OMITTED_TOOL_FAILURE: Final[str] = "OMITTED_TOOL_FAILURE"
+OMITTED_PROMPT_CONSTRAINT: Final[str] = "OMITTED_PROMPT_CONSTRAINT"
+
+# Remediation, surface-safety, and operational reason codes
+SPLIT_EDIT_GUARD: Final[str] = "SPLIT_EDIT_GUARD"
+PRE_VERIFY_RETRY_RESOLVED: Final[str] = "PRE_VERIFY_RETRY_RESOLVED"
+STREAM_MODE_RELOAD_REQUIRED: Final[str] = "STREAM_MODE_RELOAD_REQUIRED"
+
+# Monotonic Re-Verification Gate rejection codes
+GATE_EMPTY_PATCH: Final[str] = "GATE_EMPTY_PATCH"
+GATE_SILENCE_PATCH: Final[str] = "GATE_SILENCE_PATCH"
+GATE_HARD_INVARIANT_FAILED: Final[str] = "GATE_HARD_INVARIANT_FAILED"
+GATE_LENGTH_DRIFT: Final[str] = "GATE_LENGTH_DRIFT"
+
+# Gateway silence sentinels, POSIX negative-probe commands, test runners, and reserved filenames
+LIVE_GATEWAY_SILENT_MARKERS: Final[frozenset[str]] = frozenset({
+    "[SILENT]",
+    "SILENT",
+    "NO_REPLY",
+    "NO REPLY",
+    "[静默]",
+    "静默",
+    "[沉默]",
+    "沉默",
+    "[审核]",
+    "审核",
+})
+
+BENIGN_EXIT1_COMMANDS: Final[frozenset[str]] = frozenset({
+    "grep",
+    "rg",
+    "egrep",
+    "fgrep",
+    "diff",
+    "cmp",
+    "test",
+    "[",
+    "which",
+    "lsof",
+    "pgrep",
+})
+
+TEST_RUNNER_PREFIXES: Final[tuple[str, ...]] = (
+    "pytest",
+    "python -m pytest",
+    "python3 -m pytest",
+    "cargo test",
+    "npm test",
+    "pnpm test",
+    "yarn test",
+    "go test",
+    "ruff",
+    "mypy",
+    "tsc",
+    "scripts/run_tests.sh",
+)
+
+RESERVED_DATA_FILENAMES: Final[frozenset[str]] = frozenset({
+    "episodic_memory.json",
+    "telemetry.jsonl",
+    "telemetry.jsonl.1",
+    "kpi_snapshot.json",
+    "state.json",
+})
+
+# Structured LLM JSON Schemas for ctx.llm.complete_structured
+VERIFIER_SCHEMA: Final[dict[str, Any]] = {
+    "type": "object",
+    "properties": {
+        "flagged": {
+            "type": "boolean",
+            "description": (
+                "True iff at least one evidence-bound claim violates the Evidence Ledger "
+                "or explicit prompt constraint at or above the confidence threshold."
+            ),
+        },
+        "claims": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "claim": {"type": ["string", "null"]},
+                    "verdict": {"type": ["string", "null"]},
+                    "code": {"type": ["string", "null"]},
+                    "confidence": {
+                        "type": ["number", "null"],
+                        "minimum": 0.0,
+                        "maximum": 1.0,
+                    },
+                    "evidence_ref": {"type": ["string", "null"]},
+                    "fix_directive": {"type": ["string", "null"]},
+                },
+            },
+        },
+        "issues": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "code": {"type": ["string", "null"]},
+                    "severity": {"type": ["string", "null"]},
+                    "confidence": {
+                        "type": ["number", "null"],
+                        "minimum": 0.0,
+                        "maximum": 1.0,
+                    },
+                    "evidence_ref": {"type": ["string", "null"]},
+                    "fix_directive": {"type": ["string", "null"]},
+                },
+            },
+        },
+    },
+    "required": ["flagged"],
+}
+
+REFLECTOR_PATCH_SCHEMA: Final[dict[str, Any]] = {
+    "type": "object",
+    "properties": {
+        "reflection_lesson": {
+            "type": "string",
+            "description": (
+                "Concise zero-PII operational reminder (<= 280 chars) capturing the grounding "
+                "failure mode to avoid on subsequent turns."
+            ),
+        },
+        "patched_response": {
+            "type": "string",
+            "description": (
+                "Grounded replacement assistant response strictly entailed by the Evidence Ledger, "
+                "preserving redaction sentinels and disclosing unresolved tool failures honestly."
+            ),
+        },
+    },
+    "required": ["reflection_lesson", "patched_response"],
+}
+
+REFLECTOR_ONLY_SCHEMA: Final[dict[str, Any]] = {
+    "type": "object",
+    "properties": {
+        "reflection_lesson": {
+            "type": "string",
+            "description": (
+                "Concise zero-PII operational reminder (<= 280 chars) capturing the grounding "
+                "failure mode to avoid on subsequent turns."
+            ),
+        },
+    },
+    "required": ["reflection_lesson"],
+}
+
+
+@dataclass(frozen=True)
+class BoundedLlmResponse:
+    """Result envelope returned by ``runtime._call_llm_bounded``."""
+
+    ok: bool
+    parsed: dict[str, Any] | None = None
+    raw_text: str = ""
+    timed_out: bool = False
+    error_type: str | None = None
+    duration_ms: float = 0.0
+    total_tokens: int = 0
