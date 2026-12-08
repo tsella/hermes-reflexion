@@ -18,9 +18,11 @@ from __future__ import annotations
 
 import concurrent.futures
 import contextvars
+import inspect
 import json
 import logging
 import os
+import re
 import secrets
 import threading
 import time
@@ -133,7 +135,7 @@ try:
 except Exception:  # pragma: no cover - standalone execution outside Hermes environment
     _gw_get_session_env = None  # type: ignore[assignment]
 
-__all__ = ["ReflexionRuntime"]
+__all__ = ["ReflexionRuntime", "call_with_supported_kwargs"]
 
 # Tokenized runtime operational limits & static telemetry codes
 ASYNC_AUDIT_MAX_WORKERS: Final[int] = 2
@@ -146,6 +148,72 @@ SKIP_ASYNC_QUEUE_SATURATED: Final[str] = "SKIP_ASYNC_QUEUE_SATURATED"
 SINGLE_QUERY_ENV_VAR: Final[str] = "HERMES_SINGLE_QUERY_SESSION"
 EPISODIC_MEMORY_FILENAME: Final[str] = "episodic_memory.json"
 _FALSY_STRINGS: Final[frozenset[str]] = frozenset({"0", "false", "no", "off"})
+_UNEXPECTED_KWARG_RE: Final[re.Pattern[str]] = re.compile(
+    r"unexpected keyword argument\s+['\"`]([A-Za-z_][A-Za-z0-9_]*)['\"`]"
+)
+
+
+def call_with_supported_kwargs(
+    target_fn: Callable[..., Any],
+    invoke_fn: Callable[..., Any],
+    *,
+    optional_kwargs: Mapping[str, Any] | None = None,
+) -> tuple[Any, frozenset[str]]:
+    """Invoke ``invoke_fn(**accepted_optional_kwargs)`` across Hermes ``PluginContext`` versions.
+
+    Negotiates optional newer keyword arguments in two stages:
+      1. ``inspect.signature(target_fn)`` pre-filtering when ``target_fn`` exposes an explicit
+         parameter list without ``**kwargs`` (zero exception overhead on in-process ``PluginContext``).
+      2. Iterative ``(TypeError, RuntimeError)`` retry stripping rejected optional keyword arguments
+         when ``target_fn`` is a ``(*args, **kwargs)`` proxy (such as ``RemotePluginContext``'s
+         ``functools.partial`` bridge raising ``TypeError`` or ``PluginHostError``) or an opaque
+         callable. Unrelated ``TypeError``/``RuntimeError`` exceptions inside the callee propagate.
+    """
+    opt = dict(optional_kwargs) if optional_kwargs else {}
+    if not opt:
+        return invoke_fn(), frozenset()
+
+    try:
+        params = inspect.signature(target_fn).parameters
+    except (TypeError, ValueError):
+        active_opt = dict(opt)
+    else:
+        if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            active_opt = dict(opt)
+        else:
+            accepted_names = {
+                name
+                for name, param in params.items()
+                if param.kind
+                in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+            }
+            active_opt = {k: v for k, v in opt.items() if k in accepted_names}
+
+    max_retries = len(active_opt)
+    for _ in range(max_retries + 1):
+        try:
+            return invoke_fn(**active_opt), frozenset(active_opt)
+        except (TypeError, RuntimeError) as exc:
+            if not active_opt:
+                raise
+            msg = str(exc)
+            if "unexpected keyword argument" not in msg:
+                raise
+            match = _UNEXPECTED_KWARG_RE.search(msg)
+            if match is not None:
+                bad_key = match.group(1)
+                if bad_key not in active_opt:
+                    raise
+                active_opt.pop(bad_key, None)
+                continue
+            mentioned = [k for k in active_opt if k in msg]
+            if mentioned:
+                for k in mentioned:
+                    active_opt.pop(k, None)
+            else:
+                active_opt.pop(next(reversed(active_opt)), None)
+
+    return invoke_fn(), frozenset()
 
 
 def _scope_key(data_dir: Path) -> str:
@@ -267,9 +335,16 @@ class _TurnState:
 class ReflexionRuntime:
     """Coordinates Reflexion verification, remediation, episodic memory, and KPI telemetry."""
 
-    def __init__(self, ctx: Any, *, registered_hold_stream: bool = False) -> None:
+    def __init__(
+        self,
+        ctx: Any,
+        *,
+        registered_hold_stream: bool = False,
+        aux_tasks_registered: bool = True,
+    ) -> None:
         self.ctx = ctx
         self.registered_hold_stream: bool = bool(registered_hold_stream)
+        self._aux_tasks_registered: bool = bool(aux_tasks_registered)
         self._cfg_cache = ProfileConfigCache(ttl_seconds=CONFIG_CACHE_TTL_SECONDS)
         self._turn_ref_salt: str = secrets.token_hex(16)
 
@@ -739,16 +814,22 @@ class ReflexionRuntime:
 
         def _worker() -> None:
             try:
-                outcome_box["result"] = complete_fn(
-                    instructions=instructions,
-                    input=[{"type": "text", "text": input_text}],
-                    json_schema=json_schema,
-                    schema_name=schema_name,
-                    purpose=purpose,
-                    task=aux_task,
-                    temperature=0.0,
-                    max_tokens=int(max_tokens),
-                    timeout=stage_timeout_s,
+                opt_llm_kwargs: dict[str, Any] = {"purpose": purpose}
+                if self._aux_tasks_registered:
+                    opt_llm_kwargs["task"] = aux_task
+                outcome_box["result"], _ = call_with_supported_kwargs(
+                    complete_fn,
+                    lambda **kw: complete_fn(
+                        instructions=instructions,
+                        input=[{"type": "text", "text": input_text}],
+                        json_schema=json_schema,
+                        schema_name=schema_name,
+                        temperature=0.0,
+                        max_tokens=int(max_tokens),
+                        timeout=stage_timeout_s,
+                        **kw,
+                    ),
+                    optional_kwargs=opt_llm_kwargs,
                 )
             except BaseException as exc:  # pragma: no cover - captured & classified on caller thread
                 outcome_box["exc"] = exc

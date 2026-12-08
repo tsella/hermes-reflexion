@@ -7,7 +7,7 @@ from typing import Any, Final
 
 # Plugin identity & logger namespace
 PLUGIN_ID: Final[str] = "hermes-reflexion"
-PLUGIN_VERSION: Final[str] = "0.1.0"
+PLUGIN_VERSION: Final[str] = "0.1.1"
 LOGGER_NAME: Final[str] = "hermes_reflexion"
 
 # Registered Hermes auxiliary LLM task slots

@@ -4,6 +4,14 @@ All notable changes to `hermes-reflexion` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-07
+
+### Fixed
+- **Cross-Version `PluginContext` & `RemotePluginContext` Signature Compatibility (`__init__.py`, `runtime.py`)**:
+  - Resolved a load-time `TypeError` (`unexpected keyword argument 'busy_policy'`) on Hermes installations built prior to commit `f476899bbd` (`2026-11-28`), where `busy_policy` existed on built-in `CommandDef` entries (`2006cd5895`, `2026-07-29`) before being exposed on `PluginContext.register_command`.
+  - Added two-phase optional keyword negotiation (`call_with_supported_kwargs`): static `inspect.signature` filtering (`VAR_KEYWORD`-aware) for in-process `PluginContext` methods, paired with iterative `TypeError` / `PluginHostError` (`RuntimeError`) retry stripping rejected optional keyword arguments across subprocess-isolated `RemotePluginContext` (`functools.partial`) proxies without masking internal errors.
+  - Guarded optional `PluginContext` capabilities and evolutionary parameters across `ctx.register_command` (`busy_policy`, `argument_mode`), `ctx.register_hook` (`hold_stream`, recording `registered_hold_stream` truthfully only when accepted by the host), `ctx.register_auxiliary_task` (`inherit_from`), `ctx.register_cli_command` (`description`), `ctx.on_unload`, and `ctx.llm.complete_structured` (`purpose`, `task`).
+
 ## [0.1.0] - 2026-12-07
 
 Initial production release of `hermes-reflexion`, implementing an evidence-grounded post-turn **Reflexion** loop ([arXiv:2303.11366v4](https://arxiv.org/abs/2303.11366), Shinn et al., NeurIPS 2023) for [`NousResearch/hermes-agent`](https://github.com/NousResearch/hermes-agent), explicitly guarded against ungrounded intrinsic self-correction regressions per Huang et al. ([arXiv:2310.01798](https://arxiv.org/abs/2310.01798), ICLR 2024).

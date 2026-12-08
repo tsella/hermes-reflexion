@@ -21,7 +21,7 @@ try:
     from .config import ReflexionConfig
     from .constants import AUX_TASK_REFLECTOR, AUX_TASK_VERIFIER
     from .reporter import REPORT_FORMATS, REPORT_SECTIONS, handle_slash_command, run_report_command
-    from .runtime import ReflexionRuntime
+    from .runtime import ReflexionRuntime, call_with_supported_kwargs
 except ImportError:
     from config import ReflexionConfig  # type: ignore[no-redef]
     from constants import AUX_TASK_REFLECTOR, AUX_TASK_VERIFIER  # type: ignore[no-redef]
@@ -31,48 +31,74 @@ except ImportError:
         handle_slash_command,
         run_report_command,
     )
-    from runtime import ReflexionRuntime  # type: ignore[no-redef]
+    from runtime import ReflexionRuntime, call_with_supported_kwargs  # type: ignore[no-redef]
 
 __all__ = ["register"]
 
 
 def register(ctx: Any) -> None:
     """Register auxiliary LLM slots, 8 narrow-signature hooks, unload cleanup, and stats commands."""
-    ctx.register_auxiliary_task(
-        AUX_TASK_VERIFIER,
-        display_name="Reflexion Grounding Verifier",
-        description=(
-            "Tier-2 structured atomic claim-vs-evidence grounding judge over the redacted "
-            "turn Evidence Ledger."
-        ),
-        inherit_from="background_review",
-    )
-    ctx.register_auxiliary_task(
-        AUX_TASK_REFLECTOR,
-        display_name="Reflexion Verbal Self-Reflector & Patcher",
-        description=(
-            "Grounded response remediation and concise zero-PII episodic verbal reflection "
-            "synthesis."
-        ),
-        inherit_from="background_review",
-    )
+    register_aux_fn = getattr(ctx, "register_auxiliary_task", None)
+    aux_tasks_registered = callable(register_aux_fn)
+    if aux_tasks_registered:
+        call_with_supported_kwargs(
+            register_aux_fn,
+            lambda **kw: ctx.register_auxiliary_task(
+                AUX_TASK_VERIFIER,
+                display_name="Reflexion Grounding Verifier",
+                description=(
+                    "Tier-2 structured atomic claim-vs-evidence grounding judge over the redacted "
+                    "turn Evidence Ledger."
+                ),
+                **kw,
+            ),
+            optional_kwargs={"inherit_from": "background_review"},
+        )
+        call_with_supported_kwargs(
+            register_aux_fn,
+            lambda **kw: ctx.register_auxiliary_task(
+                AUX_TASK_REFLECTOR,
+                display_name="Reflexion Verbal Self-Reflector & Patcher",
+                description=(
+                    "Grounded response remediation and concise zero-PII episodic verbal reflection "
+                    "synthesis."
+                ),
+                **kw,
+            ),
+            optional_kwargs={"inherit_from": "background_review"},
+        )
 
     cfg = ReflexionConfig.from_ctx(ctx)
-    hold_stream = cfg.stream_mode == "hold"
-    runtime = ReflexionRuntime(ctx, registered_hold_stream=hold_stream)
-    runtime.emit_startup_log(cfg)
+    wants_hold_stream = cfg.stream_mode == "hold"
+    runtime = ReflexionRuntime(
+        ctx,
+        registered_hold_stream=False,
+        aux_tasks_registered=aux_tasks_registered,
+    )
 
-    # Exact 8 narrow-signature lifecycle hooks (hold_stream passed ONLY on transform_llm_output).
+    # Exact 8 narrow-signature lifecycle hooks (hold_stream negotiated ONLY on transform_llm_output).
     ctx.register_hook("pre_llm_call", runtime.on_pre_llm_call)
     ctx.register_hook("post_tool_call", runtime.on_post_tool_call)
     ctx.register_hook("post_api_request", runtime.on_post_api_request)
     ctx.register_hook("pre_verify", runtime.on_pre_verify)
-    ctx.register_hook("transform_llm_output", runtime.on_transform_llm_output, hold_stream=hold_stream)
+    _, accepted_hook_opts = call_with_supported_kwargs(
+        ctx.register_hook,
+        lambda **kw: ctx.register_hook(
+            "transform_llm_output",
+            runtime.on_transform_llm_output,
+            **kw,
+        ),
+        optional_kwargs={"hold_stream": wants_hold_stream},
+    )
+    runtime.registered_hold_stream = wants_hold_stream and ("hold_stream" in accepted_hook_opts)
+    runtime.emit_startup_log(cfg)
     ctx.register_hook("post_llm_call", runtime.on_post_llm_call)
     ctx.register_hook("on_session_end", runtime.on_session_end)
     ctx.register_hook("on_session_finalize", runtime.on_session_finalize)
 
-    ctx.on_unload(runtime.close)
+    on_unload_fn = getattr(ctx, "on_unload", None)
+    if callable(on_unload_fn):
+        on_unload_fn(runtime.close)
 
     def _slash_reflexion_stats(raw_args: str = "") -> str:
         live_cfg = ReflexionConfig.from_ctx(ctx)
@@ -83,17 +109,27 @@ def register(ctx: Any) -> None:
             default_ttl_hours=live_cfg.memory_ttl_hours,
         )
 
-    ctx.register_command(
-        "hermes-reflexion-stats",
-        _slash_reflexion_stats,
-        description="Show Reflexion 8-state KPIs, stage/iteration latency percentiles, and memory stats",
-        args_hint=(
-            "[summary|latency|reasons|memory|report] [--window N] [--platform NAME] "
-            "[--format text|md|json] [--export FILE]"
-        ),
-        argument_mode="text",
-        busy_policy="dispatch",
-    )
+    register_cmd_fn = getattr(ctx, "register_command", None)
+    if callable(register_cmd_fn):
+        call_with_supported_kwargs(
+            register_cmd_fn,
+            lambda **kw: ctx.register_command(
+                "hermes-reflexion-stats",
+                _slash_reflexion_stats,
+                description=(
+                    "Show Reflexion 8-state KPIs, stage/iteration latency percentiles, and memory stats"
+                ),
+                args_hint=(
+                    "[summary|latency|reasons|memory|report] [--window N] [--platform NAME] "
+                    "[--format text|md|json] [--export FILE]"
+                ),
+                **kw,
+            ),
+            optional_kwargs={
+                "argument_mode": "text",
+                "busy_policy": "dispatch",
+            },
+        )
 
     def _setup_cli(subparser: Any) -> None:
         subparser.add_argument(
@@ -162,13 +198,21 @@ def register(ctx: Any) -> None:
             )
         )
 
-    ctx.register_cli_command(
-        "reflexion-stats",
-        help="Reflexion 8-state KPI, stage/iteration latency, and episodic memory reporter",
-        setup_fn=_setup_cli,
-        handler_fn=_run_cli,
-        description=(
-            "Inspect zero-PII Reflexion grounding verification KPIs, p50/p95/max stage & "
-            "iteration timings, flag/skip reason breakdowns, and episodic verbal memory counts."
-        ),
-    )
+    register_cli_fn = getattr(ctx, "register_cli_command", None)
+    if callable(register_cli_fn):
+        call_with_supported_kwargs(
+            register_cli_fn,
+            lambda **kw: ctx.register_cli_command(
+                "reflexion-stats",
+                help="Reflexion 8-state KPI, stage/iteration latency, and episodic memory reporter",
+                setup_fn=_setup_cli,
+                handler_fn=_run_cli,
+                **kw,
+            ),
+            optional_kwargs={
+                "description": (
+                    "Inspect zero-PII Reflexion grounding verification KPIs, p50/p95/max stage & "
+                    "iteration timings, flag/skip reason breakdowns, and episodic verbal memory counts."
+                ),
+            },
+        )

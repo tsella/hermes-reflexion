@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import importlib
 import inspect
 import json
@@ -11,6 +12,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
+
 PLUGIN_DIR = Path(__file__).resolve().parents[1]
 if str(PLUGIN_DIR) not in sys.path:
     sys.path.insert(0, str(PLUGIN_DIR))
@@ -19,6 +22,7 @@ from constants import (
     AUX_TASK_REFLECTOR,
     AUX_TASK_VERIFIER,
     EVIDENCE_CONTRADICTION,
+    PLUGIN_VERSION,
 )
 
 
@@ -365,4 +369,293 @@ def test_plugin_host_subprocess_isolation_end_to_end(
         if host_inst is not None and callable(getattr(host_inst, "shutdown", None)):
             host_inst.shutdown()
         plugins_mod._plugin_manager = orig_mgr
+
+
+def _load_plugin_init_module() -> Any:
+    """Import root ``__init__.py`` cleanly as a plugin entrypoint module."""
+    spec = importlib.util.spec_from_file_location(
+        "hermes_reflexion_compat_entry",
+        PLUGIN_DIR / "__init__.py",
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_legacy_in_process_plugin_context_without_busy_policy_or_newer_kwargs(
+    tmp_path: Path,
+) -> None:
+    """Verify register(ctx) succeeds on pre-f476899bbd and older legacy PluginContext signatures."""
+    assert PLUGIN_VERSION == "0.1.1"
+    plugin_mod = _load_plugin_init_module()
+
+    def _wrapped(fn: Any) -> Any:
+        @functools.wraps(fn)
+        def _inner(*args: Any, **kwargs: Any) -> Any:
+            return fn(*args, **kwargs)
+
+        return _inner
+
+    # (A) Pre-2026-11-28 (pre-f476899bbd) PluginContext: has argument_mode, lacks busy_policy.
+    class _PreBusyPolicyContext:
+        def __init__(self, data_dir: Path) -> None:
+            self.state = SimpleNamespace(data_dir=str(data_dir))
+            self.aux_tasks: dict[str, dict[str, Any]] = {}
+            self.hooks: dict[str, list[tuple[Any, bool]]] = {}
+            self.commands: dict[str, dict[str, Any]] = {}
+            self.cli_commands: dict[str, dict[str, Any]] = {}
+            self.unload_callbacks: list[Any] = []
+            self.register_command = _wrapped(self._register_command)
+
+        def get_config(self, _key: str, default: Any = None) -> Any:
+            return default
+
+        def register_auxiliary_task(
+            self,
+            key: str,
+            *,
+            display_name: str,
+            description: str,
+            defaults: dict[str, Any] | None = None,
+            inherit_from: str | None = None,
+        ) -> None:
+            self.aux_tasks[key] = {
+                "display_name": display_name,
+                "description": description,
+                "defaults": defaults,
+                "inherit_from": inherit_from,
+            }
+
+        def register_hook(self, hook_name: str, callback: Any, *, hold_stream: bool = False) -> None:
+            self.hooks.setdefault(hook_name, []).append((callback, hold_stream))
+
+        def on_unload(self, callback: Any) -> None:
+            self.unload_callbacks.append(callback)
+
+        def _register_command(
+            self,
+            name: str,
+            handler: Any,
+            description: str = "",
+            args_hint: str = "",
+            argument_mode: str | None = None,
+        ) -> None:
+            self.commands[name] = {
+                "handler": handler,
+                "description": description,
+                "args_hint": args_hint,
+                "argument_mode": argument_mode,
+            }
+
+        def register_cli_command(
+            self,
+            name: str,
+            help: str,
+            setup_fn: Any,
+            handler_fn: Any = None,
+            description: str = "",
+        ) -> None:
+            self.cli_commands[name] = {
+                "help": help,
+                "setup_fn": setup_fn,
+                "handler_fn": handler_fn,
+                "description": description,
+            }
+
+    ctx_pre_busy = _PreBusyPolicyContext(tmp_path / "pre_busy")
+    plugin_mod.register(ctx_pre_busy)
+    assert "hermes-reflexion-stats" in ctx_pre_busy.commands
+    assert ctx_pre_busy.commands["hermes-reflexion-stats"]["argument_mode"] == "text"
+    assert len(ctx_pre_busy.hooks) == 8
+    assert len(ctx_pre_busy.unload_callbacks) == 1
+    assert "reflexion-stats" in ctx_pre_busy.cli_commands
+    parsed = json.loads(ctx_pre_busy.commands["hermes-reflexion-stats"]["handler"]("summary --format json"))
+    assert parsed["partition_valid"] is True
+
+    # (B) Minimal older PluginContext: lacks busy_policy, argument_mode, hold_stream, inherit_from,
+    # register_cli_command(description=...), on_unload, AND complete_structured(task=...).
+    class _LegacyLlmNoTask:
+        def complete_structured(
+            self,
+            *,
+            instructions: str,
+            input: list[dict[str, Any]],
+            json_schema: dict[str, Any] | None = None,
+            schema_name: str | None = None,
+            temperature: float | None = None,
+            max_tokens: int | None = None,
+            timeout: float | None = None,
+        ) -> Any:
+            _ = (instructions, input, json_schema, schema_name, temperature, max_tokens, timeout)
+            return SimpleNamespace(parsed={"flagged": False}, usage={"total_tokens": 25})
+
+    class _MinimalLegacyContext:
+        def __init__(self, data_dir: Path) -> None:
+            self.state = SimpleNamespace(data_dir=str(data_dir))
+            self.llm = _LegacyLlmNoTask()
+            self.aux_tasks: dict[str, dict[str, Any]] = {}
+            self.hooks: dict[str, list[Any]] = {}
+            self.commands: dict[str, dict[str, Any]] = {}
+            self.cli_commands: dict[str, dict[str, Any]] = {}
+
+        def get_config(self, key: str, default: Any = None) -> Any:
+            return "hold" if key == "stream_mode" else default
+
+        def register_auxiliary_task(self, key: str, *, display_name: str, description: str) -> None:
+            self.aux_tasks[key] = {"display_name": display_name, "description": description}
+
+        def register_hook(self, hook_name: str, callback: Any) -> None:
+            self.hooks.setdefault(hook_name, []).append(callback)
+
+        def register_command(
+            self,
+            name: str,
+            handler: Any,
+            description: str = "",
+            args_hint: str = "",
+        ) -> None:
+            self.commands[name] = {
+                "handler": handler,
+                "description": description,
+                "args_hint": args_hint,
+            }
+
+        def register_cli_command(
+            self,
+            name: str,
+            help: str,
+            setup_fn: Any,
+            handler_fn: Any = None,
+        ) -> None:
+            self.cli_commands[name] = {"help": help, "setup_fn": setup_fn, "handler_fn": handler_fn}
+
+    ctx_min = _MinimalLegacyContext(tmp_path / "minimal_legacy")
+    plugin_mod.register(ctx_min)
+    assert AUX_TASK_VERIFIER in ctx_min.aux_tasks
+    assert AUX_TASK_REFLECTOR in ctx_min.aux_tasks
+    assert "hermes-reflexion-stats" in ctx_min.commands
+    assert "reflexion-stats" in ctx_min.cli_commands
+    transform_cb = ctx_min.hooks["transform_llm_output"][0]
+    runtime_min = transform_cb.__self__
+    # Host lacked hold_stream, so registered_hold_stream MUST stay truthfully False even in 'hold' mode.
+    assert runtime_min.registered_hold_stream is False
+
+    # Drive a full turn through the legacy complete_structured(no task/purpose) path.
+    ctx_min.hooks["pre_llm_call"][0](
+        session_id="s-leg",
+        turn_id="t-leg-1",
+        user_message="Check status.",
+        platform="telegram",
+    )
+    ctx_min.hooks["post_tool_call"][0](
+        tool_name="terminal",
+        args={"command": "echo ok"},
+        result='{"exit_code": 0, "output": "ok"}',
+        session_id="s-leg",
+        turn_id="t-leg-1",
+        status="ok",
+    )
+    assert (
+        transform_cb(
+            response_text="Status is ok.",
+            session_id="s-leg",
+            turn_id="t-leg-1",
+            platform="telegram",
+        )
+        is None
+    )
+
+
+def test_remote_plugin_context_partial_proxy_unexpected_kwarg_fallback(tmp_path: Path) -> None:
+    """Verify RemotePluginContext (*args, **kwargs) proxy retries cleanly on remote TypeError/RuntimeError."""
+    from runtime import call_with_supported_kwargs
+
+    plugin_mod = _load_plugin_init_module()
+
+    class _RemoteParentSimulator:
+        """Simulates parent PluginContext behind plugin_host_child.RemotePluginContext functools.partial."""
+
+        def __init__(self, data_dir: Path) -> None:
+            self.data_dir = str(data_dir)
+            self.calls: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
+            self.commands: dict[str, dict[str, Any]] = {}
+            self.hooks: dict[str, list[Any]] = {}
+            self.aux_tasks: list[str] = []
+            self.cli_commands: list[str] = []
+
+        def ctx_call(self, _plugin_key: str, method: str, *args: Any, **kwargs: Any) -> Any:
+            self.calls.append((method, args, dict(kwargs)))
+            if method == "get_config":
+                key, default = args[0], (args[1] if len(args) > 1 else None)
+                return "hold" if key == "stream_mode" else default
+            if method == "register_auxiliary_task":
+                if "inherit_from" in kwargs:
+                    raise RuntimeError(
+                        "TypeError: PluginContext.register_auxiliary_task() got an unexpected "
+                        "keyword argument 'inherit_from'"
+                    )
+                self.aux_tasks.append(str(args[0]))
+                return None
+            if method == "register_hook":
+                if "hold_stream" in kwargs:
+                    raise TypeError(
+                        "PluginContext.register_hook() got an unexpected keyword argument 'hold_stream'"
+                    )
+                self.hooks.setdefault(str(args[0]), []).append(args[1])
+                return None
+            if method == "register_command":
+                if "busy_policy" in kwargs:
+                    raise RuntimeError(
+                        "TypeError: PluginContext.register_command() got an unexpected "
+                        "keyword argument 'busy_policy'"
+                    )
+                self.commands[str(args[0])] = {"handler": args[1], **kwargs}
+                return None
+            if method == "register_cli_command":
+                if "description" in kwargs:
+                    raise RuntimeError(
+                        "TypeError: PluginContext.register_cli_command() got an unexpected "
+                        "keyword argument 'description'"
+                    )
+                self.cli_commands.append(str(args[0]))
+                return None
+            raise AttributeError(method)
+
+    class _FakeRemotePluginContext:
+        def __init__(self, sim: _RemoteParentSimulator) -> None:
+            self._sim = sim
+            self.state = SimpleNamespace(data_dir=sim.data_dir)
+
+        def __getattr__(self, name: str) -> Any:
+            if name.startswith("_") or name == "on_unload":
+                raise AttributeError(name)
+            return functools.partial(self._sim.ctx_call, "hermes-reflexion", name)
+
+    sim = _RemoteParentSimulator(tmp_path / "remote_legacy")
+    remote_ctx = _FakeRemotePluginContext(sim)
+    plugin_mod.register(remote_ctx)
+
+    assert sim.aux_tasks == [AUX_TASK_VERIFIER, AUX_TASK_REFLECTOR]
+    assert len(sim.hooks) == 8
+    assert "hermes-reflexion-stats" in sim.commands
+    # Only 'busy_policy' was rejected; 'argument_mode' was preserved on the retry!
+    assert sim.commands["hermes-reflexion-stats"]["argument_mode"] == "text"
+    assert "busy_policy" not in sim.commands["hermes-reflexion-stats"]
+    assert sim.cli_commands == ["reflexion-stats"]
+
+    transform_cb = sim.hooks["transform_llm_output"][0]
+    assert transform_cb.__self__.registered_hold_stream is False
+
+    # Unrelated internal TypeErrors (non-optional kwarg or value type errors) MUST never be masked.
+    def _buggy_callee(**_kw: Any) -> None:
+        raise RuntimeError("TypeError: inner_helper() got an unexpected keyword argument 'internal_bug'")
+
+    with pytest.raises(RuntimeError, match="internal_bug"):
+        call_with_supported_kwargs(
+            _buggy_callee,
+            lambda **kw: _buggy_callee(**kw),
+            optional_kwargs={"busy_policy": "dispatch"},
+        )
 
