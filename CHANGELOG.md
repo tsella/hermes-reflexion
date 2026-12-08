@@ -4,6 +4,16 @@ All notable changes to `hermes-reflexion` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.4] - 2026-12-08
+
+### Changed
+- **Asymmetric Out-of-the-Box Auxiliary `reasoning_effort` Defaults (`constants.py`, `__init__.py`)**:
+  - Added tokenized auxiliary defaults `DEFAULT_VERIFIER_REASONING_EFFORT = "none"` and `DEFAULT_REFLECTOR_REASONING_EFFORT = "low"` in `constants.py` and registered them via `ctx.register_auxiliary_task(..., defaults={"reasoning_effort": ...}, inherit_from="background_review")` in `__init__.py` using fresh per-slot dicts.
+  - Out-of-the-box (with no `auxiliary:` block in `~/.hermes/config.yaml`), `reflexion_verifier` now resolves to `{"reasoning": {"enabled": False}}` (eliminating redundant chain-of-thought latency and token spend on structured claim-vs-evidence classification, while Hermes's `agent/auxiliary_reasoning_floor.py` automatically steps `"none"` up to `"low"` on mandatory-reasoning models) and `reflexion_reflector` resolves to `{"reasoning": {"enabled": True, "effort": "low"}}` (preserving concise causal synthesis for grounded patching and zero-PII episodic lessons), while honoring any operator `auxiliary.reflexion_*` `reasoning_effort` or `model:` route overrides in `config.yaml`.
+  - Negotiated `"defaults"` alongside `"inherit_from"` inside `call_with_supported_kwargs(..., optional_kwargs=...)` so legacy in-process `PluginContext` and subprocess-isolated `RemotePluginContext` implementations lacking `inherit_from` preserve `defaults` on retry (and minimal legacy contexts lacking `defaults` strip both cleanly), while keeping `VERIFIER_MAX_TOKENS = 2048`, `REFLECT_ONLY_MAX_TOKENS = 1024`, and `<think>`-aware JSON recovery in `runtime.py` untouched as defense-in-depth.
+- **End-to-End Auxiliary Extra-Body, `PluginHost` IPC & Override Verification (`tests/test_hermes_integration.py`, `tests/conftest.py`, `README.md`, `docs/IMPLEMENTATION_PLAN.md`)**:
+  - Verified live `agent.auxiliary_client._get_task_extra_body` and `agent.auxiliary_task_config._get_auxiliary_task_config` resolution for `reflexion_verifier` and `reflexion_reflector` across zero-config defaults, UI/picker `"reset to auto"` empty-placeholder configs, `plugins.isolation: host` JSON-RPC subprocess registration, operator `config.yaml` `reasoning_effort` and pinned `model:` overrides (`none` and `medium` without cross-route leakage), `allow_task_override: true` + `auxiliary.background_review.reasoning_effort: high` precedence, `_LAST_EXPANDED_CONFIG_BY_PATH` cache hermeticity, and legacy/remote `PluginContext` compatibility shims.
+
 ## [0.1.3] - 2026-12-08
 
 ### Fixed

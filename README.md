@@ -11,7 +11,7 @@
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776ab?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
 [![Host Isolation Safe](https://img.shields.io/badge/Plugin%20Isolation-Host%20Safe-0ea5e9?style=for-the-badge)](https://github.com/NousResearch/hermes-agent)
 [![Zero-PII Telemetry](https://img.shields.io/badge/Telemetry-Zero--PII%20KPIs-14b8a6?style=for-the-badge)](./docs/IMPLEMENTATION_PLAN.md#6-zero-piiphi-logging-partition-complete-kpis--iteration-timing-p0-4-p1-1-p1-d)
-[![Version 0.1.3](https://img.shields.io/badge/Version-0.1.3-d97706?style=for-the-badge)](./CHANGELOG.md)
+[![Version 0.1.4](https://img.shields.io/badge/Version-0.1.4-d97706?style=for-the-badge)](./CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-f59e0b?style=for-the-badge)](./LICENSE)
 
 </div>
@@ -121,7 +121,8 @@ plugins:
         cross_session_memory: false       # Session-isolated by default against cross-user poisoning
         kpi_log_interval_turns: 25        # Low-volume INFO KPI rollup cadence
 
-# Optional: route verification & reflection to fast, low-cost auxiliary models
+# Optional: pin dedicated fast models or override out-of-the-box reasoning_effort defaults
+# (reflexion_verifier defaults to reasoning_effort: "none"; reflexion_reflector defaults to "low")
 auxiliary:
   reflexion_verifier:
     provider: auto
@@ -133,20 +134,24 @@ auxiliary:
 
 #### Zero-Config Reasoning Models vs. Fast Auxiliary Routing (`auxiliary.reflexion_*`)
 
-`hermes-reflexion` works reliably out-of-the-box under **zero-config defaults** (`hermes plugins enable hermes-reflexion` with no custom settings) even when your main session model is a frontier reasoning model (`o3`, `claude-sonnet-4-6` with extended thinking, `gemini-2.5-pro`, `deepseek-r1`, `qwen3`), thanks to compact violations-only schemas (`~12` output tokens on clean turns), reasoning-safe token headroom (`2,048..4,096` tokens), `<think>`-aware JSON recovery, and `12,000 ms` turn budgets.
+`hermes-reflexion` works reliably out-of-the-box under **zero-config defaults** (`hermes plugins enable hermes-reflexion` with no custom settings) even when your main session model is a frontier reasoning model (`o3`, `claude-sonnet-4-6` with extended thinking, `gemini-2.5-pro`, `deepseek-r1`, `qwen3`):
+- **Asymmetric Auxiliary `reasoning_effort` Defaults (`v0.1.4`+):** At load time, `hermes-reflexion` registers task-tuned defaults directly on its auxiliary slots (`inherit_from="background_review"`):
+  - `reflexion_verifier` ($M_e$): `reasoning_effort: "none"` — disables unnecessary chain-of-thought overhead on structured claim-vs-evidence classification (automatically stepped up to `"low"` by Hermes's `auxiliary_reasoning_floor` on mandatory-reasoning endpoints that cannot disable thinking).
+  - `reflexion_reflector` ($M_{sr}$): `reasoning_effort: "low"` — preserves concise causal synthesis for grounded patching and zero-PII episodic lessons without deep thinking latency.
+- **Defense-in-Depth Headroom:** Compact violations-only schemas (`~12` output tokens on clean turns), reasoning-safe token budgets (`2,048..4,096` tokens), `<think>`-aware JSON recovery, and `12,000 ms` turn deadlines protect mandatory-reasoning routes automatically.
 
-For **sub-second verification latency and minimal auxiliary token cost**, bind `auxiliary.reflexion_verifier` and `auxiliary.reflexion_reflector` in `~/.hermes/config.yaml` to a fast non-reasoning flash/haiku/mini model (or set `reasoning_effort: low`):
+For **sub-second verification latency and minimal auxiliary token cost**, you can also pin `auxiliary.reflexion_verifier` and `auxiliary.reflexion_reflector` in `~/.hermes/config.yaml` to dedicated fast flash/haiku/mini models or override `reasoning_effort` explicitly (`config.yaml` settings always win over plugin defaults; when pinning a dedicated `provider`/`model` route, Hermes resets inherited route fields as a unit to avoid cross-route leakage, so include `reasoning_effort` explicitly on pinned routes if you want to enforce `"none"` / `"low"` there too):
 
 ```yaml
 auxiliary:
   reflexion_verifier:
     provider: openrouter                  # or openai, anthropic, google, auto
     model: google/gemini-2.5-flash        # e.g. gpt-4.1-mini, claude-haiku-4-5, gemini-2.5-flash
-    reasoning_effort: low                 # optional: minimize thinking tokens on hybrid models
+    reasoning_effort: none                # auto-route default: "none" (set explicitly on pinned routes)
   reflexion_reflector:
     provider: openrouter
     model: google/gemini-2.5-flash
-    reasoning_effort: low
+    reasoning_effort: low                 # auto-route default: "low" (set explicitly on pinned routes)
 ```
 
 > **Multi-Plugin `transform_llm_output` Note:** Hermes's `transform_llm_output` dispatcher uses **first-non-empty-string-wins** load-order precedence. `hermes-reflexion` returns `None` on every clean, skipped, or reflection-only turn so downstream output hooks continue unimpeded, and preserves all Hermes vault secrets plus sibling plugins' registered redaction patterns via parent-bridged `ctx.redact_text`. If you run multiple output-rewrite plugins, list them in `plugins.enabled` in your desired rewrite precedence order.

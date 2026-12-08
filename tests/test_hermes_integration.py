@@ -23,9 +23,12 @@ for _p in (TESTS_DIR, PLUGIN_DIR):
         sys.path.insert(0, str(_p))
 
 from conftest import teardown_plugin_manager
+
 from constants import (
     AUX_TASK_REFLECTOR,
     AUX_TASK_VERIFIER,
+    DEFAULT_REFLECTOR_REASONING_EFFORT,
+    DEFAULT_VERIFIER_REASONING_EFFORT,
     ERR_LLM_BUDGET_EXHAUSTED,
     ERR_LLM_CIRCUIT_OPEN,
     ERR_LLM_DEADLINE_TIMEOUT,
@@ -51,8 +54,8 @@ from constants import (
 
 
 def _clear_hermes_config_caches(cfg_mod: Any) -> None:
-    """Clear Hermes's real in-process YAML config caches (``_LOAD_CONFIG_CACHE`` / ``_RAW_CONFIG_CACHE``)."""
-    for cache_attr in ("_LOAD_CONFIG_CACHE", "_RAW_CONFIG_CACHE"):
+    """Clear Hermes's real in-process YAML config caches."""
+    for cache_attr in ("_LOAD_CONFIG_CACHE", "_RAW_CONFIG_CACHE", "_LAST_EXPANDED_CONFIG_BY_PATH"):
         cache_obj = getattr(cfg_mod, cache_attr, None)
         if isinstance(cache_obj, dict):
             cache_obj.clear()
@@ -170,9 +173,200 @@ def test_real_plugin_manager_discovery_narrow_hooks_and_end_to_end_dispatch(
         assert loaded.error is None, f"hermes-reflexion failed to load: {loaded.error}"
         assert loaded.enabled is True
 
-        # Auxiliary tasks, slash command (busy_policy="dispatch"), and CLI subcommand registered
+        # Auxiliary tasks (asymmetric v0.1.4 reasoning_effort defaults), slash command, and CLI subcommand
         assert AUX_TASK_VERIFIER in mgr._aux_tasks
         assert AUX_TASK_REFLECTOR in mgr._aux_tasks
+        assert mgr._aux_tasks[AUX_TASK_VERIFIER]["defaults"] == {
+            "reasoning_effort": DEFAULT_VERIFIER_REASONING_EFFORT,
+        }
+        assert mgr._aux_tasks[AUX_TASK_REFLECTOR]["defaults"] == {
+            "reasoning_effort": DEFAULT_REFLECTOR_REASONING_EFFORT,
+        }
+        assert (
+            mgr._aux_tasks[AUX_TASK_VERIFIER]["defaults"]
+            is not mgr._aux_tasks[AUX_TASK_REFLECTOR]["defaults"]
+        )
+        assert mgr._aux_tasks[AUX_TASK_VERIFIER]["inherit_from"] == "background_review"
+        assert mgr._aux_tasks[AUX_TASK_REFLECTOR]["inherit_from"] == "background_review"
+
+        from agent.auxiliary_client import _get_task_extra_body
+        from agent.auxiliary_task_config import _get_auxiliary_task_config
+
+        # 1. Zero-config (no auxiliary: block in config.yaml): verifier disables thinking ("none"),
+        # reflector requests concise thinking ("low").
+        assert _get_task_extra_body(AUX_TASK_VERIFIER) == {"reasoning": {"enabled": False}}
+        assert _get_task_extra_body(AUX_TASK_REFLECTOR) == {
+            "reasoning": {"enabled": True, "effort": "low"},
+        }
+
+        # 2-5. Operator config.yaml shapes across _layer_over_inherited & background_review inheritance;
+        # restore base config & caches cleanly afterwards.
+        cfg_file = home / "config.yaml"
+        base_cfg_yaml = cfg_file.read_text(encoding="utf-8")
+        try:
+            # 2. UI/picker "reset to auto" empty-placeholder shape: _layer_over_inherited drops ""
+            # placeholders when pinned is False, preserving plugin defaults ("none" / "low")!
+            cfg_file.write_text(
+                base_cfg_yaml
+                + "\nauxiliary:\n"
+                + "  reflexion_verifier:\n"
+                + "    provider: auto\n"
+                + '    model: ""\n'
+                + '    base_url: ""\n'
+                + '    api_key: ""\n'
+                + '    reasoning_effort: ""\n'
+                + "  reflexion_reflector:\n"
+                + "    provider: auto\n"
+                + '    model: ""\n'
+                + '    base_url: ""\n'
+                + '    api_key: ""\n'
+                + '    reasoning_effort: ""\n',
+                encoding="utf-8",
+            )
+            _clear_hermes_config_caches(cfg_mod)
+            assert _get_task_extra_body(AUX_TASK_VERIFIER) == {"reasoning": {"enabled": False}}
+            assert _get_task_extra_body(AUX_TASK_REFLECTOR) == {
+                "reasoning": {"enabled": True, "effort": "low"},
+            }
+
+            # 3. Explicit effort override on unpinned slot -> overrides to "medium".
+            cfg_file.write_text(
+                base_cfg_yaml
+                + "\nauxiliary:\n"
+                + "  reflexion_verifier:\n"
+                + "    reasoning_effort: medium\n",
+                encoding="utf-8",
+            )
+            _clear_hermes_config_caches(cfg_mod)
+            assert _get_task_extra_body(AUX_TASK_VERIFIER) == {
+                "reasoning": {"enabled": True, "effort": "medium"},
+            }
+            assert _get_task_extra_body(AUX_TASK_REFLECTOR) == {
+                "reasoning": {"enabled": True, "effort": "low"},
+            }
+
+            # 4. Explicit pinned route without reasoning_effort follows pinned route cleanly without
+            # cross-route leakage, while explicit reasoning_effort ("none" or "medium") on that pinned
+            # route applies directly to the pinned route.
+            cfg_file.write_text(
+                base_cfg_yaml
+                + "\nauxiliary:\n"
+                + "  background_review:\n"
+                + "    base_url: https://bg-only.example/v1\n"
+                + "    api_key: sk-bg-not-leaked\n"
+                + "  reflexion_verifier:\n"
+                + "    provider: openrouter\n"
+                + "    model: google/gemini-3-flash\n",
+                encoding="utf-8",
+            )
+            _clear_hermes_config_caches(cfg_mod)
+            pinned_cfg = _get_auxiliary_task_config(AUX_TASK_VERIFIER)
+            assert pinned_cfg["provider"] == "openrouter"
+            assert pinned_cfg["model"] == "google/gemini-3-flash"
+            assert "base_url" not in pinned_cfg
+            assert "api_key" not in pinned_cfg
+            assert _get_task_extra_body(AUX_TASK_VERIFIER) == {}
+
+            cfg_file.write_text(
+                base_cfg_yaml
+                + "\nauxiliary:\n"
+                + "  reflexion_verifier:\n"
+                + "    provider: openrouter\n"
+                + "    model: google/gemini-3-flash\n"
+                + "    reasoning_effort: none\n",
+                encoding="utf-8",
+            )
+            _clear_hermes_config_caches(cfg_mod)
+            assert _get_task_extra_body(AUX_TASK_VERIFIER) == {"reasoning": {"enabled": False}}
+
+            cfg_file.write_text(
+                base_cfg_yaml
+                + "\nauxiliary:\n"
+                + "  reflexion_verifier:\n"
+                + "    provider: openrouter\n"
+                + "    model: google/gemini-3-flash\n"
+                + "    reasoning_effort: medium\n",
+                encoding="utf-8",
+            )
+            _clear_hermes_config_caches(cfg_mod)
+            assert _get_task_extra_body(AUX_TASK_VERIFIER) == {
+                "reasoning": {"enabled": True, "effort": "medium"},
+            }
+
+            # 5. allow_task_override: true + auxiliary.background_review.reasoning_effort: high:
+            # {**base, **_defaults} inherits background_review's route while keeping reflexion_verifier
+            # at "none" and reflexion_reflector at "low" unless overridden on auxiliary.reflexion_*!
+            cfg_file.write_text(
+                "plugins:\n"
+                "  enabled:\n"
+                "    - hermes-reflexion\n"
+                "  entries:\n"
+                "    hermes-reflexion:\n"
+                "      llm:\n"
+                "        allow_task_override: true\n"
+                "      settings:\n"
+                "        stream_mode: reconcile\n"
+                "auxiliary:\n"
+                "  background_review:\n"
+                "    provider: openrouter\n"
+                "    model: anthropic/claude-sonnet-4-6\n"
+                "    reasoning_effort: high\n",
+                encoding="utf-8",
+            )
+            _clear_hermes_config_caches(cfg_mod)
+            inherited_ver_cfg = _get_auxiliary_task_config(AUX_TASK_VERIFIER)
+            inherited_ref_cfg = _get_auxiliary_task_config(AUX_TASK_REFLECTOR)
+            assert inherited_ver_cfg["provider"] == "openrouter"
+            assert inherited_ver_cfg["model"] == "anthropic/claude-sonnet-4-6"
+            assert inherited_ver_cfg["reasoning_effort"] == "none"
+            assert inherited_ref_cfg["provider"] == "openrouter"
+            assert inherited_ref_cfg["model"] == "anthropic/claude-sonnet-4-6"
+            assert inherited_ref_cfg["reasoning_effort"] == "low"
+            assert _get_task_extra_body(AUX_TASK_VERIFIER) == {"reasoning": {"enabled": False}}
+            assert _get_task_extra_body(AUX_TASK_REFLECTOR) == {
+                "reasoning": {"enabled": True, "effort": "low"},
+            }
+
+            # Overriding reasoning_effort on auxiliary.reflexion_verifier itself wins over _defaults
+            # while still inheriting background_review's provider/model route!
+            cfg_file.write_text(
+                "plugins:\n"
+                "  enabled:\n"
+                "    - hermes-reflexion\n"
+                "  entries:\n"
+                "    hermes-reflexion:\n"
+                "      llm:\n"
+                "        allow_task_override: true\n"
+                "      settings:\n"
+                "        stream_mode: reconcile\n"
+                "auxiliary:\n"
+                "  background_review:\n"
+                "    provider: openrouter\n"
+                "    model: anthropic/claude-sonnet-4-6\n"
+                "    reasoning_effort: high\n"
+                "  reflexion_verifier:\n"
+                "    reasoning_effort: high\n",
+                encoding="utf-8",
+            )
+            _clear_hermes_config_caches(cfg_mod)
+            overridden_ver_cfg = _get_auxiliary_task_config(AUX_TASK_VERIFIER)
+            assert overridden_ver_cfg["provider"] == "openrouter"
+            assert overridden_ver_cfg["model"] == "anthropic/claude-sonnet-4-6"
+            assert _get_task_extra_body(AUX_TASK_VERIFIER) == {
+                "reasoning": {"enabled": True, "effort": "high"},
+            }
+            assert _get_task_extra_body(AUX_TASK_REFLECTOR) == {
+                "reasoning": {"enabled": True, "effort": "low"},
+            }
+        finally:
+            cfg_file.write_text(base_cfg_yaml, encoding="utf-8")
+            _clear_hermes_config_caches(cfg_mod)
+
+        assert _get_task_extra_body(AUX_TASK_VERIFIER) == {"reasoning": {"enabled": False}}
+        assert _get_task_extra_body(AUX_TASK_REFLECTOR) == {
+            "reasoning": {"enabled": True, "effort": "low"},
+        }
+
         assert "hermes-reflexion-stats" in mgr._plugin_commands
         cmd_entry = mgr._plugin_commands["hermes-reflexion-stats"]
         assert cmd_entry["busy_policy"] == "dispatch"
@@ -373,6 +567,21 @@ def test_plugin_host_subprocess_isolation_end_to_end(
         host = getattr(mgr, "_plugin_host_instance", None)
         assert host is not None and host.alive is True
 
+        # Asymmetric auxiliary reasoning_effort defaults must cross the JSON-RPC subprocess boundary intact
+        assert AUX_TASK_VERIFIER in mgr._aux_tasks
+        assert AUX_TASK_REFLECTOR in mgr._aux_tasks
+        assert mgr._aux_tasks[AUX_TASK_VERIFIER]["defaults"] == {"reasoning_effort": "none"}
+        assert mgr._aux_tasks[AUX_TASK_REFLECTOR]["defaults"] == {"reasoning_effort": "low"}
+        assert mgr._aux_tasks[AUX_TASK_VERIFIER]["inherit_from"] == "background_review"
+        assert mgr._aux_tasks[AUX_TASK_REFLECTOR]["inherit_from"] == "background_review"
+
+        from agent.auxiliary_client import _get_task_extra_body
+
+        assert _get_task_extra_body(AUX_TASK_VERIFIER) == {"reasoning": {"enabled": False}}
+        assert _get_task_extra_body(AUX_TASK_REFLECTOR) == {
+            "reasoning": {"enabled": True, "effort": "low"},
+        }
+
         # Dispatch full turn lifecycle across the JSON-RPC subprocess boundary
         assert (
             mgr.invoke_hook(
@@ -458,7 +667,9 @@ def test_legacy_in_process_plugin_context_without_busy_policy_or_newer_kwargs(
     tmp_path: Path,
 ) -> None:
     """Verify register(ctx) succeeds on pre-f476899bbd and older legacy PluginContext signatures."""
-    assert PLUGIN_VERSION == "0.1.3"
+    assert PLUGIN_VERSION == "0.1.4"
+    assert DEFAULT_VERIFIER_REASONING_EFFORT == "none"
+    assert DEFAULT_REFLECTOR_REASONING_EFFORT == "low"
     plugin_mod = _load_plugin_init_module()
 
     def _wrapped(fn: Any) -> Any:
@@ -468,7 +679,8 @@ def test_legacy_in_process_plugin_context_without_busy_policy_or_newer_kwargs(
 
         return _inner
 
-    # (A) Pre-2026-11-28 (pre-f476899bbd) PluginContext: has argument_mode, lacks busy_policy.
+    # (A) Pre-2026-11-28 (pre-f476899bbd) PluginContext: has argument_mode & defaults,
+    # lacks busy_policy & inherit_from.
     class _PreBusyPolicyContext:
         def __init__(self, data_dir: Path) -> None:
             self.state = SimpleNamespace(data_dir=str(data_dir))
@@ -489,13 +701,11 @@ def test_legacy_in_process_plugin_context_without_busy_policy_or_newer_kwargs(
             display_name: str,
             description: str,
             defaults: dict[str, Any] | None = None,
-            inherit_from: str | None = None,
         ) -> None:
             self.aux_tasks[key] = {
                 "display_name": display_name,
                 "description": description,
                 "defaults": defaults,
-                "inherit_from": inherit_from,
             }
 
         def register_hook(self, hook_name: str, callback: Any, *, hold_stream: bool = False) -> None:
@@ -536,6 +746,12 @@ def test_legacy_in_process_plugin_context_without_busy_policy_or_newer_kwargs(
 
     ctx_pre_busy = _PreBusyPolicyContext(tmp_path / "pre_busy")
     plugin_mod.register(ctx_pre_busy)
+    assert ctx_pre_busy.aux_tasks[AUX_TASK_VERIFIER]["defaults"] == {"reasoning_effort": "none"}
+    assert ctx_pre_busy.aux_tasks[AUX_TASK_REFLECTOR]["defaults"] == {"reasoning_effort": "low"}
+    assert (
+        ctx_pre_busy.aux_tasks[AUX_TASK_VERIFIER]["defaults"]
+        is not ctx_pre_busy.aux_tasks[AUX_TASK_REFLECTOR]["defaults"]
+    )
     assert "hermes-reflexion-stats" in ctx_pre_busy.commands
     assert ctx_pre_busy.commands["hermes-reflexion-stats"]["argument_mode"] == "text"
     assert len(ctx_pre_busy.hooks) == 8
@@ -647,12 +863,14 @@ def test_remote_plugin_context_partial_proxy_unexpected_kwarg_fallback(tmp_path:
     class _RemoteParentSimulator:
         """Simulates parent PluginContext behind plugin_host_child.RemotePluginContext functools.partial."""
 
-        def __init__(self, data_dir: Path) -> None:
+        def __init__(self, data_dir: Path, *, reject_defaults: bool = False) -> None:
             self.data_dir = str(data_dir)
+            self.reject_defaults = reject_defaults
             self.calls: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
             self.commands: dict[str, dict[str, Any]] = {}
             self.hooks: dict[str, list[Any]] = {}
             self.aux_tasks: list[str] = []
+            self.aux_task_kwargs: dict[str, dict[str, Any]] = {}
             self.cli_commands: list[str] = []
 
         def ctx_call(self, _plugin_key: str, method: str, *args: Any, **kwargs: Any) -> Any:
@@ -666,7 +884,14 @@ def test_remote_plugin_context_partial_proxy_unexpected_kwarg_fallback(tmp_path:
                         "TypeError: PluginContext.register_auxiliary_task() got an unexpected "
                         "keyword argument 'inherit_from'"
                     )
-                self.aux_tasks.append(str(args[0]))
+                if self.reject_defaults and "defaults" in kwargs:
+                    raise RuntimeError(
+                        "TypeError: PluginContext.register_auxiliary_task() got an unexpected "
+                        "keyword argument 'defaults'"
+                    )
+                task_key = str(args[0])
+                self.aux_tasks.append(task_key)
+                self.aux_task_kwargs[task_key] = dict(kwargs)
                 return None
             if method == "register_hook":
                 if "hold_stream" in kwargs:
@@ -708,7 +933,19 @@ def test_remote_plugin_context_partial_proxy_unexpected_kwarg_fallback(tmp_path:
     plugin_mod.register(remote_ctx)
 
     assert sim.aux_tasks == [AUX_TASK_VERIFIER, AUX_TASK_REFLECTOR]
+    # 'inherit_from' was stripped on remote retry while asymmetric 'defaults' were preserved intact!
+    assert sim.aux_task_kwargs[AUX_TASK_VERIFIER]["defaults"] == {"reasoning_effort": "none"}
+    assert "inherit_from" not in sim.aux_task_kwargs[AUX_TASK_VERIFIER]
+    assert sim.aux_task_kwargs[AUX_TASK_REFLECTOR]["defaults"] == {"reasoning_effort": "low"}
+    assert "inherit_from" not in sim.aux_task_kwargs[AUX_TASK_REFLECTOR]
     assert len(sim.hooks) == 8
+
+    # Also verify a minimal remote parent rejecting BOTH 'inherit_from' and 'defaults' degrades cleanly.
+    sim_no_defaults = _RemoteParentSimulator(tmp_path / "remote_no_defaults", reject_defaults=True)
+    plugin_mod.register(_FakeRemotePluginContext(sim_no_defaults))
+    assert sim_no_defaults.aux_tasks == [AUX_TASK_VERIFIER, AUX_TASK_REFLECTOR]
+    assert "defaults" not in sim_no_defaults.aux_task_kwargs[AUX_TASK_VERIFIER]
+    assert "defaults" not in sim_no_defaults.aux_task_kwargs[AUX_TASK_REFLECTOR]
     assert "hermes-reflexion-stats" in sim.commands
     # Only 'busy_policy' was rejected; 'argument_mode' was preserved on the retry!
     assert sim.commands["hermes-reflexion-stats"]["argument_mode"] == "text"
@@ -738,7 +975,7 @@ def test_v012_reasoning_model_think_recovery_schema_coercion_and_diagnostic_code
     """Regression suite for v0.1.2 zero-config reasoning models via real make_plugin_llm_for_test."""
     _, plugins_mod = _require_hermes_runtime(tmp_path, monkeypatch)
     real_get_aux_tasks = plugins_mod.get_plugin_auxiliary_tasks
-    monkeypatch.setattr(plugins_mod, "get_plugin_auxiliary_tasks", lambda: [])
+    monkeypatch.setattr(plugins_mod, "get_plugin_auxiliary_tasks", list)
 
     from agent.plugin_llm import _TrustPolicy, make_plugin_llm_for_test
 
@@ -1148,7 +1385,7 @@ def test_v012_reasoning_model_think_recovery_schema_coercion_and_diagnostic_code
         # verify BOTH explicit empty registry [] AND real un-mocked get_plugin_auxiliary_tasks()
         # against the isolated empty HERMES_HOME (never leaking ambient ~/.hermes/plugins).
         runtime_mod.AUX_TASK_VERIFIER = AUX_TASK_VERIFIER
-        monkeypatch.setattr(plugins_mod, "get_plugin_auxiliary_tasks", lambda: [])
+        monkeypatch.setattr(plugins_mod, "get_plugin_auxiliary_tasks", list)
         ev_unreg_pinned = _drive_task_gate_turn("t-trust-unregistered-pinned")
         assert ev_unreg_pinned["outcome"] == OUTCOME_VERIFIER_ERROR
         assert ev_unreg_pinned["codes"] == [ERR_LLM_UNAVAILABLE]
@@ -1174,7 +1411,7 @@ def test_v012_reasoning_model_think_recovery_schema_coercion_and_diagnostic_code
         assert raw_reply["seen_kwargs"][-1]["task"] == "reflexion_verifier"
     finally:
         runtime_mod.AUX_TASK_VERIFIER = AUX_TASK_VERIFIER
-        monkeypatch.setattr(plugins_mod, "get_plugin_auxiliary_tasks", lambda: [])
+        monkeypatch.setattr(plugins_mod, "get_plugin_auxiliary_tasks", list)
 
     secret_exc_canary = "UPSTREAM_RAW_SECRET_BODY_9911"
     raw_reply.update(text="", tokens=0, exc=RuntimeError(secret_exc_canary), sleep_s=0.0)

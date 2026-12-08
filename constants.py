@@ -7,12 +7,14 @@ from typing import Any, Final
 
 # Plugin identity & logger namespace
 PLUGIN_ID: Final[str] = "hermes-reflexion"
-PLUGIN_VERSION: Final[str] = "0.1.3"
+PLUGIN_VERSION: Final[str] = "0.1.4"
 LOGGER_NAME: Final[str] = "hermes_reflexion"
 
-# Registered Hermes auxiliary LLM task slots
+# Registered Hermes auxiliary LLM task slots & asymmetric default reasoning efforts
 AUX_TASK_VERIFIER: Final[str] = "reflexion_verifier"
 AUX_TASK_REFLECTOR: Final[str] = "reflexion_reflector"
+DEFAULT_VERIFIER_REASONING_EFFORT: Final[str] = "none"
+DEFAULT_REFLECTOR_REASONING_EFFORT: Final[str] = "low"
 
 # Static zero-PII audit purpose tokens passed to ctx.llm.complete_structured
 PURPOSE_TIER2_VERIFY: Final[str] = "tier2_verify"

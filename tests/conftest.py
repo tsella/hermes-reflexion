@@ -131,11 +131,17 @@ def _hermetic_hermes_test_environment(
     orig_raw_cfg_cache: dict[str, Any] = (
         dict(getattr(pre_cfg_mod, "_RAW_CONFIG_CACHE", {})) if pre_cfg_mod else {}
     )
+    orig_last_expanded_cfg_cache: dict[str, Any] = (
+        dict(getattr(pre_cfg_mod, "_LAST_EXPANDED_CONFIG_BY_PATH", {})) if pre_cfg_mod else {}
+    )
     if pre_cfg_mod is not None:
-        if isinstance(getattr(pre_cfg_mod, "_LOAD_CONFIG_CACHE", None), dict):
-            pre_cfg_mod._LOAD_CONFIG_CACHE.clear()
-        if isinstance(getattr(pre_cfg_mod, "_RAW_CONFIG_CACHE", None), dict):
-            pre_cfg_mod._RAW_CONFIG_CACHE.clear()
+        for _cfg_cache_attr in (
+            "_LOAD_CONFIG_CACHE",
+            "_RAW_CONFIG_CACHE",
+            "_LAST_EXPANDED_CONFIG_BY_PATH",
+        ):
+            if isinstance(getattr(pre_cfg_mod, _cfg_cache_attr, None), dict):
+                getattr(pre_cfg_mod, _cfg_cache_attr).clear()
 
     pre_ms_mod = sys.modules.get("hermes_cli.managed_scope")
     orig_ms_cfg_cache: dict[str, Any] = (
@@ -198,6 +204,10 @@ def _hermetic_hermes_test_environment(
         if cfg_mod is not None:
             _restore_dict_in_place(getattr(cfg_mod, "_LOAD_CONFIG_CACHE", None), orig_load_cfg_cache)
             _restore_dict_in_place(getattr(cfg_mod, "_RAW_CONFIG_CACHE", None), orig_raw_cfg_cache)
+            _restore_dict_in_place(
+                getattr(cfg_mod, "_LAST_EXPANDED_CONFIG_BY_PATH", None),
+                orig_last_expanded_cfg_cache,
+            )
 
         ms_mod = sys.modules.get("hermes_cli.managed_scope")
         if ms_mod is not None:

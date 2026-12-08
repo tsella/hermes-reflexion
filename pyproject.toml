@@ -3,7 +3,7 @@
 # directory as a zero-dependency native Manifest v2 plugin without uv workspace builds.
 
 [tool.hermes_reflexion]
-version = "0.1.3"
+version = "0.1.4"
 
 [tool.ruff]
 target-version = "py311"

@@ -19,12 +19,22 @@ from typing import Any
 
 try:
     from .config import ReflexionConfig
-    from .constants import AUX_TASK_REFLECTOR, AUX_TASK_VERIFIER
+    from .constants import (
+        AUX_TASK_REFLECTOR,
+        AUX_TASK_VERIFIER,
+        DEFAULT_REFLECTOR_REASONING_EFFORT,
+        DEFAULT_VERIFIER_REASONING_EFFORT,
+    )
     from .reporter import REPORT_FORMATS, REPORT_SECTIONS, handle_slash_command, run_report_command
     from .runtime import ReflexionRuntime, call_with_supported_kwargs
 except ImportError:
     from config import ReflexionConfig  # type: ignore[no-redef]
-    from constants import AUX_TASK_REFLECTOR, AUX_TASK_VERIFIER  # type: ignore[no-redef]
+    from constants import (  # type: ignore[no-redef]
+        AUX_TASK_REFLECTOR,
+        AUX_TASK_VERIFIER,
+        DEFAULT_REFLECTOR_REASONING_EFFORT,
+        DEFAULT_VERIFIER_REASONING_EFFORT,
+    )
     from reporter import (  # type: ignore[no-redef]
         REPORT_FORMATS,
         REPORT_SECTIONS,
@@ -52,7 +62,10 @@ def register(ctx: Any) -> None:
                 ),
                 **kw,
             ),
-            optional_kwargs={"inherit_from": "background_review"},
+            optional_kwargs={
+                "defaults": {"reasoning_effort": DEFAULT_VERIFIER_REASONING_EFFORT},
+                "inherit_from": "background_review",
+            },
         )
         call_with_supported_kwargs(
             register_aux_fn,
@@ -65,7 +78,10 @@ def register(ctx: Any) -> None:
                 ),
                 **kw,
             ),
-            optional_kwargs={"inherit_from": "background_review"},
+            optional_kwargs={
+                "defaults": {"reasoning_effort": DEFAULT_REFLECTOR_REASONING_EFFORT},
+                "inherit_from": "background_review",
+            },
         )
 
     cfg = ReflexionConfig.from_ctx(ctx)
