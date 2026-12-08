@@ -11,7 +11,7 @@
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776ab?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
 [![Host Isolation Safe](https://img.shields.io/badge/Plugin%20Isolation-Host%20Safe-0ea5e9?style=for-the-badge)](https://github.com/NousResearch/hermes-agent)
 [![Zero-PII Telemetry](https://img.shields.io/badge/Telemetry-Zero--PII%20KPIs-14b8a6?style=for-the-badge)](./docs/IMPLEMENTATION_PLAN.md#6-zero-piiphi-logging-partition-complete-kpis--iteration-timing-p0-4-p1-1-p1-d)
-[![Version 0.1.2](https://img.shields.io/badge/Version-0.1.2-d97706?style=for-the-badge)](./CHANGELOG.md)
+[![Version 0.1.3](https://img.shields.io/badge/Version-0.1.3-d97706?style=for-the-badge)](./CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-f59e0b?style=for-the-badge)](./LICENSE)
 
 </div>
@@ -133,7 +133,7 @@ auxiliary:
 
 #### Zero-Config Reasoning Models vs. Fast Auxiliary Routing (`auxiliary.reflexion_*`)
 
-`v0.1.2` works reliably out-of-the-box under **zero-config defaults** (`hermes plugins enable hermes-reflexion` with no custom settings) even when your main session model is a frontier reasoning model (`o3`, `claude-sonnet-4-6` with extended thinking, `gemini-2.5-pro`, `deepseek-r1`, `qwen3`), thanks to compact violations-only schemas (`~12` output tokens on clean turns), reasoning-safe token headroom (`2,048..4,096` tokens), `<think>`-aware JSON recovery, and `12,000 ms` turn budgets.
+`hermes-reflexion` works reliably out-of-the-box under **zero-config defaults** (`hermes plugins enable hermes-reflexion` with no custom settings) even when your main session model is a frontier reasoning model (`o3`, `claude-sonnet-4-6` with extended thinking, `gemini-2.5-pro`, `deepseek-r1`, `qwen3`), thanks to compact violations-only schemas (`~12` output tokens on clean turns), reasoning-safe token headroom (`2,048..4,096` tokens), `<think>`-aware JSON recovery, and `12,000 ms` turn budgets.
 
 For **sub-second verification latency and minimal auxiliary token cost**, bind `auxiliary.reflexion_verifier` and `auxiliary.reflexion_reflector` in `~/.hermes/config.yaml` to a fast non-reasoning flash/haiku/mini model (or set `reasoning_effort: low`):
 
@@ -296,7 +296,7 @@ INFO hermes_reflexion: event=kpi_rollup window=50 kpis={evaluated:50,clean:43,fl
 | `runtime.py` | Bounded wall-clock LLM runner (`BoundedSemaphore(4)`), 3-strike circuit breaker, and `reconcile`/`hold`/`observe_only`/`async_audit` coordinator |
 | `CHANGELOG.md` | Versioned release history following Keep a Changelog and Semantic Versioning |
 | `docs/IMPLEMENTATION_PLAN.md` | Deep-dive feasibility evaluation, cross-interface delivery proofs, threat model, and adversarial review ledger |
-| `tests/test_*.py` | Unit, security/privacy, multi-process locking, and live `PluginManager` / `hermes plugins validate` integration tests |
+| `tests/` | Hermetic `conftest.py` isolation fixture plus unit, security/privacy, multi-process locking, and live `PluginManager` / `PluginHost` / `hermes plugins validate` integration tests |
 
 ---
 

@@ -16,10 +16,13 @@ from typing import Any
 
 import pytest
 
-PLUGIN_DIR = Path(__file__).resolve().parents[1]
-if str(PLUGIN_DIR) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_DIR))
+TESTS_DIR = Path(__file__).resolve().parent
+PLUGIN_DIR = TESTS_DIR.parent
+for _p in (TESTS_DIR, PLUGIN_DIR):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
+from conftest import teardown_plugin_manager
 from constants import (
     AUX_TASK_REFLECTOR,
     AUX_TASK_VERIFIER,
@@ -47,8 +50,65 @@ from constants import (
 )
 
 
-def test_validate_plugin_dir_pm_declaration_and_install_scan() -> None:
+def _clear_hermes_config_caches(cfg_mod: Any) -> None:
+    """Clear Hermes's real in-process YAML config caches (``_LOAD_CONFIG_CACHE`` / ``_RAW_CONFIG_CACHE``)."""
+    for cache_attr in ("_LOAD_CONFIG_CACHE", "_RAW_CONFIG_CACHE"):
+        cache_obj = getattr(cfg_mod, cache_attr, None)
+        if isinstance(cache_obj, dict):
+            cache_obj.clear()
+    ms_mod = sys.modules.get("hermes_cli.managed_scope")
+    ms_cache = getattr(ms_mod, "_CONFIG_CACHE", None) if ms_mod is not None else None
+    if isinstance(ms_cache, dict):
+        ms_cache.clear()
+
+
+def _require_hermes_runtime(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    home: Path | None = None,
+) -> tuple[Any, Any]:
+    """Import Hermes plugin/config runtime with actionable scratch-venv diagnostics and hermetic state."""
+    try:
+        import jsonschema as _jsonschema  # noqa: F401
+        import ruamel.yaml as _ruamel_yaml  # noqa: F401
+
+        cfg_mod = importlib.import_module("hermes_cli.config")
+        plugins_mod = importlib.import_module("hermes_cli.plugins")
+    except ModuleNotFoundError as exc:
+        pytest.fail(
+            f"Hermes integration test runtime dependency missing ({exc.name!r}). "
+            "Run via '<hermes-agent>/scripts/run_tests.sh <hermes-reflexion>/tests -q' "
+            "(or set PYTHONPATH=<hermes-agent> in a venv with 'ruamel.yaml' and 'jsonschema' installed).",
+            pytrace=False,
+        )
+
+    target_home = home if home is not None else (tmp_path / ".hermes")
+    os_home = tmp_path / "os-home"
+    empty_bundled = tmp_path / "bundled"
+    os_home.mkdir(parents=True, exist_ok=True)
+    target_home.mkdir(parents=True, exist_ok=True)
+    empty_bundled.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setenv("HOME", str(os_home))
+    if sys.platform == "win32":
+        monkeypatch.setenv("USERPROFILE", str(os_home))
+    monkeypatch.setenv("HERMES_HOME", str(target_home))
+    monkeypatch.setattr(plugins_mod, "get_bundled_plugins_dir", lambda: empty_bundled)
+
+    _clear_hermes_config_caches(cfg_mod)
+    plugins_mod._plugin_manager = None
+    by_home = getattr(plugins_mod, "_plugin_managers_by_home", None)
+    if isinstance(by_home, dict):
+        by_home.clear()
+    return cfg_mod, plugins_mod
+
+
+def test_validate_plugin_dir_pm_declaration_and_install_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify official Hermes admission checks, host-isolation readiness, and security scan."""
+    _require_hermes_runtime(tmp_path, monkeypatch)
     from hermes_cli.plugin_validate import validate_plugin_dir
     from hermes_cli.plugins_install_scan import scan_plugin
     from pm.plugin_declarations import read_python_declaration
@@ -76,7 +136,7 @@ def test_validate_plugin_dir_pm_declaration_and_install_scan() -> None:
 
 
 def test_real_plugin_manager_discovery_narrow_hooks_and_end_to_end_dispatch(
-    tmp_path: Path, monkeypatch: Any
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Load hermes-reflexion through Hermes's real PluginManager against an isolated HERMES_HOME."""
     home = tmp_path / ".hermes"
@@ -98,13 +158,7 @@ def test_real_plugin_manager_discovery_narrow_hooks_and_end_to_end_dispatch(
         ignore=shutil.ignore_patterns("tests", "__pycache__", "*.pyc", ".git"),
     )
 
-    monkeypatch.setenv("HERMES_HOME", str(home))
-    monkeypatch.setattr(Path, "home", lambda: tmp_path)
-
-    import hermes_constants
-
-    importlib.reload(hermes_constants)
-    plugins_mod = importlib.import_module("hermes_cli.plugins")
+    cfg_mod, plugins_mod = _require_hermes_runtime(tmp_path, monkeypatch, home=home)
 
     orig_mgr = plugins_mod._plugin_manager
     mgr = plugins_mod.PluginManager()
@@ -113,8 +167,8 @@ def test_real_plugin_manager_discovery_narrow_hooks_and_end_to_end_dispatch(
         mgr.discover_and_load(force=True)
         assert "hermes-reflexion" in mgr._plugins
         loaded = mgr._plugins["hermes-reflexion"]
+        assert loaded.error is None, f"hermes-reflexion failed to load: {loaded.error}"
         assert loaded.enabled is True
-        assert loaded.error is None
 
         # Auxiliary tasks, slash command (busy_policy="dispatch"), and CLI subcommand registered
         assert AUX_TASK_VERIFIER in mgr._aux_tasks
@@ -267,11 +321,13 @@ def test_real_plugin_manager_discovery_narrow_hooks_and_end_to_end_dispatch(
         assert stats_json["cumulative_kpis"]["skipped"] == 1  # turn-e2e-2 settled on finalize
         assert stats_json["memory"]["active_lessons"] == 1
     finally:
+        teardown_plugin_manager(plugins_mod, mgr)
         plugins_mod._plugin_manager = orig_mgr
+        _clear_hermes_config_caches(cfg_mod)
 
 
 def test_plugin_host_subprocess_isolation_end_to_end(
-    tmp_path: Path, monkeypatch: Any
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Load and dispatch hermes-reflexion inside a real ``plugins.isolation: host`` child process."""
     home = tmp_path / ".hermes"
@@ -295,26 +351,24 @@ def test_plugin_host_subprocess_isolation_end_to_end(
         ignore=shutil.ignore_patterns("tests", "__pycache__", "*.pyc", ".git"),
     )
 
-    monkeypatch.setenv("HERMES_HOME", str(home))
-    monkeypatch.setattr(Path, "home", lambda: tmp_path)
-
-    import hermes_constants
-
-    importlib.reload(hermes_constants)
-    cfg_mod = importlib.import_module("hermes_cli.config")
-    if hasattr(cfg_mod, "clear_readonly_cache"):
-        cfg_mod.clear_readonly_cache()
-    plugins_mod = importlib.import_module("hermes_cli.plugins")
+    cfg_mod, plugins_mod = _require_hermes_runtime(tmp_path, monkeypatch, home=home)
 
     orig_mgr = plugins_mod._plugin_manager
     mgr = plugins_mod.PluginManager()
     plugins_mod._plugin_manager = mgr
+    host: Any = None
     try:
         mgr.discover_and_load(force=True)
         assert "hermes-reflexion" in mgr._plugins
         loaded = mgr._plugins["hermes-reflexion"]
+        assert loaded.error is None, f"hermes-reflexion host-isolated load failed: {loaded.error}"
         assert loaded.enabled is True
-        assert loaded.error is None
+        # Under plugins.isolation: host, plugin code must execute out-of-process only.
+        assert not any(
+            name == "hermes_plugins.hermes_reflexion"
+            or name.startswith("hermes_plugins.hermes_reflexion")
+            for name in sys.modules
+        )
 
         host = getattr(mgr, "_plugin_host_instance", None)
         assert host is not None and host.alive is True
@@ -380,16 +434,11 @@ def test_plugin_host_subprocess_isolation_end_to_end(
         assert stats["cumulative_kpis"]["turns_seen"] == 1
         assert stats["cumulative_kpis"]["clean"] == 1
     finally:
-        unload_fn = getattr(mgr, "unload", None)
-        if callable(unload_fn):
-            try:
-                unload_fn("hermes-reflexion")
-            except Exception:
-                pass
-        host_inst = getattr(mgr, "_plugin_host_instance", None)
-        if host_inst is not None and callable(getattr(host_inst, "shutdown", None)):
-            host_inst.shutdown()
+        teardown_plugin_manager(plugins_mod, mgr)
         plugins_mod._plugin_manager = orig_mgr
+        _clear_hermes_config_caches(cfg_mod)
+    if host is not None:
+        assert host.alive is False
 
 
 def _load_plugin_init_module() -> Any:
@@ -409,7 +458,7 @@ def test_legacy_in_process_plugin_context_without_busy_policy_or_newer_kwargs(
     tmp_path: Path,
 ) -> None:
     """Verify register(ctx) succeeds on pre-f476899bbd and older legacy PluginContext signatures."""
-    assert PLUGIN_VERSION == "0.1.2"
+    assert PLUGIN_VERSION == "0.1.3"
     plugin_mod = _load_plugin_init_module()
 
     def _wrapped(fn: Any) -> Any:
@@ -682,9 +731,15 @@ def test_remote_plugin_context_partial_proxy_unexpected_kwarg_fallback(tmp_path:
 
 
 def test_v012_reasoning_model_think_recovery_schema_coercion_and_diagnostic_codes(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Regression suite for v0.1.2 zero-config reasoning models via real make_plugin_llm_for_test."""
+    _, plugins_mod = _require_hermes_runtime(tmp_path, monkeypatch)
+    real_get_aux_tasks = plugins_mod.get_plugin_auxiliary_tasks
+    monkeypatch.setattr(plugins_mod, "get_plugin_auxiliary_tasks", lambda: [])
+
     from agent.plugin_llm import _TrustPolicy, make_plugin_llm_for_test
 
     from reporter import handle_slash_command
@@ -1021,21 +1076,105 @@ def test_v012_reasoning_model_think_recovery_schema_coercion_and_diagnostic_code
     assert ev_schema["outcome"] == OUTCOME_VERIFIER_ERROR
     assert ev_schema["codes"] == [ERR_LLM_SCHEMA_INVALID]
 
-    # Unregistered task trust rejection (real PluginLlmTrustError) & provider RuntimeError
-    rt_unowned_task = ReflexionRuntime(ctx, registered_hold_stream=False, aux_tasks_registered=True)
-    rt_unowned_task.on_pre_llm_call(
-        session_id="s-trust", turn_id="t-trust", user_message="Check", platform="cli"
-    )
-    rt_unowned_task.on_post_tool_call(
-        tool_name="terminal", result='{"exit_code": 0}', session_id="s-trust", turn_id="t-trust", status="ok"
-    )
-    assert (
-        rt_unowned_task.on_transform_llm_output(
-            response_text="12 healthy nodes.", session_id="s-trust", turn_id="t-trust", platform="cli"
+    # Deterministic 4-case PluginLlm._check_task trust-gate matrix (real PluginLlmTrustError)
+    # & provider RuntimeError zero-PII guard:
+    import runtime as runtime_mod
+
+    installed_aux_registry = [
+        {"key": "reflexion_verifier", "plugin": "hermes-reflexion"},
+        {"key": "reflexion_reflector", "plugin": "hermes-reflexion"},
+        {"key": "sim_evolver", "plugin": "hermes-sim-guard"},
+        {"key": "sim_reviewer", "plugin": "hermes-sim-guard"},
+    ]
+    rt_task_gate = ReflexionRuntime(ctx, registered_hold_stream=False, aux_tasks_registered=True)
+
+    def _drive_task_gate_turn(turn_id: str) -> dict[str, Any]:
+        raw_reply.update(
+            text='{"flagged": false, "issues": []}',
+            tokens=100,
+            exc=None,
+            sleep_s=0.0,
         )
-        is None
-    )
-    assert read_jsonl_tail(data_dir / "telemetry.jsonl", limit=1)[-1]["codes"] == [ERR_LLM_UNAVAILABLE]
+        raw_reply["seen_kwargs"].clear()
+        rt_task_gate.on_pre_llm_call(
+            session_id="s-trust", turn_id=turn_id, user_message="Check", platform="cli"
+        )
+        rt_task_gate.on_post_tool_call(
+            tool_name="terminal",
+            result='{"exit_code": 0}',
+            session_id="s-trust",
+            turn_id=turn_id,
+            status="ok",
+        )
+        assert (
+            rt_task_gate.on_transform_llm_output(
+                response_text="12 healthy nodes.",
+                session_id="s-trust",
+                turn_id=turn_id,
+                platform="cli",
+            )
+            is None
+        )
+        rt_task_gate.on_post_llm_call(
+            session_id="s-trust",
+            turn_id=turn_id,
+            assistant_response="12 healthy nodes.",
+            platform="cli",
+        )
+        rt_task_gate.on_session_end(session_id="s-trust", turn_id=turn_id, completed=True)
+        return read_jsonl_tail(data_dir / "telemetry.jsonl", limit=1)[-1]
+
+    try:
+        # (a) Built-in auxiliary task key ("compression") without allow_task_override —
+        # denied even when get_plugin_auxiliary_tasks contains the installed 4-task registry.
+        monkeypatch.setattr(
+            "hermes_cli.plugins.get_plugin_auxiliary_tasks",
+            lambda: list(installed_aux_registry),
+        )
+        runtime_mod.AUX_TASK_VERIFIER = "compression"
+        ev_builtin = _drive_task_gate_turn("t-trust-builtin")
+        assert ev_builtin["outcome"] == OUTCOME_VERIFIER_ERROR
+        assert ev_builtin["codes"] == [ERR_LLM_UNAVAILABLE]
+        assert len(raw_reply["seen_kwargs"]) == 0
+
+        # (b) Foreign plugin auxiliary task key ("sim_reviewer", owned by hermes-sim-guard).
+        runtime_mod.AUX_TASK_VERIFIER = "sim_reviewer"
+        ev_foreign = _drive_task_gate_turn("t-trust-foreign")
+        assert ev_foreign["outcome"] == OUTCOME_VERIFIER_ERROR
+        assert ev_foreign["codes"] == [ERR_LLM_UNAVAILABLE]
+        assert len(raw_reply["seen_kwargs"]) == 0
+
+        # (c) Unregistered plugin task key ("reflexion_verifier"):
+        # verify BOTH explicit empty registry [] AND real un-mocked get_plugin_auxiliary_tasks()
+        # against the isolated empty HERMES_HOME (never leaking ambient ~/.hermes/plugins).
+        runtime_mod.AUX_TASK_VERIFIER = AUX_TASK_VERIFIER
+        monkeypatch.setattr(plugins_mod, "get_plugin_auxiliary_tasks", lambda: [])
+        ev_unreg_pinned = _drive_task_gate_turn("t-trust-unregistered-pinned")
+        assert ev_unreg_pinned["outcome"] == OUTCOME_VERIFIER_ERROR
+        assert ev_unreg_pinned["codes"] == [ERR_LLM_UNAVAILABLE]
+        assert len(raw_reply["seen_kwargs"]) == 0
+
+        monkeypatch.setattr(plugins_mod, "get_plugin_auxiliary_tasks", real_get_aux_tasks)
+        assert real_get_aux_tasks() == []
+        ev_unreg_real = _drive_task_gate_turn("t-trust-unregistered-real-discovery")
+        assert ev_unreg_real["outcome"] == OUTCOME_VERIFIER_ERROR
+        assert ev_unreg_real["codes"] == [ERR_LLM_UNAVAILABLE]
+        assert len(raw_reply["seen_kwargs"]) == 0
+
+        # (d) Owned plugin task key ("reflexion_verifier" with installed 4-task registry).
+        monkeypatch.setattr(
+            plugins_mod,
+            "get_plugin_auxiliary_tasks",
+            lambda: list(installed_aux_registry),
+        )
+        ev_owned = _drive_task_gate_turn("t-trust-owned")
+        assert ev_owned["outcome"] == OUTCOME_CLEAN
+        assert ev_owned["codes"] == []
+        assert len(raw_reply["seen_kwargs"]) == 1
+        assert raw_reply["seen_kwargs"][-1]["task"] == "reflexion_verifier"
+    finally:
+        runtime_mod.AUX_TASK_VERIFIER = AUX_TASK_VERIFIER
+        monkeypatch.setattr(plugins_mod, "get_plugin_auxiliary_tasks", lambda: [])
 
     secret_exc_canary = "UPSTREAM_RAW_SECRET_BODY_9911"
     raw_reply.update(text="", tokens=0, exc=RuntimeError(secret_exc_canary), sleep_s=0.0)
@@ -1098,7 +1237,6 @@ def test_v012_reasoning_model_think_recovery_schema_coercion_and_diagnostic_code
 
     # 8. Episodic memory reason_code NEVER records ERR_LLM_* diagnostic tokens even if
     # _persist_lesson_safely is passed ERR_LLM_* or verdict.reason_codes is empty!
-    import runtime as runtime_mod
     from episodic_memory import EpisodicMemoryStore
     from verifier import VerificationVerdict
 
@@ -1170,4 +1308,122 @@ def test_v012_reasoning_model_think_recovery_schema_coercion_and_diagnostic_code
     assert all(not code.startswith("ERR_LLM_") for code in mem_stats["by_reason_code"])
     assert mem_stats["by_reason_code"].get("GROUNDING_REFLECTION", 0) >= 1
     assert verify_kpi_partition(TelemetryManager(data_dir).read_snapshot()["kpis"]) is True
+
+
+def test_prepopulated_ambient_plugin_manager_and_cross_test_zero_leak_isolation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify pre-discovered ambient ``HERMES_HOME`` never leaks into isolated ``PluginLlm._check_task``."""
+    ambient_root = tmp_path / "ambient_env"
+    ambient_home = ambient_root / ".hermes"
+    (ambient_home / "plugins").mkdir(parents=True)
+    (ambient_home / "config.yaml").write_text(
+        "plugins:\n"
+        "  enabled:\n"
+        "    - hermes-reflexion\n"
+        "  entries:\n"
+        "    hermes-reflexion:\n"
+        "      settings:\n"
+        "        stream_mode: reconcile\n",
+        encoding="utf-8",
+    )
+    shutil.copytree(
+        PLUGIN_DIR,
+        ambient_home / "plugins" / "hermes-reflexion",
+        ignore=shutil.ignore_patterns("tests", "__pycache__", "*.pyc", ".git"),
+    )
+
+    cfg_mod, plugins_mod = _require_hermes_runtime(ambient_root, monkeypatch, home=ambient_home)
+    from agent.plugin_llm import _TrustPolicy, make_plugin_llm_for_test
+
+    from runtime import ReflexionRuntime
+    from storage import read_jsonl_tail
+
+    # Step 1: Simulate an ambient process where _ensure_plugins_discovered() has ALREADY run
+    # before an isolated test begins, populating _plugin_manager._aux_tasks with reflexion_*.
+    ambient_tasks = [entry["key"] for entry in plugins_mod.get_plugin_auxiliary_tasks()]
+    assert ambient_tasks == [AUX_TASK_REFLECTOR, AUX_TASK_VERIFIER]
+    ambient_mgr = plugins_mod._plugin_manager
+    assert ambient_mgr is not None
+
+    try:
+        # Step 2: Re-enter hermetic test isolation on a clean profile directory and confirm
+        # real un-mocked get_plugin_auxiliary_tasks() + PluginLlm._check_task reject
+        # reflexion_verifier with ERR_LLM_UNAVAILABLE and zero LLM calls even with clean JSON ready.
+        isolated_root = tmp_path / "isolated_case"
+        _require_hermes_runtime(isolated_root, monkeypatch)
+        assert plugins_mod.get_plugin_auxiliary_tasks() == []
+
+        seen_kwargs: list[dict[str, Any]] = []
+
+        def _should_never_be_called(**kw: Any) -> tuple[str, str, Any]:
+            seen_kwargs.append(kw)
+            resp = SimpleNamespace(
+                model="m",
+                choices=[SimpleNamespace(message=SimpleNamespace(content='{"flagged": false, "issues": []}'))],
+                usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+            )
+            return ("openrouter", "m", resp)
+
+        isolated_data = isolated_root / "data"
+        ctx = SimpleNamespace(
+            state=SimpleNamespace(data_dir=str(isolated_data)),
+            get_config=lambda _k, d=None: 0 if _k == "kpi_log_interval_turns" else d,
+            redact_text=lambda s, force=False: s,
+            fork_origin=lambda: "",
+            in_delegated_child=lambda: False,
+            session_source=lambda: "cli",
+            llm=make_plugin_llm_for_test(
+                plugin_id="hermes-reflexion",
+                policy=_TrustPolicy(plugin_id="hermes-reflexion"),
+                sync_caller=_should_never_be_called,
+            ),
+        )
+        rt = ReflexionRuntime(ctx, registered_hold_stream=False, aux_tasks_registered=True)
+        rt.on_pre_llm_call(session_id="s-amb", turn_id="t-amb", user_message="Check", platform="cli")
+        rt.on_post_tool_call(
+            tool_name="terminal",
+            result='{"exit_code": 0}',
+            session_id="s-amb",
+            turn_id="t-amb",
+            status="ok",
+        )
+        assert (
+            rt.on_transform_llm_output(
+                response_text="12 healthy nodes.",
+                session_id="s-amb",
+                turn_id="t-amb",
+                platform="cli",
+            )
+            is None
+        )
+        rt.on_post_llm_call(
+            session_id="s-amb",
+            turn_id="t-amb",
+            assistant_response="12 healthy nodes.",
+            platform="cli",
+        )
+        rt.on_session_end(session_id="s-amb", turn_id="t-amb", completed=True)
+
+        ev = read_jsonl_tail(isolated_data / "telemetry.jsonl", limit=1)[-1]
+        assert ev["outcome"] == OUTCOME_VERIFIER_ERROR
+        assert ev["codes"] == [ERR_LLM_UNAVAILABLE]
+        assert seen_kwargs == []
+    finally:
+        isolated_mgr = plugins_mod._plugin_manager
+        teardown_plugin_manager(plugins_mod, isolated_mgr)
+        teardown_plugin_manager(plugins_mod, ambient_mgr)
+        plugins_mod._plugin_manager = None
+        _clear_hermes_config_caches(cfg_mod)
+
+    # Step 3: Confirm zero leaked hermes_plugins.hermes_reflexion* submodules or _BARE_MODULE_SCOPE keys.
+    assert not any(
+        name == "hermes_plugins.hermes_reflexion"
+        or name.startswith("hermes_plugins.hermes_reflexion")
+        for name in sys.modules
+    )
+    assert "hermes_plugins.hermes_reflexion" not in getattr(plugins_mod, "_BARE_MODULE_SCOPE", {})
+    assert getattr(plugins_mod, "_plugin_managers_by_home", {}) == {}
+
 

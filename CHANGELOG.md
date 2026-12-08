@@ -4,6 +4,14 @@ All notable changes to `hermes-reflexion` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.3] - 2026-12-08
+
+### Fixed
+- **Hermetic Integration-Test Profile, Bundled-Plugin & Auxiliary-Task Registry Isolation (`tests/conftest.py`, `tests/test_hermes_integration.py`)**:
+  - Added a suite-wide autouse hermetic pytest fixture (`tests/conftest.py`) isolating `HOME`, `HERMES_HOME`, behavioral `HERMES_*` environment flags, `get_bundled_plugins_dir`, `_plugin_manager` / `_plugin_managers_by_home` / `_BARE_MODULE_SCOPE`, `_LOAD_CONFIG_CACHE` / `_RAW_CONFIG_CACHE`, `_HOME_KEY_CACHE` / `_default_hermes_root_memo`, `providers._HOME_LAYERS`, and `agent.redact` home policies around every test, with canonical `_clear_plugin_submodules` + `mgr.unload()` + `PluginHost.shutdown()` teardown leaving zero leaked singletons or child processes.
+  - Fixed ambient `~/.hermes/plugins` registry coupling in `test_v012_reasoning_model_think_recovery_schema_coercion_and_diagnostic_codes`, where `PluginLlm._check_task` queried `hermes_cli.plugins.get_plugin_auxiliary_tasks()` (triggering `_ensure_plugins_discovered()` against the developer's live `HERMES_HOME`) so machines with `hermes-reflexion` already installed treated `reflexion_verifier` as owned instead of raising `PluginLlmTrustError` and fell through onto an un-reset `raw_reply` mock (`ERR_LLM_SCHEMA_INVALID` instead of `ERR_LLM_UNAVAILABLE`).
+  - Explicitly reset `raw_reply` and `seen_kwargs` before every task-gate sub-assertion, verified the full 4-case `_check_task` matrix deterministically (built-in `"compression"` without `allow_task_override`, foreign `"sim_reviewer"` owned by `hermes-sim-guard`, unregistered `"reflexion_verifier"` across both pinned `[]` and real un-mocked `get_plugin_auxiliary_tasks()` discovery, and owned `"reflexion_verifier"`), added an explicit pre-populated ambient `_plugin_manager` regression test, and added fail-closed scratch-venv / `PluginHost` load-error diagnostics.
+
 ## [0.1.2] - 2026-12-08
 
 ### Fixed
