@@ -2,6 +2,9 @@
 
 | Version | Change summary |
 |---|---|
+| 20261209.11 | **Ordering fixed (shipped).** The reply is released only after post-turn background work (e.g. sim-guard review), so an immediate `ctx.post_message` overtook it and a fixed delay did NOT win the variable race. The correction is now delivered from the adapter's **one-shot post-delivery callback** (the seam `run_goals` uses), registered in `post_llm_call`, fired after delivery. Verified from log: reply `01:45:52`, correction `01:45:53` `via=post_delivery` (`message_id=17622`). Wording neutralized → `✏️ Correction to my previous message:` (dropped "Slight"). Private seam (`gateway.run` / `gateway.plugin_messages` / `adapter._active_sessions`) guarded with a direct-post fallback; documented exception in the plugin's validator test. Commit `4556b25`. |
+| 20261209.10 | **Ordering defect found.** Correction bubble arrived *before* the reply. Root cause (from `agent.log`): the reply is delivered ~8 s after turn-end (held through sim-guard background review) while `ctx.post_message` sends immediately. A fixed `correction_followup_delay_ms` (2000 ms) did not fix it — the release time is variable, so no constant delay reliably wins. |
+| 20261209.09 | **Plugin-only `async_edit` MVP shipped (no core patch).** Background verify→reflect→patch; on a **hard** `EVIDENCE_CONTRADICTION` post a decorated follow-up (`correction_followup_template`), gated to hard codes only / deliverable platforms / `async_edit_max_age_ms`. New config `correction_show_latency`, `correction_followup_template`, `async_edit_max_age_ms`, `correction_followup_delay_ms`; `♻️ corrected[ in Nms]` marker; 9 unit tests. Commits `1273ae4`, `b6a28e6`. Deferred: edit-in-place + persist rewrite (Tasks 1/1b). |
 | 20261209.08 | **Task 0 spike complete.** Delivered ids (all segments) live in `StreamConsumer` (`_message_id`, `_last_segment_delivery`), not exposed → bridge via existing per-session state (`run_agent_cache._session_state`) + clean `ctx.edit_reply(turn_id, text)`. Persist key = `turn_id` (assistant rows lack ids; persistence is pre-send). Edit windows: Telegram none / WhatsApp 15m / **Discord none (rate-limited)** / **Slack admin 1m–1w**. All de-risked. |
 | 20261209.07 | Lock open items: persist rewrite = **post-patch turns only** (`turn_id` added going forward); memory/compression drift **accepted** (raw-row only); auto-edit **only on hard `CONTRADICTED`/`EVIDENCE_CONTRADICTION`** (soft `UNSUPPORTED_FABRICATION` never auto-edits); per-platform edit caps confirmed in spike; latency shown **raw** (`♻️ corrected in {ms}ms`). |
 | 20261209.06 | Lock decisions: **persist the correction** to the core store (new scoped rewrite API; requires storing `turn_id` on assistant rows), **decorated follow-up bubble** on non-editable surfaces, **larger async budget**, **edit all segments**, **concurrency capacity plan**, **scope edit/persist APIs**, **strip marker from store + prompt history** (display-only), **durable idempotency**. |
@@ -13,11 +16,29 @@
 
 > **For Hermes:** Implement task-by-task. Plugin repo: `~/.hermes/plugins/hermes-reflexion` (`github.com/tsella/hermes-reflexion`). Core changes are **vendored here as a patch** under `patches/` and applied locally now; a PR to Hermes core follows later.
 
-**Goal:** Add `async_edit` as the **default** stream mode: verify a reply *after* delivery (zero foreground wait) and, on a detected contradiction, correct the message — **edit in place** where the surface allows, otherwise post a **decorated follow-up** ("✏️ slight correction to my previous message: …"). The correction is **persisted** (the agent's memory matches what the user sees) and the `♻️ corrected` marker is **display-only** (stripped from the store and from prompt history).
+**Goal:** Add `async_edit` as the **default** stream mode: verify a reply *after* delivery (zero foreground wait) and, on a detected contradiction, correct the message — **edit in place** where the surface allows, otherwise post a **decorated follow-up** ("✏️ Correction to my previous message: …"). The correction is **persisted** (the agent's memory matches what the user sees) and the `♻️ corrected` marker is **display-only** (stripped from the store and from prompt history).
 
 **Architecture:** `reconcile`/`hold` produce `patched_text` synchronously inside `on_transform_llm_output` and return it to the host. `async_audit` verifies in the background with `force_reflection_only=True` (no patch). `async_edit` = deliver original now → run the **full** verify→reflect→gate pipeline in a larger background budget → on `patched_text`: (1) persist the corrected text (sans marker) to the core store, (2) edit every delivered segment (with marker) or post a decorated follow-up, all through one **scoped** seam that degrades per platform and skips surfaces with no delivery channel.
 
 **Tech Stack:** Python 3.14, Hermes plugin hooks, `gateway/plugin_messages.py`, `hermes_state.py`, per-platform `adapter.edit_message`, pytest (`~/.hermes/cache/scratch/rfx-venv`).
+
+---
+
+## Implementation status (as shipped, 2026-12-09)
+
+The **plugin-only follow-up path is live**; the **core-patch path (Tasks 1/1b — edit-in-place + persist rewrite) is NOT**, deferred per "start with the version with no core patches, just follow-up bubbles."
+
+Shipped in `~/.hermes/plugins/hermes-reflexion` (commits `1273ae4`, `b6a28e6`, `4556b25`); **57 tests pass**:
+
+- **Mode.** `async_edit`: deliver the original immediately, run the full verify→reflect→patch pipeline in a background thread, and on a **hard** `EVIDENCE_CONTRADICTION` deliver a decorated correction.
+- **Delivery / ordering.** The correction is posted from the adapter's **post-delivery callback** (`adapter.register_post_delivery_callback` — the same seam `run_goals` uses), so it lands **after** the reply. An immediate `ctx.post_message` (or a fixed delay) lands *before* the reply, because the gateway releases the reply only after post-turn background work.
+- **Gating.** Hard contradiction only (never soft `UNSUPPORTED_FABRICATION`); deliverable platforms only (skips `cron`/`api_server`/`subagent`/`headless`); within `async_edit_max_age_ms`.
+- **Wording.** `✏️ Correction to my previous message:` — neutral, never "slight" (a correction can be large; user rejected "slight").
+- **Marker.** `♻️ corrected[ in Nms]`; latency shown raw as time-to-correct, measured at post time (so it reflects the real ~8–9 s, not just verify time).
+- **Dependency (important).** The post-delivery seam is **PRIVATE** (`gateway.run`, `gateway.plugin_messages`, `adapter._active_sessions`; the generation comes from `adapter._active_sessions[key]._hermes_run_generation`). Every access is guarded in `try/except` with a **direct-post fallback**, so a future core change degrades instead of breaking. `plugin_validate_private_imports.py` flags it (and even detects `importlib.import_module("gateway.run")`), so the plugin's own integration test carries a documented exception.
+- **Still open (need the core patch).** Edit-in-place (no second bubble), persist rewrite so memory matches the visible message, marker strip-on-read, multi-segment edit, durable idempotency — i.e. Tasks 1, 1b, 2 (edit branch), 4 (edit branch), 6.
+
+**Clean long-term fix:** a small core patch exposing the seam (e.g. `ctx.post_message_after_delivery(text)`, or adding the modules to `plugin_api.json`) removes the private imports and survives updates.
 
 ---
 
