@@ -327,7 +327,8 @@ def test_pre_verify_coding_retry_observe_only_and_async_audit_drain(tmp_path: Pa
 
     # Eligible coding=True, attempt=0 returns continue nudge!
     nudge = rt.on_pre_verify(session_id="s-pv", coding=True, attempt=0, final_response="All fixed!")
-    assert nudge is not None and nudge["action"] == "continue"
+    assert nudge is not None
+    assert nudge["action"] == "continue"
     assert "pytest" not in nudge["message"] or "test_command" in nudge["message"]
 
     # Actor runs corrective pytest -> passes -> final transform settles as PATCHED (PRE_VERIFY_RETRY_RESOLVED)
@@ -398,7 +399,8 @@ def test_pre_verify_coding_retry_observe_only_and_async_audit_drain(tmp_path: Pa
     mem_next = rt.on_pre_llm_call(
         session_id="s-async", turn_id="t-async-2", user_message="Next task", platform="cli"
     )
-    assert mem_next is not None and "<reflexion-memory>" in mem_next["context"]
+    assert mem_next is not None
+    assert "<reflexion-memory>" in mem_next["context"]
     rt.close()
 
 
@@ -791,4 +793,328 @@ def test_mid_turn_transform_without_pre_llm_call_settles_strictly_once(tmp_path:
     assert kpis["skipped"] == 1
     assert kpis["evaluated"] == 1
     assert kpis["clean"] == 1
+
+
+def test_crash_truncated_jsonl_newline_self_healing_and_lock_refcount_eviction(tmp_path: Path) -> None:
+    """Verify crash-truncated JSONL self-healing and refcounted _PATH_LOCKS eviction safety."""
+    import storage as storage_mod
+
+    jsonl_path = tmp_path / "telemetry.jsonl"
+    storage_mod.append_jsonl_rotating(jsonl_path, {"seq": 1, "event": "turn_settled"})
+
+    # Simulate an ENOSPC / power-loss partial trailing record missing a trailing newline.
+    with jsonl_path.open("ab") as fh:
+        fh.write(b'{"seq":999,"event":"truncated_crash_fragment')
+
+    storage_mod.append_jsonl_rotating(jsonl_path, {"seq": 2, "event": "turn_settled"})
+
+    rows = read_jsonl_tail(jsonl_path, limit=None, include_rotated=False)
+    assert [r["seq"] for r in rows] == [1, 2]
+    tail_rows = read_jsonl_tail(jsonl_path, limit=2, include_rotated=False)
+    assert [r["seq"] for r in tail_rows] == [1, 2]
+
+    # Active waiter refcount (> 0) must protect an unacquired lock from cache pruning at >= 1024 entries.
+    key_hot = str((tmp_path / ".hot.lock").resolve(strict=False))
+    lock_first = storage_mod._thread_lock_for(key_hot)
+    try:
+        for idx in range(storage_mod._MAX_CACHED_LOCKS + 32):
+            ephemeral_key = str((tmp_path / f".ephemeral-{idx}.lock").resolve(strict=False))
+            ephemeral_lock = storage_mod._thread_lock_for(ephemeral_key)
+            storage_mod._release_thread_lock_ref(ephemeral_key, ephemeral_lock)
+        lock_second = storage_mod._thread_lock_for(key_hot)
+        try:
+            assert lock_second is lock_first
+        finally:
+            storage_mod._release_thread_lock_ref(key_hot, lock_second)
+    finally:
+        storage_mod._release_thread_lock_ref(key_hot, lock_first)
+
+
+def test_corrupt_or_deleted_kpi_snapshot_rebuilds_from_rotated_jsonl_on_read_and_commit(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Verify deleted or corrupt kpi_snapshot.json self-heals from telemetry.jsonl + .1."""
+    import telemetry as tel_mod
+
+    caplog.set_level(logging.WARNING, logger=LOGGER_NAME)
+    orig_max = tel_mod.MAX_TELEMETRY_BYTES
+    tel_mod.MAX_TELEMETRY_BYTES = 3000
+    try:
+        mgr = TelemetryManager(tmp_path)
+        for i in range(14):
+            is_tg = i % 2 == 0
+            mgr.commit_settlement(
+                TurnSettlement(
+                    outcome=OUTCOME_PATCHED if is_tg else OUTCOME_SKIPPED,
+                    platform="telegram" if is_tg else "cli",
+                    reason_codes=(EVIDENCE_CONTRADICTION,) if is_tg else (SKIP_INTERNAL_FORK,),
+                    tier1_ms=1.0,
+                    verifier_ms=50.0 if is_tg else 0.0,
+                    iter_ms=(110.0,) if is_tg else (),
+                    total_ms=161.0 if is_tg else 1.0,
+                    aux_tokens=25 if is_tg else 0,
+                    pre_verify_nudged=is_tg,
+                    turn_ref=f"{i:08x}",
+                ),
+                kpi_log_interval_turns=0,
+            )
+    finally:
+        tel_mod.MAX_TELEMETRY_BYTES = orig_max
+
+    assert (tmp_path / "telemetry.jsonl").is_file()
+    assert (tmp_path / "telemetry.jsonl.1").is_file()
+    baseline = TelemetryManager(tmp_path).read_snapshot()
+    assert baseline["kpis"]["turns_seen"] == 14
+    assert baseline["kpis"]["patched"] == 7
+    assert baseline["kpis"]["skipped"] == 7
+
+    # 1. Deleted kpi_snapshot.json -> read_snapshot() rebuilds from telemetry.jsonl.1 + telemetry.jsonl.
+    caplog.clear()
+    (tmp_path / "kpi_snapshot.json").unlink()
+    rebuilt_read = TelemetryManager(tmp_path).read_snapshot()
+    assert rebuilt_read["kpis"] == baseline["kpis"]
+    assert rebuilt_read["by_platform"] == baseline["by_platform"]
+    assert rebuilt_read["by_platform_meta"] == baseline["by_platform_meta"]
+    assert rebuilt_read["aux_tokens_total"] == 175
+    assert rebuilt_read["pre_verify_nudges_total"] == 7
+    assert (tmp_path / "kpi_snapshot.json").is_file()
+    assert any("KPI_SNAPSHOT_REBUILT" in rec.getMessage() for rec in caplog.records)
+
+    # 2. Corrupt JSON & broken KPI partition -> quarantined + rebuilt on read_snapshot().
+    caplog.clear()
+    (tmp_path / "kpi_snapshot.json").write_text("{corrupt-json", encoding="utf-8")
+    rebuilt_corrupt = TelemetryManager(tmp_path).read_snapshot()
+    assert rebuilt_corrupt["kpis"] == baseline["kpis"]
+    assert (tmp_path / "kpi_snapshot.corrupt.json").is_file()
+    assert any("KPI_SNAPSHOT_REBUILT" in rec.getMessage() for rec in caplog.records)
+
+    caplog.clear()
+    bad_partition = dict(rebuilt_corrupt)
+    bad_partition["kpis"] = dict(rebuilt_corrupt["kpis"], turns_seen=999)
+    (tmp_path / "kpi_snapshot.json").write_text(json.dumps(bad_partition), encoding="utf-8")
+    rebuilt_partition = TelemetryManager(tmp_path).read_snapshot()
+    assert rebuilt_partition["kpis"] == baseline["kpis"]
+    assert any("KPI_SNAPSHOT_REBUILT" in rec.getMessage() for rec in caplog.records)
+
+    # 3. Deleted/corrupt kpi_snapshot.json before commit_settlement() -> exact prior + 1 (no double count).
+    caplog.clear()
+    (tmp_path / "kpi_snapshot.json").unlink()
+    after_commit = TelemetryManager(tmp_path).commit_settlement(
+        TurnSettlement(
+            outcome=OUTCOME_CLEAN,
+            platform="telegram",
+            tier1_ms=0.5,
+            verifier_ms=30.0,
+            total_ms=30.5,
+            aux_tokens=15,
+            turn_ref="00000099",
+        ),
+        kpi_log_interval_turns=0,
+    )
+    assert verify_kpi_partition(after_commit["kpis"]) is True
+    assert after_commit["kpis"]["turns_seen"] == 15
+    assert after_commit["kpis"]["clean"] == 1
+    assert after_commit["kpis"]["patched"] == 7
+    assert after_commit["aux_tokens_total"] == 190
+    assert any("KPI_SNAPSHOT_REBUILT" in rec.getMessage() for rec in caplog.records)
+
+
+def test_platform_filter_consistency_after_500_other_platform_turns(tmp_path: Path) -> None:
+    """Verify --platform telegram keeps reason/skip codes, tokens, and latency after >500 cli turns."""
+    mgr = TelemetryManager(tmp_path)
+
+    # 3 evaluated telegram turns + 1 skipped telegram turn
+    for idx in range(3):
+        mgr.commit_settlement(
+            TurnSettlement(
+                outcome=OUTCOME_PATCHED,
+                platform="telegram",
+                reason_codes=(EVIDENCE_CONTRADICTION,),
+                tier1_ms=2.0,
+                verifier_ms=100.0 + idx * 10.0,
+                iter_ms=(200.0 + idx * 20.0,),
+                total_ms=302.0 + idx * 30.0,
+                aux_tokens=120,
+                aux_stage_timeouts=1 if idx == 0 else 0,
+                pre_verify_nudged=(idx == 1),
+                turn_ref=f"aa{idx:06x}",
+            ),
+            kpi_log_interval_turns=0,
+        )
+    mgr.commit_settlement(
+        TurnSettlement(
+            outcome=OUTCOME_SKIPPED,
+            platform="telegram",
+            reason_codes=(SKIP_INTERNAL_FORK,),
+            turn_ref="aa999999",
+        ),
+        kpi_log_interval_turns=0,
+    )
+
+    # 540 subsequent evaluated cli turns evict telegram from snap["recent_timings"] (cap=500)
+    # and exceed a 500-line JSONL tail limit.
+    for idx in range(540):
+        mgr.commit_settlement(
+            TurnSettlement(
+                outcome=OUTCOME_REJECTED if idx == 0 else OUTCOME_CLEAN,
+                platform="cli",
+                reason_codes=(OMITTED_TOOL_FAILURE,) if idx == 0 else (),
+                tier1_ms=0.5,
+                verifier_ms=20.0,
+                total_ms=20.5,
+                aux_tokens=10,
+                turn_ref=f"bb{idx:06x}",
+            ),
+            kpi_log_interval_turns=0,
+        )
+
+    snap = mgr.read_snapshot()
+    assert snap["by_platform"]["telegram"]["patched"] == 3
+    assert all(s["platform"] == "cli" for s in snap["recent_timings"])
+
+    tg_bundle = json.loads(
+        handle_slash_command(
+            "report --platform telegram --window 50 --format json",
+            default_data_dir=tmp_path,
+        )
+    )
+    assert tg_bundle["partition_valid"] is True
+    assert tg_bundle["cumulative_kpis"]["turns_seen"] == 4
+    assert tg_bundle["cumulative_kpis"]["patched"] == 3
+    assert tg_bundle["cumulative_kpis"]["skipped"] == 1
+    assert tg_bundle["window_kpis"]["turns_seen"] == 4
+    assert tg_bundle["window_kpis"]["patched"] == 3
+    assert tg_bundle["by_reason_code"] == {EVIDENCE_CONTRADICTION: 3}
+    assert tg_bundle["window_by_reason_code"] == {EVIDENCE_CONTRADICTION: 3}
+    assert tg_bundle["skip_reasons"] == {SKIP_INTERNAL_FORK: 1}
+    assert tg_bundle["window_skip_reasons"] == {SKIP_INTERNAL_FORK: 1}
+    assert tg_bundle["aux_tokens_total"] == 360
+    assert tg_bundle["aux_stage_timeouts_total"] == 1
+    assert tg_bundle["pre_verify_nudges_total"] == 1
+    assert tg_bundle["latency_ms"]["sample_count"] == 3
+    assert tg_bundle["latency_ms"]["total_ms"]["p50"] == 332.0
+    assert tg_bundle["latency_ms"]["iter_ms"]["count"] == 3
+
+    # Verify backward-compatible JSONL replay fallback on an older v1 snapshot lacking by_platform_meta.
+    legacy_snap = dict(snap)
+    legacy_snap.pop("by_platform_meta", None)
+    (tmp_path / "kpi_snapshot.json").write_text(json.dumps(legacy_snap), encoding="utf-8")
+    tg_legacy = mgr.compute_window_report(window=50, platform_filter="telegram")
+    assert tg_legacy["by_reason_code"] == {EVIDENCE_CONTRADICTION: 3}
+    assert tg_legacy["skip_reasons"] == {SKIP_INTERNAL_FORK: 1}
+    assert tg_legacy["aux_tokens_total"] == 360
+    assert tg_legacy["latency_ms"]["sample_count"] == 3
+
+
+def test_sandbox_exports_bare_dir_empty_args_window_bounds_and_cli_exit_codes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify --export exports, '', --window 0, 0o700 exports/, reason union, and CLI exit codes."""
+    import argparse
+    import importlib.util
+
+    from reporter import main as reporter_main
+    from reporter import render_markdown_report, render_text_report
+
+    fresh_data_dir = tmp_path / "fresh_plugin_data"
+
+    # 1. Reject bare 'exports', 'exports/', empty '', and non-positive --window <= 0
+    for bad_cmd in (
+        "report --export exports",
+        "report --export exports/",
+        "report --export ./exports",
+        'report --export ""',
+    ):
+        out = handle_slash_command(bad_cmd, default_data_dir=fresh_data_dir)
+        assert out.startswith("Export rejected:"), f"expected rejection for {bad_cmd!r}, got {out!r}"
+
+    for bad_win in ("summary --window 0", "summary --window -5"):
+        out = handle_slash_command(bad_win, default_data_dir=fresh_data_dir)
+        assert out.startswith("Invalid arguments:"), f"expected invalid args for {bad_win!r}, got {out!r}"
+
+    assert "only permitted in local CLI" in handle_slash_command(
+        'summary --data-dir ""', default_data_dir=fresh_data_dir
+    )
+
+    # 2. Newly created <data_dir>, <data_dir>/exports, and nested subdirs receive 0o700 permissions
+    ok = handle_slash_command(
+        "report --export nested/audit.md",
+        default_data_dir=fresh_data_dir,
+    )
+    exported_file = fresh_data_dir / "exports" / "nested" / "audit.md"
+    assert exported_file.is_file()
+    assert "Report exported to exports/nested/audit.md" in ok
+    if os.name != "nt":
+        assert (fresh_data_dir.stat().st_mode & 0o777) == 0o700
+        assert ((fresh_data_dir / "exports").stat().st_mode & 0o777) == 0o700
+        assert ((fresh_data_dir / "exports" / "nested").stat().st_mode & 0o777) == 0o700
+        assert (exported_file.stat().st_mode & 0o777) == 0o600
+
+    # 3. Union of cumulative and rolling-window reason/skip codes in text & markdown views
+    base_bundle = json.loads(
+        handle_slash_command("report --format json", default_data_dir=fresh_data_dir)
+    )
+    base_bundle["by_reason_code"] = {}
+    base_bundle["window_by_reason_code"] = {"WINDOW_ONLY_CODE": 2}
+    base_bundle["skip_reasons"] = {}
+    base_bundle["window_skip_reasons"] = {"WINDOW_ONLY_SKIP": 1}
+    assert "WINDOW_ONLY_CODE: 0 (window: 2)" in render_text_report(base_bundle, section="reasons")
+    assert "WINDOW_ONLY_SKIP: 0 (window: 1)" in render_text_report(base_bundle, section="reasons")
+    md_reasons = render_markdown_report(base_bundle, section="reasons")
+    assert "`WINDOW_ONLY_CODE` | 0 | 2" in md_reasons
+    assert "`WINDOW_ONLY_SKIP` | 0 | 1" in md_reasons
+
+    # 4. Ancestor symlink rejection in CLI mode + non-zero exit codes in reporter.main & __init__._run_cli
+    outside_dir = tmp_path / "outside_real"
+    (outside_dir / "sub").mkdir(parents=True)
+    sym_parent = tmp_path / "sym_parent"
+    sym_parent.symlink_to(outside_dir)
+
+    assert reporter_main(["report", f"--export={sym_parent / 'sub' / 'leak.md'}"]) == 2
+    captured = capsys.readouterr()
+    assert "Export rejected:" in captured.err
+    assert not (outside_dir / "sub" / "leak.md").exists()
+
+    assert reporter_main(["summary", "--window=0"]) == 2
+    assert "Invalid arguments:" in capsys.readouterr().err
+
+    # Wire __init__.register(ctx) CLI subcommand and verify shared parser, --flag=value, and rc != 0
+    spec = importlib.util.spec_from_file_location("hermes_reflexion_cli_test", PLUGIN_DIR / "__init__.py")
+    assert spec is not None
+    assert spec.loader is not None
+    plugin_mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = plugin_mod
+    spec.loader.exec_module(plugin_mod)
+
+    cli_reg: dict[str, Any] = {}
+    ctx = SimpleNamespace(
+        state=SimpleNamespace(data_dir=str(fresh_data_dir)),
+        get_config=lambda _k, d=None: d,
+        register_hook=lambda *_a, **_kw: None,
+        register_cli_command=lambda name, **kw: cli_reg.update(name=name, **kw),
+    )
+    plugin_mod.register(ctx)
+    assert cli_reg["name"] == "reflexion-stats"
+
+    cli_parser = argparse.ArgumentParser(prog="hermes reflexion-stats")
+    cli_reg["setup_fn"](cli_parser)
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli_parser.parse_args(["summary", "--window", "0"])
+    assert exc_info.value.code == 2
+    capsys.readouterr()
+
+    # Dash-prefixed platform value forwarded cleanly via --platform=value; valid run returns 0
+    ok_ns = cli_parser.parse_args(["summary", "--platform=-dashplat", "--format=json"])
+    assert cli_reg["handler_fn"](ok_ns) == 0
+    out_json = json.loads(capsys.readouterr().out)
+    assert out_json["platform_filter"] == "-dashplat"
+
+    # Empty --export="" via CLI handler writes to stderr and returns non-zero exit code (2)
+    bad_ns = cli_parser.parse_args(["report", "--export="])
+    assert cli_reg["handler_fn"](bad_ns) == 2
+    err_capture = capsys.readouterr()
+    assert err_capture.out == ""
+    assert "Export rejected:" in err_capture.err
+
 

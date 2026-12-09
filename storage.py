@@ -7,11 +7,13 @@ import copy
 import json
 import os
 import re
+import stat
 import tempfile
 import threading
+import time
 from collections.abc import Iterator, Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 try:
     from .constants import (
@@ -37,8 +39,15 @@ __all__ = [
     "read_jsonl_tail",
 ]
 
+_MAX_CACHED_LOCKS: Final[int] = 1024
+_PRUNE_CACHED_LOCKS_BATCH: Final[int] = 512
+_WIN_LOCK_TIMEOUT_S: Final[float] = 10.0
+_WIN_LOCK_INITIAL_BACKOFF_S: Final[float] = 0.001
+_WIN_LOCK_MAX_BACKOFF_S: Final[float] = 0.025
+_O_NOFOLLOW: Final[int] = getattr(os, "O_NOFOLLOW", 0)
+
 _LOCKS_GUARD = threading.Lock()
-_PATH_LOCKS: dict[str, threading.Lock] = {}
+_PATH_LOCKS: dict[str, tuple[threading.Lock, int]] = {}
 _THREAD_LOCAL = threading.local()
 _SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 
@@ -46,6 +55,13 @@ _SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 def _sanitize_utf8(text: str) -> str:
     """Replace lone UTF-16 surrogates so UTF-8 disk writes never raise ``UnicodeEncodeError``."""
     return _SURROGATE_RE.sub("\ufffd", text)
+
+
+def _fchmod_safe(fd: int, mode: int) -> None:
+    fchmod = getattr(os, "fchmod", None)
+    if callable(fchmod):
+        with contextlib.suppress(OSError):
+            fchmod(fd, mode)
 
 
 def _held_locks() -> set[str]:
@@ -57,40 +73,60 @@ def _held_locks() -> set[str]:
 
 
 def _thread_lock_for(lock_key: str) -> threading.Lock:
+    """Acquire a refcounted per-path ``threading.Lock`` so active/waiting locks cannot be evicted."""
     with _LOCKS_GUARD:
-        lock = _PATH_LOCKS.get(lock_key)
-        if lock is None:
-            if len(_PATH_LOCKS) >= 1024:
-                # Prune unlocked entries only so active locks remain stable.
-                unlocked = [k for k, v in _PATH_LOCKS.items() if not v.locked()]
-                for k in unlocked[:512]:
-                    _PATH_LOCKS.pop(k, None)
+        entry = _PATH_LOCKS.get(lock_key)
+        if entry is None:
+            if len(_PATH_LOCKS) >= _MAX_CACHED_LOCKS:
+                evictable = [
+                    key
+                    for key, (lck, waiters) in _PATH_LOCKS.items()
+                    if waiters == 0 and not lck.locked()
+                ]
+                for key in evictable[:_PRUNE_CACHED_LOCKS_BATCH]:
+                    _PATH_LOCKS.pop(key, None)
             lock = threading.Lock()
-            _PATH_LOCKS[lock_key] = lock
+            _PATH_LOCKS[lock_key] = (lock, 1)
+        else:
+            lock, waiters = entry
+            _PATH_LOCKS[lock_key] = (lock, waiters + 1)
         return lock
+
+
+def _release_thread_lock_ref(lock_key: str, lock: threading.Lock) -> None:
+    with _LOCKS_GUARD:
+        entry = _PATH_LOCKS.get(lock_key)
+        if entry is not None and entry[0] is lock:
+            _PATH_LOCKS[lock_key] = (lock, max(0, entry[1] - 1))
 
 
 def _ensure_parent_dir(directory: Path) -> None:
     existed = directory.exists()
     directory.mkdir(mode=STORE_DIR_MODE, parents=True, exist_ok=True)
     if not existed:
-        try:
+        with contextlib.suppress(OSError):
             os.chmod(directory, STORE_DIR_MODE)
-        except OSError:
-            pass
 
 
-def _acquire_os_lock(fd: int) -> None:
+def _acquire_os_lock(fd: int, *, timeout_s: float = _WIN_LOCK_TIMEOUT_S) -> None:
     if os.name == "nt":  # pragma: no cover - exercised on Windows hosts
         import msvcrt
 
-        try:
-            if os.fstat(fd).st_size == 0:
-                os.write(fd, b"\0")
-        except OSError:
-            pass
-        os.lseek(fd, 0, os.SEEK_SET)
-        msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        backoff = _WIN_LOCK_INITIAL_BACKOFF_S
+        while True:
+            os.lseek(fd, 0, os.SEEK_SET)
+            try:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                return
+            except OSError:
+                now = time.monotonic()
+                if now >= deadline:
+                    raise
+                sleep_s = min(backoff, max(0.0, deadline - now))
+                if sleep_s > 0.0:
+                    time.sleep(sleep_s)
+                backoff = min(_WIN_LOCK_MAX_BACKOFF_S, backoff * 2.0)
     else:
         import fcntl
 
@@ -98,7 +134,7 @@ def _acquire_os_lock(fd: int) -> None:
 
 
 def _release_os_lock(fd: int) -> None:
-    try:
+    with contextlib.suppress(OSError):
         if os.name == "nt":  # pragma: no cover - exercised on Windows hosts
             import msvcrt
 
@@ -108,8 +144,6 @@ def _release_os_lock(fd: int) -> None:
             import fcntl
 
             fcntl.flock(fd, fcntl.LOCK_UN)
-    except OSError:
-        pass
 
 
 @contextlib.contextmanager
@@ -128,30 +162,31 @@ def path_lock(target_path: Path) -> Iterator[None]:
     lock_path = target.with_name(f".{target.name}.lock")
     lock_key = str(lock_path.resolve(strict=False))
     tlock = _thread_lock_for(lock_key)
-
-    with tlock:
-        held.add(lock_key)
-        try:
-            fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, STORE_FILE_MODE)
+    try:
+        with tlock:
+            held.add(lock_key)
             try:
+                fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | _O_NOFOLLOW, STORE_FILE_MODE)
                 try:
-                    os.chmod(lock_path, STORE_FILE_MODE)
-                except OSError:
-                    pass
-                _acquire_os_lock(fd)
-                try:
-                    yield
+                    _fchmod_safe(fd, STORE_FILE_MODE)
+                    _acquire_os_lock(fd)
+                    try:
+                        yield
+                    finally:
+                        _release_os_lock(fd)
                 finally:
-                    _release_os_lock(fd)
+                    os.close(fd)
             finally:
-                os.close(fd)
-        finally:
-            held.discard(lock_key)
+                held.discard(lock_key)
+    finally:
+        _release_thread_lock_ref(lock_key, tlock)
 
 
 def atomic_write_text(path: Path, text: str) -> None:
     """Atomically write UTF-8 text via sibling temp file, ``0o600`` mode, ``fsync``, and ``os.replace``."""
     target = Path(path)
+    if target.is_symlink() or target.parent.is_symlink():
+        raise OSError("Refusing to write through symbolic link")
     _ensure_parent_dir(target.parent)
     payload_bytes = _sanitize_utf8(text).encode("utf-8")
     tmp_path: Path | None = None
@@ -164,27 +199,24 @@ def atomic_write_text(path: Path, text: str) -> None:
             delete=False,
         ) as fh:
             tmp_path = Path(fh.name)
-            try:
-                os.chmod(tmp_path, STORE_FILE_MODE)
-            except OSError:
-                pass
+            _fchmod_safe(fh.fileno(), STORE_FILE_MODE)
+            if os.name == "nt":
+                with contextlib.suppress(OSError):
+                    os.chmod(tmp_path, STORE_FILE_MODE)
             fh.write(payload_bytes)
             fh.flush()
-            try:
+            with contextlib.suppress(OSError):
                 os.fsync(fh.fileno())
-            except OSError:
-                pass
+        if target.is_symlink():
+            raise OSError("Refusing to overwrite symbolic link")
         os.replace(tmp_path, target)
-        try:
-            os.chmod(target, STORE_FILE_MODE)
-        except OSError:
-            pass
+        if os.name == "nt":
+            with contextlib.suppress(OSError):
+                os.chmod(target, STORE_FILE_MODE)
     except BaseException:
         if tmp_path is not None:
-            try:
+            with contextlib.suppress(OSError):
                 tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
         raise
 
 
@@ -203,12 +235,21 @@ def _clone_default(default: Any) -> Any:
 def read_json_safe(path: Path, default: Any = None) -> Any:
     """Read JSON from ``path``, returning ``default`` on missing, unreadable, or malformed files."""
     target = Path(path)
-    if not target.is_file():
+    if target.is_symlink() or not target.is_file():
         return _clone_default(default)
     try:
         return json.loads(target.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, ValueError, TypeError):
         return _clone_default(default)
+
+
+def _read_final_byte_nofollow(target: Path) -> bytes:
+    rfd = os.open(str(target), os.O_RDONLY | _O_NOFOLLOW)
+    try:
+        os.lseek(rfd, -1, os.SEEK_END)
+        return os.read(rfd, 1)
+    finally:
+        os.close(rfd)
 
 
 def append_jsonl_rotating(
@@ -225,36 +266,52 @@ def append_jsonl_rotating(
 
     with path_lock(target):
         try:
-            current_size = target.stat().st_size if target.exists() else 0
+            st = target.lstat()
         except OSError:
-            current_size = 0
+            st = None
 
-        if current_size > 0 and (current_size >= cap or current_size + len(payload_bytes) > cap):
-            rotated = target.with_name(f"{target.name}.1")
+        if st is not None and stat.S_ISLNK(st.st_mode):
+            raise OSError("Refusing to append JSONL through symbolic link")
+
+        current_size = st.st_size if st is not None else 0
+        write_bytes = payload_bytes
+
+        if 0 < current_size < cap and current_size + len(payload_bytes) <= cap:
             try:
-                os.replace(target, rotated)
-                try:
-                    os.chmod(rotated, STORE_FILE_MODE)
-                except OSError:
-                    pass
-            except FileNotFoundError:
-                pass
+                last_byte = _read_final_byte_nofollow(target)
+            except OSError:
+                last_byte = b"\n"
+            if last_byte not in (b"", b"\n"):
+                write_bytes = b"\n" + payload_bytes
 
-        fd = os.open(str(target), os.O_CREAT | os.O_WRONLY | os.O_APPEND, STORE_FILE_MODE)
+        if current_size > 0 and (current_size >= cap or current_size + len(write_bytes) > cap):
+            rotated = target.with_name(f"{target.name}.1")
+            if rotated.is_symlink():
+                raise OSError("Refusing to rotate JSONL over symbolic link")
+            with contextlib.suppress(FileNotFoundError):
+                os.replace(target, rotated)
+                with contextlib.suppress(OSError):
+                    os.chmod(rotated, STORE_FILE_MODE)
+            write_bytes = payload_bytes
+
+        fd = os.open(
+            str(target),
+            os.O_CREAT | os.O_WRONLY | os.O_APPEND | _O_NOFOLLOW,
+            STORE_FILE_MODE,
+        )
         try:
-            view = memoryview(payload_bytes)
+            _fchmod_safe(fd, STORE_FILE_MODE)
+            view = memoryview(write_bytes)
             written = 0
             while written < len(view):
                 n = os.write(fd, view[written:])
                 if n <= 0:
                     raise OSError("short write to JSONL store")
                 written += n
+            with contextlib.suppress(OSError):
+                os.fsync(fd)
         finally:
             os.close(fd)
-        try:
-            os.chmod(target, STORE_FILE_MODE)
-        except OSError:
-            pass
 
 
 def _read_jsonl_all_unlocked(path: Path) -> list[dict[str, Any]]:
@@ -307,13 +364,6 @@ def _read_jsonl_tail_unlocked(path: Path, limit: int) -> list[dict[str, Any]]:
                         matched_rev.append(parsed)
                         if len(matched_rev) >= limit:
                             break
-            if pos == 0 and carry.strip() and len(matched_rev) < limit:
-                try:
-                    parsed = json.loads(carry.decode("utf-8"))
-                    if isinstance(parsed, dict):
-                        matched_rev.append(parsed)
-                except (UnicodeDecodeError, ValueError):
-                    pass
     except OSError:
         return []
     matched_rev.reverse()

@@ -14,47 +14,34 @@ arXiv:2303.11366v4, NeurIPS 2023) guarded against ungrounded intrinsic self-corr
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from typing import Any
 
 try:
-    from .config import ReflexionConfig
-    from .constants import (
-        AUX_TASK_REFLECTOR,
-        AUX_TASK_VERIFIER,
-        DEFAULT_REFLECTOR_REASONING_EFFORT,
-        DEFAULT_VERIFIER_REASONING_EFFORT,
-    )
-    from .reporter import REPORT_FORMATS, REPORT_SECTIONS, handle_slash_command, run_report_command
-    from .runtime import ReflexionRuntime, call_with_supported_kwargs
+    from . import config as _config
+    from . import constants as _constants
+    from . import reporter as _reporter
+    from . import runtime as _runtime
 except ImportError:
-    from config import ReflexionConfig  # type: ignore[no-redef]
-    from constants import (  # type: ignore[no-redef]
-        AUX_TASK_REFLECTOR,
-        AUX_TASK_VERIFIER,
-        DEFAULT_REFLECTOR_REASONING_EFFORT,
-        DEFAULT_VERIFIER_REASONING_EFFORT,
-    )
-    from reporter import (  # type: ignore[no-redef]
-        REPORT_FORMATS,
-        REPORT_SECTIONS,
-        handle_slash_command,
-        run_report_command,
-    )
-    from runtime import ReflexionRuntime, call_with_supported_kwargs  # type: ignore[no-redef]
+    import config as _config  # type: ignore[no-redef]
+    import constants as _constants  # type: ignore[no-redef]
+    import reporter as _reporter  # type: ignore[no-redef]
+    import runtime as _runtime  # type: ignore[no-redef]
 
 __all__ = ["register"]
 
 
 def register(ctx: Any) -> None:
     """Register auxiliary LLM slots, 8 narrow-signature hooks, unload cleanup, and stats commands."""
+    call_with_supported_kwargs = _runtime.call_with_supported_kwargs
     register_aux_fn = getattr(ctx, "register_auxiliary_task", None)
     aux_tasks_registered = callable(register_aux_fn)
     if aux_tasks_registered:
         call_with_supported_kwargs(
             register_aux_fn,
             lambda **kw: ctx.register_auxiliary_task(
-                AUX_TASK_VERIFIER,
+                _constants.AUX_TASK_VERIFIER,
                 display_name="Reflexion Grounding Verifier",
                 description=(
                     "Tier-2 structured atomic claim-vs-evidence grounding judge over the redacted "
@@ -63,14 +50,14 @@ def register(ctx: Any) -> None:
                 **kw,
             ),
             optional_kwargs={
-                "defaults": {"reasoning_effort": DEFAULT_VERIFIER_REASONING_EFFORT},
+                "defaults": {"reasoning_effort": _constants.DEFAULT_VERIFIER_REASONING_EFFORT},
                 "inherit_from": "background_review",
             },
         )
         call_with_supported_kwargs(
             register_aux_fn,
             lambda **kw: ctx.register_auxiliary_task(
-                AUX_TASK_REFLECTOR,
+                _constants.AUX_TASK_REFLECTOR,
                 display_name="Reflexion Verbal Self-Reflector & Patcher",
                 description=(
                     "Grounded response remediation and concise zero-PII episodic verbal reflection "
@@ -79,14 +66,14 @@ def register(ctx: Any) -> None:
                 **kw,
             ),
             optional_kwargs={
-                "defaults": {"reasoning_effort": DEFAULT_REFLECTOR_REASONING_EFFORT},
+                "defaults": {"reasoning_effort": _constants.DEFAULT_REFLECTOR_REASONING_EFFORT},
                 "inherit_from": "background_review",
             },
         )
 
-    cfg = ReflexionConfig.from_ctx(ctx)
+    cfg = _config.ReflexionConfig.from_ctx(ctx)
     wants_hold_stream = cfg.stream_mode == "hold"
-    runtime = ReflexionRuntime(
+    runtime = _runtime.ReflexionRuntime(
         ctx,
         registered_hold_stream=False,
         aux_tasks_registered=aux_tasks_registered,
@@ -117,8 +104,8 @@ def register(ctx: Any) -> None:
         on_unload_fn(runtime.close)
 
     def _slash_reflexion_stats(raw_args: str = "") -> str:
-        live_cfg = ReflexionConfig.from_ctx(ctx)
-        return handle_slash_command(
+        live_cfg = _config.ReflexionConfig.from_ctx(ctx)
+        return _reporter.handle_slash_command(
             raw_args,
             default_data_dir=Path(ctx.state.data_dir),
             default_window=live_cfg.rolling_window,
@@ -148,71 +135,33 @@ def register(ctx: Any) -> None:
         )
 
     def _setup_cli(subparser: Any) -> None:
-        subparser.add_argument(
-            "section",
-            nargs="?",
-            default="summary",
-            choices=REPORT_SECTIONS,
-            help="Report view to render: summary (default), latency, reasons, memory, or report.",
-        )
-        subparser.add_argument(
-            "--window",
-            "-w",
-            type=int,
-            default=None,
-            help="Rolling window W of evaluated turns for KPIs and latency percentiles.",
-        )
-        subparser.add_argument(
-            "--platform",
-            "-p",
-            type=str,
-            default=None,
-            help="Filter KPIs and latency stats to one platform (e.g. telegram, cli, tui).",
-        )
-        subparser.add_argument(
-            "--format",
-            "-f",
-            dest="fmt",
-            choices=REPORT_FORMATS,
-            default=None,
-            help="Output format: text, md, or json ('report' defaults to md).",
-        )
-        subparser.add_argument(
-            "--export",
-            "-o",
-            type=str,
-            default=None,
-            help="Write rendered report output to path.",
-        )
-        subparser.add_argument(
-            "--data-dir",
-            type=str,
-            default=None,
-            help="Plugin data directory override.",
-        )
+        _reporter.configure_report_arg_parser(subparser)
 
-    def _run_cli(args: Any) -> None:
-        live_cfg = ReflexionConfig.from_ctx(ctx)
+    def _run_cli(args: Any) -> int:
+        live_cfg = _config.ReflexionConfig.from_ctx(ctx)
         argv = [str(getattr(args, "section", None) or "summary")]
         if getattr(args, "window", None) is not None:
-            argv += ["--window", str(args.window)]
-        if getattr(args, "platform", None):
-            argv += ["--platform", str(args.platform)]
+            argv.append(f"--window={args.window}")
+        if getattr(args, "platform", None) is not None:
+            argv.append(f"--platform={args.platform}")
         if getattr(args, "fmt", None) is not None:
-            argv += ["--format", str(args.fmt)]
-        if getattr(args, "export", None):
-            argv += ["--export", str(args.export)]
-        if getattr(args, "data_dir", None):
-            argv += ["--data-dir", str(args.data_dir)]
-        print(
-            run_report_command(
-                argv,
-                default_data_dir=Path(ctx.state.data_dir),
-                default_window=live_cfg.rolling_window,
-                default_ttl_hours=live_cfg.memory_ttl_hours,
-                restrict_export_to_data_dir=False,
-            )
+            argv.append(f"--format={args.fmt}")
+        if getattr(args, "export", None) is not None:
+            argv.append(f"--export={args.export}")
+        if getattr(args, "data_dir", None) is not None:
+            argv.append(f"--data-dir={args.data_dir}")
+        result = _reporter.run_report_command(
+            argv,
+            default_data_dir=Path(ctx.state.data_dir),
+            default_window=live_cfg.rolling_window,
+            default_ttl_hours=live_cfg.memory_ttl_hours,
+            restrict_export_to_data_dir=False,
         )
+        if result.exit_code != 0:
+            print(result.output, file=sys.stderr)
+            return result.exit_code
+        print(result.output)
+        return 0
 
     register_cli_fn = getattr(ctx, "register_cli_command", None)
     if callable(register_cli_fn):
