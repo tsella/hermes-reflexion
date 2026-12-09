@@ -48,6 +48,9 @@ class _Self:
     def __init__(self, ctx: _FakeCtx) -> None:
         self.ctx = ctx
 
+    def _correction_text(self, ts, text):  # bind the real gate/formatter
+        return ReflexionRuntime._correction_text(self, ts, text)
+
 
 def _run(ts: _TurnState, ctx: _FakeCtx, corrected: str = "the value is 42") -> list[str]:
     ReflexionRuntime._maybe_post_correction(_Self(ctx), ts, corrected)

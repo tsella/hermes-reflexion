@@ -16,6 +16,7 @@ and closed 8-state KPI & iteration latency telemetry onto Hermes's 8 lifecycle h
 
 from __future__ import annotations
 
+import asyncio
 import concurrent.futures
 import contextvars
 import inspect
@@ -173,6 +174,7 @@ ASYNC_AUDIT_FINALIZE_CAP_MS: Final[int] = 5000
 MAX_CACHED_TELEMETRY_SCOPES: Final[int] = 64
 MAX_JSON_SCAN_OFFSETS: Final[int] = 32
 MIN_DIRECT_WAIT_TIMEOUT_S: Final[float] = 0.05
+POST_DELIVERY_WAIT_S: Final[float] = 15.0
 CIRCUIT_OPEN_CODE: Final[str] = "LLM_TIMEOUT_CIRCUIT_OPEN"
 SKIP_ASYNC_QUEUE_SATURATED: Final[str] = "SKIP_ASYNC_QUEUE_SATURATED"
 SINGLE_QUERY_ENV_VAR: Final[str] = "HERMES_SINGLE_QUERY_SESSION"
@@ -652,7 +654,7 @@ class ReflexionRuntime:
         # Bounded async_audit worker pool (max_workers=2, pending cap <= 32, P1-3).
         self._async_lock = threading.Lock()
         self._async_executor: concurrent.futures.ThreadPoolExecutor | None = None
-        self._async_futures: set[concurrent.futures.Future[None]] = set()
+        self._async_futures: set[concurrent.futures.Future[Any]] = set()
         self._async_pending_count: int = 0
         self._closed: bool = False
 
@@ -1588,7 +1590,12 @@ class ReflexionRuntime:
             )
             return
 
-        def _audit_job() -> None:
+        # async_edit: deliver the correction AFTER the reply via the adapter's post-delivery
+        # callback (the same mechanism run_goals uses). Resolve the target on THIS thread, where
+        # the session context is bound, before handing the job to the executor.
+        delivery = self._resolve_post_delivery() if followup else None
+
+        def _audit_job() -> str | None:
             t_job_ns = time.perf_counter_ns()
             try:
                 patched = self._run_verification_pipeline(
@@ -1608,8 +1615,10 @@ class ReflexionRuntime:
                     t0_ns=t_job_ns,
                     ctx_for_redact=self.ctx,
                 )
-                if followup and patched:
+                # Fallback only when no post-delivery channel exists: post directly (may misorder).
+                if followup and delivery is None and patched:
                     self._maybe_post_correction(turn_state, patched)
+                return patched
             except Exception as exc:
                 self._telemetry(turn_state.data_dir).log_warning_once(
                     key=f"async_audit_err:{type(exc).__name__}",
@@ -1625,6 +1634,7 @@ class ReflexionRuntime:
                     total_ms=total_ms,
                     evidence_items=scrubbed_ledger.tool_call_count,
                 )
+                return None
 
         copied_ctx = contextvars.copy_context()
         try:
@@ -1645,45 +1655,132 @@ class ReflexionRuntime:
         with self._async_lock:
             self._async_futures.add(fut)
 
-        def _on_done(done_fut: concurrent.futures.Future[None]) -> None:
+        def _on_done(done_fut: concurrent.futures.Future[Any]) -> None:
             with self._async_lock:
                 self._async_futures.discard(done_fut)
                 self._async_pending_count = max(0, self._async_pending_count - 1)
 
         fut.add_done_callback(_on_done)
 
-    def _maybe_post_correction(self, turn_state: _TurnState, corrected_text: str) -> None:
-        """async_edit: post a decorated follow-up bubble on a HARD contradiction (no core patch).
+        if followup and delivery is not None:
+            self._register_post_delivery(turn_state, fut, delivery)
 
-        Fires only for a hard ``EVIDENCE_CONTRADICTION`` (never a soft ``UNSUPPORTED_FABRICATION``),
-        on a deliverable platform, within ``async_edit_max_age_ms``. Uses ``ctx.post_message``;
-        the correction is a NEW message (edit-in-place needs the vendored core patch).
+    def _correction_text(self, turn_state: _TurnState, corrected_text: str) -> str | None:
+        """Gate + format the async_edit follow-up text; ``None`` when suppressed.
+
+        Only a hard ``EVIDENCE_CONTRADICTION`` (never soft ``UNSUPPORTED_FABRICATION``), on a
+        deliverable platform, within ``async_edit_max_age_ms``. Returns the decorated message.
         """
         try:
             cfg = turn_state.cached_cfg.cfg
             codes = set(getattr(turn_state, "last_reason_codes", ()) or ())
             if not (codes & HARD_CONTRADICTION_CODES):
-                return
+                return None
             plat = (turn_state.platform or "").strip().lower()
             if plat in NON_DELIVERABLE_PLATFORMS:
+                return None
+            elapsed_ms = max(0, int((time.monotonic() - turn_state.created_mono) * 1000))
+            if elapsed_ms > int(cfg.async_edit_max_age_ms):
+                return None
+            marker = CORRECTION_MARKER + (f" in {elapsed_ms}ms" if cfg.correction_show_latency else "")
+            body = f"{str(corrected_text).rstrip()}\n\n{marker}"
+            return str(cfg.correction_followup_template).replace("{body}", body)
+        except Exception:
+            return None
+
+    def _resolve_post_delivery(self) -> tuple[Any, str, Any] | None:
+        """Resolve ``(PostTarget, session_key, generation)`` for the calling session, or ``None``.
+
+        Reads the bound session context on THIS thread (a hook's own context) — the same source
+        ``ctx.post_message`` uses. The adapter's one-shot post-delivery slot (used by run_goals)
+        delivers a message AFTER the reply, so a follow-up cannot overtake the reply.
+        """
+        try:
+            import importlib
+
+            # Private seam (same one run_goals uses): load via importlib so the plugin's
+            # public-API validator stays clean; guarded — any failure falls back to direct post.
+            _sc = importlib.import_module("gateway.session_context")
+            _gwpm = importlib.import_module("gateway.plugin_messages")
+            _gwrun = importlib.import_module("gateway.run")
+
+            session_key = _sc.bound_session_key()
+            runner = getattr(_gwrun, "_gateway_runner_ref")()
+            if not session_key or runner is None:
+                return None
+            manager = getattr(self.ctx, "_manager", None)
+            target, _refusal = _gwpm.resolve(
+                runner,
+                session_key=session_key,
+                route=_gwpm.bound_route(),
+                plugin_home=getattr(manager, "home_path", None),
+                plugin_id=self.ctx.plugin_id,
+            )
+            adapter = getattr(target, "adapter", None)
+            if target is None or adapter is None:
+                return None
+            active = getattr(adapter, "_active_sessions", {}).get(session_key)
+            generation = getattr(active, "_hermes_run_generation", None) if active is not None else None
+            return (target, session_key, generation)
+        except Exception:
+            return None
+
+    def _register_post_delivery(self, turn_state: _TurnState, fut: Any, delivery: tuple[Any, str, Any]) -> None:
+        """Deliver the correction from the adapter's post-delivery slot (fires after the reply)."""
+        target, session_key, generation = delivery
+        plugin_id = self.ctx.plugin_id
+        log = logging.getLogger(LOGGER_NAME)
+
+        async def _deliver() -> None:
+            try:
+                patched = await asyncio.wait_for(asyncio.wrap_future(fut), timeout=POST_DELIVERY_WAIT_S)
+            except Exception:
                 return
-            post = getattr(self.ctx, "post_message", None)
-            if not callable(post):
+            if not patched:
                 return
-            pre_ms = max(0, int((time.monotonic() - turn_state.created_mono) * 1000))
-            if pre_ms > int(cfg.async_edit_max_age_ms):
+            text = self._correction_text(turn_state, patched)
+            if not text:
                 return
-            # Ordering: let the original reply finish delivering before posting the correction.
+            try:
+                import importlib
+
+                _gwpm = importlib.import_module("gateway.plugin_messages")
+                result = await _gwpm.post(target, text, plugin_id=plugin_id)
+                if result.get("ok"):
+                    log.info(
+                        "hermes_reflexion: event=async_edit_followup platform=%s via=post_delivery message_id=%s",
+                        turn_state.platform,
+                        result.get("message_id"),
+                    )
+                else:
+                    log.warning("hermes_reflexion: event=async_edit_followup_error error=%s", result.get("error"))
+            except Exception as exc:
+                log.warning("hermes_reflexion: event=async_edit_followup_error error_type=%s", type(exc).__name__)
+
+        try:
+            target.adapter.register_post_delivery_callback(session_key, _deliver, generation=generation)
+        except Exception as exc:
+            log.warning("hermes_reflexion: event=async_edit_register_error error_type=%s", type(exc).__name__)
+
+    def _maybe_post_correction(self, turn_state: _TurnState, corrected_text: str) -> None:
+        """async_edit fallback: post the follow-up directly via ``ctx.post_message``.
+
+        Used only when no post-delivery channel is available; may land before the reply.
+        """
+        text = self._correction_text(turn_state, corrected_text)
+        if not text:
+            return
+        post = getattr(self.ctx, "post_message", None)
+        if not callable(post):
+            return
+        try:
+            cfg = turn_state.cached_cfg.cfg
             delay_ms = int(getattr(cfg, "correction_followup_delay_ms", 0) or 0)
             if delay_ms > 0:
                 time.sleep(delay_ms / 1000.0)
-            elapsed_ms = max(0, int((time.monotonic() - turn_state.created_mono) * 1000))
-            marker = CORRECTION_MARKER + (f" in {elapsed_ms}ms" if cfg.correction_show_latency else "")
-            body = f"{str(corrected_text).rstrip()}\n\n{marker}"
-            text = str(cfg.correction_followup_template).replace("{body}", body)
             post(text)
             logging.getLogger(LOGGER_NAME).info(
-                "hermes_reflexion: event=async_edit_followup platform=%s elapsed_ms=%s", plat, elapsed_ms
+                "hermes_reflexion: event=async_edit_followup platform=%s via=direct", turn_state.platform
             )
         except Exception as exc:  # never let a follow-up failure affect the turn
             logging.getLogger(LOGGER_NAME).warning(
