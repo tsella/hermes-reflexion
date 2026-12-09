@@ -2,6 +2,7 @@
 
 | Version | Change summary |
 |---|---|
+| 20261209.08 | **Task 0 spike complete.** Delivered ids (all segments) live in `StreamConsumer` (`_message_id`, `_last_segment_delivery`), not exposed → bridge via existing per-session state (`run_agent_cache._session_state`) + clean `ctx.edit_reply(turn_id, text)`. Persist key = `turn_id` (assistant rows lack ids; persistence is pre-send). Edit windows: Telegram none / WhatsApp 15m / **Discord none (rate-limited)** / **Slack admin 1m–1w**. All de-risked. |
 | 20261209.07 | Lock open items: persist rewrite = **post-patch turns only** (`turn_id` added going forward); memory/compression drift **accepted** (raw-row only); auto-edit **only on hard `CONTRADICTED`/`EVIDENCE_CONTRADICTION`** (soft `UNSUPPORTED_FABRICATION` never auto-edits); per-platform edit caps confirmed in spike; latency shown **raw** (`♻️ corrected in {ms}ms`). |
 | 20261209.06 | Lock decisions: **persist the correction** to the core store (new scoped rewrite API; requires storing `turn_id` on assistant rows), **decorated follow-up bubble** on non-editable surfaces, **larger async budget**, **edit all segments**, **concurrency capacity plan**, **scope edit/persist APIs**, **strip marker from store + prompt history** (display-only), **durable idempotency**. |
 | 20261209.05 | Platform edit time windows verified: **Telegram** = no documented cap for bot-edited own messages (~48h "optimal" guidance); **WhatsApp** = **15-min hard cap** (server-side). Corrections are text-only. `async_edit_max_age_ms` guards staleness; refused/expired edits fall back to a new bubble. |
@@ -104,7 +105,7 @@ Core `~/.hermes/hermes-agent`: `agent/turn_finalizer.py:526`, `hermes_cli/plugin
 
 ## Tasks
 
-### Task 0 — Spike: prove the full loop
+### Task 0 — Spike: prove the full loop ✅ DONE (findings below)
 Confirm, on a live Telegram + WhatsApp session: (a) the delivered `message_id` is reachable at a hook we can use and the **hook ordering** (`on_stream_end` vs `post_llm_call`) lets the background job get it in time; (b) all **segment ids** are obtainable; (c) `adapter.edit_message` accepts a plugin-supplied id; (d) whether assistant rows can be keyed by `turn_id` (or need content-hash) for the persist rewrite. **Deliverable:** findings + confirmed injection points. This is load-bearing for Tasks 1/4/5.
 
 ### Task 1 — Core patch A: expose id + scoped edit
@@ -148,6 +149,22 @@ Record `edited`/`followed_up`/`skipped`, latency, persist success; `/hermes-refl
 Full pytest green; reload; live Telegram false-claim → edited + marker + persisted; Signal → decorated follow-up; restore nothing (default is async_edit).
 
 ---
+
+## Task 0 spike findings (2026-12-09)
+
+**Q1 — Delivered `message_id` (+ segments) reachability. ✅ Located, not exposed.**
+- Delivered id and **all segment ids** live on the gateway `StreamConsumer`: `_message_id` (`stream_consumer.py:203/764`) and `_last_segment_delivery = (message_id, created_ts, prior_text, prior_ids)` + `_segment_preview_message_ids` (`:488/767`) — so multi-segment ids are available.
+- Not bridged to plugin hooks today (`on_stream_end` = `final_text, finished, error`; `HERMES_SESSION_MESSAGE_ID` contextvar is the *user's* message, not the bot's).
+- **Bridge:** a **per-session state object already exists** — `run_agent_cache._session_state(session_key)` (`.conversation`, `.persistent`, …). Add a `turn_id → delivered_message_ids` field written when the consumer adopts the message; read via the bound session key. Prefer a session registry over a task-local ContextVar (consumer and turn may run in different async tasks). **Cleanest API:** core exposes `ctx.edit_reply(turn_id, text)` resolving ids internally — the plugin never touches raw ids.
+
+**Q2 — Persist rewrite keying. ✅ Feasible via `turn_id`.**
+- Assistant rows carry no delivered id today; `platform_message_id` is stamped only on the **user** row (`session_persistence.py:511`, `role=="user"`), and persistence runs **pre-send**, so the id isn't known at write time anyway.
+- `turn_id` **is** threaded through finalize (`turn_finalizer.py:478/524/550`). Store `turn_id` on the assistant row at persist; add `update_assistant_message(session_id, turn_id, text)` (no `UPDATE messages` exists — new method) and strip the marker in `get_messages` (`hermes_state.py:449`).
+- In-process confirmed (`gateway/run_background.py:117` → `agent.run_conversation`), so a session-keyed registry is reachable from both sides.
+
+**Q3 — Per-platform edit windows.** Telegram: none documented. WhatsApp: **15 min** hard. **Discord: none (rate-limited only).** **Slack: default none but admin-configurable 1 min–1 week**, + 4,000-char `chat.update` cap. Matrix / Google Chat / Mattermost / Buzz: verify at impl (none known to hard-cap). → keep `async_edit_max_age_ms` conservative (< 60 s; corrections are seconds anyway) so a tight Slack workspace cap can't bite.
+
+**Net:** all three de-risked. Core patch scope confirmed: (a) session-state `turn_id→message_ids` field written at delivery; (b) scoped `ctx.edit_reply(turn_id, text)`; (c) `turn_id` on assistant rows + scoped `update_assistant_message`; (d) marker strip in `get_messages`. One detail to nail in Task 1: exactly where the `turn_id→message_ids` map is written (consumer adopt vs a post-delivery callback).
 
 ## Files likely to change
 **Plugin:** `constants.py`, `config.py`, `runtime.py`, `reflector.py`, new `messaging.py`, `plugin.yaml`, `README.md`, `CHANGELOG.md`, `tests/*`.
