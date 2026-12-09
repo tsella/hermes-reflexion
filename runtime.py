@@ -19,7 +19,6 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import contextvars
-import difflib
 import inspect
 import json
 import logging
@@ -617,7 +616,6 @@ class _TurnState:
     last_reason_codes: tuple[str, ...] = ()
     last_reflector_ms: float = 0.0
     last_correction_note: str = ""
-    original_response: str = ""
 
     def clear_foreground(self) -> None:
         """Scrub in-memory tool excerpts once foreground settlement finishes."""
@@ -1610,7 +1608,6 @@ class ReflexionRuntime:
         # async_edit: deliver the correction AFTER the reply via the adapter's post-delivery
         # callback (the same mechanism run_goals uses). Resolve the target on THIS thread, where
         # the session context is bound, before handing the job to the executor.
-        turn_state.original_response = scrubbed_response
         delivery = self._resolve_post_delivery() if followup else None
 
         def _audit_job() -> str | None:
@@ -1683,42 +1680,17 @@ class ReflexionRuntime:
         if followup and delivery is not None:
             self._register_post_delivery(turn_state, fut, delivery)
 
-    @staticmethod
-    def _minimal_correction(original: str, patched: str) -> str:
-        """Return only the changed sentence(s) of ``patched`` vs ``original`` — the contradiction fix.
-
-        The follow-up should show just the corrected claim, not re-post the whole reply. Falls
-        back to the full patch when the diff is empty or implausibly large (e.g. a full rewrite).
-        """
-        if not original or not patched or original.strip() == patched.strip():
-            return patched
-        try:
-            def _sents(t: str) -> list[str]:
-                return [p.strip() for p in re.split(r"(?<=[.!?])\s+|\n+", t.strip()) if p.strip()]
-
-            a, b = _sents(original), _sents(patched)
-            changed: list[str] = []
-            for tag, _i1, _i2, j1, j2 in difflib.SequenceMatcher(a=a, b=b).get_opcodes():
-                if tag in ("replace", "insert"):
-                    changed.extend(b[j1:j2])
-            text = " ".join(s for s in changed if s).strip()
-            if not text or len(text) > max(400, int(len(patched) * 0.6)):
-                return patched
-            return text
-        except Exception:
-            return patched
-
     def _choose_correction(self, turn_state: _TurnState, patched: str) -> str:
         """Pick the standalone correction text: the model's ``correction_note`` (minimal fix) when
-        present, else a diff of original vs patch (``minimal`` scope), else the full patch."""
+        present; ``full`` scope or a missing note falls back to the whole patched response."""
+        if getattr(turn_state.cached_cfg.cfg, "correction_scope", "minimal") == "full":
+            return patched
         note = (getattr(turn_state, "last_correction_note", "") or "").strip()
-        if note:
-            if len(note) > CORRECTION_NOTE_MAX_CHARS:
-                note = note[:CORRECTION_NOTE_MAX_CHARS].rsplit(" ", 1)[0].rstrip() + "…"
-            return note
-        if getattr(turn_state.cached_cfg.cfg, "correction_scope", "minimal") == "minimal":
-            return self._minimal_correction(getattr(turn_state, "original_response", ""), patched)
-        return patched
+        if not note:
+            return patched
+        if len(note) > CORRECTION_NOTE_MAX_CHARS:
+            note = note[:CORRECTION_NOTE_MAX_CHARS].rsplit(" ", 1)[0].rstrip() + "…"
+        return note
 
     def _correction_text(
         self, turn_state: _TurnState, corrected_text: str, *, elapsed_ms: int | None = None

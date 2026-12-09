@@ -51,8 +51,6 @@ class _Self:
     def _correction_text(self, ts, text, **kwargs):  # bind the real gate/formatter
         return ReflexionRuntime._correction_text(self, ts, text, **kwargs)
 
-    _minimal_correction = staticmethod(ReflexionRuntime._minimal_correction)
-
     def _choose_correction(self, ts, patched):
         return ReflexionRuntime._choose_correction(self, ts, patched)
 
@@ -152,25 +150,6 @@ def test_elapsed_override_used_for_marker():
     ts.last_reason_codes = (EVIDENCE_CONTRADICTION,)
     text = ReflexionRuntime._correction_text(object(), ts, "x", elapsed_ms=250)
     assert text is not None and "in 250ms" in text
-
-
-def test_minimal_correction_extracts_only_changed_sentence():
-    orig = "Here are the results. 7 times 6 equals 43. Everything else looks fine."
-    patched = "Here are the results. 7 times 6 equals 42. Everything else looks fine."
-    out = ReflexionRuntime._minimal_correction(orig, patched)
-    assert "42" in out
-    assert "43" not in out
-    assert "Everything else looks fine" not in out  # unchanged sentences dropped
-
-
-def test_minimal_correction_falls_back_on_full_rewrite():
-    orig = "Alpha beta gamma delta."
-    patched = "Completely different content that shares nothing with the original text at all."
-    assert ReflexionRuntime._minimal_correction(orig, patched) == patched
-
-
-def test_minimal_correction_no_change_returns_patched():
-    assert ReflexionRuntime._minimal_correction("same", "same") == "same"
 
 
 def test_choose_correction_prefers_note():
