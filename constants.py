@@ -72,6 +72,7 @@ MAX_TOTAL_BUDGET_MS: Final[int] = 20000
 
 DEFAULT_VERIFIER_TIMEOUT_MS: Final[int] = 6000
 DEFAULT_REFLECTOR_TIMEOUT_MS: Final[int] = 6500
+DEFAULT_ASYNC_REFLECTOR_TIMEOUT_MS: Final[int] = 10000
 MIN_STAGE_TIMEOUT_MS: Final[int] = 500
 MAX_STAGE_TIMEOUT_MS: Final[int] = 15000
 
@@ -183,6 +184,12 @@ DEFAULT_CORRECTION_FOLLOWUP_TEMPLATE: Final[str] = "✏️ Correction to my prev
 DEFAULT_CORRECTION_FOLLOWUP_DELAY_MS: Final[int] = 2000
 MIN_CORRECTION_FOLLOWUP_DELAY_MS: Final[int] = 0
 MAX_CORRECTION_FOLLOWUP_DELAY_MS: Final[int] = 30000
+# Scope of the follow-up correction: "minimal" = only the changed sentence(s) (diff of original
+# vs validated patch); "full" = the whole corrected response.
+CORRECTION_SCOPES: Final[tuple[str, ...]] = ("minimal", "full")
+DEFAULT_CORRECTION_SCOPE: Final[str] = "minimal"
+# Max characters for the standalone correction note (the model's minimal fix); longer is truncated.
+CORRECTION_NOTE_MAX_CHARS: Final[int] = 400
 DEFAULT_ASYNC_EDIT_MAX_AGE_MS: Final[int] = 45000
 MIN_ASYNC_EDIT_MAX_AGE_MS: Final[int] = 1000
 MAX_ASYNC_EDIT_MAX_AGE_MS: Final[int] = 840000
@@ -334,8 +341,16 @@ REFLECTOR_PATCH_SCHEMA: Final[dict[str, Any]] = {
                 "preserving redaction sentinels and disclosing unresolved tool failures honestly."
             ),
         },
+        "correction_note": {
+            "type": "string",
+            "description": (
+                "ONE short sentence stating ONLY the corrected fact(s) that fix the specific "
+                "contradiction — no re-explanation, no restating the rest of the answer, no unrelated "
+                "content. Posted as a standalone correction message."
+            ),
+        },
     },
-    "required": ["reflection_lesson", "patched_response"],
+    "required": ["reflection_lesson", "patched_response", "correction_note"],
     "additionalProperties": False,
 }
 

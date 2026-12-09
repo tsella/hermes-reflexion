@@ -388,6 +388,7 @@ def test_tier1_tier2_merge_schema_validation_and_sentinel_immunity() -> None:
         {
             "reflection_lesson": "Verify exact row counts against db_query output.",
             "patched_response": '{"rows": 17}',
+            "correction_note": "The row count is 17.",
         },
         REFLECTOR_PATCH_SCHEMA,
     )

@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import contextvars
+import difflib
 import inspect
 import json
 import logging
@@ -42,6 +43,7 @@ try:
         CIRCUIT_BREAKER_STRIKE_THRESHOLD,
         CONFIG_CACHE_TTL_SECONDS,
         CORRECTION_MARKER,
+        CORRECTION_NOTE_MAX_CHARS,
         HARD_CONTRADICTION_CODES,
         NON_DELIVERABLE_PLATFORMS,
         ERR_LLM_BUDGET_EXHAUSTED,
@@ -103,6 +105,7 @@ except ImportError:
         CIRCUIT_BREAKER_STRIKE_THRESHOLD,
         CONFIG_CACHE_TTL_SECONDS,
         CORRECTION_MARKER,
+        CORRECTION_NOTE_MAX_CHARS,
         HARD_CONTRADICTION_CODES,
         NON_DELIVERABLE_PLATFORMS,
         ERR_LLM_BUDGET_EXHAUSTED,
@@ -612,6 +615,9 @@ class _TurnState:
     async_dispatched: bool = False
     last_outcome: str = ""
     last_reason_codes: tuple[str, ...] = ()
+    last_reflector_ms: float = 0.0
+    last_correction_note: str = ""
+    original_response: str = ""
 
     def clear_foreground(self) -> None:
         """Scrub in-memory tool excerpts once foreground settlement finishes."""
@@ -1484,6 +1490,14 @@ class ReflexionRuntime:
         elapsed_after_verify_ms = int((time.perf_counter_ns() - t0_ns) / 1_000_000.0)
         remaining_budget_ms = max(0, turn_budget_ms - elapsed_after_verify_ms)
 
+        # Mode-dependent reflector budget: async (background) gets the larger async budget;
+        # inline (foreground) modes stay snappy.
+        eff_reflector_timeout_ms = (
+            cfg.async_reflector_timeout_ms
+            if cfg.stream_mode in ("async_audit", "async_edit")
+            else cfg.reflector_timeout_ms
+        )
+
         patch_outcome = run_reflector_and_gate(
             ctx=ctx_for_redact,
             llm_runner=llm_runner,
@@ -1498,6 +1512,7 @@ class ReflexionRuntime:
             reflection_only_reason=reflection_only_reason,
             split_cap=split_cap,
             cli_append_note_mode=cli_append_note,
+            reflector_timeout_ms=eff_reflector_timeout_ms,
         )
 
         if patch_outcome.reflection_lesson:
@@ -1542,6 +1557,8 @@ class ReflexionRuntime:
         with turn_state.lock:
             turn_state.last_outcome = patch_outcome.outcome
             turn_state.last_reason_codes = tuple(patch_outcome.reason_codes)
+            turn_state.last_reflector_ms = float(sum(patch_outcome.iter_ms)) if patch_outcome.iter_ms else 0.0
+            turn_state.last_correction_note = patch_outcome.correction_note or ""
 
         if patch_outcome.outcome == OUTCOME_PATCHED and patch_outcome.patched_text:
             return patch_outcome.patched_text
@@ -1593,6 +1610,7 @@ class ReflexionRuntime:
         # async_edit: deliver the correction AFTER the reply via the adapter's post-delivery
         # callback (the same mechanism run_goals uses). Resolve the target on THIS thread, where
         # the session context is bound, before handing the job to the executor.
+        turn_state.original_response = scrubbed_response
         delivery = self._resolve_post_delivery() if followup else None
 
         def _audit_job() -> str | None:
@@ -1665,11 +1683,53 @@ class ReflexionRuntime:
         if followup and delivery is not None:
             self._register_post_delivery(turn_state, fut, delivery)
 
-    def _correction_text(self, turn_state: _TurnState, corrected_text: str) -> str | None:
+    @staticmethod
+    def _minimal_correction(original: str, patched: str) -> str:
+        """Return only the changed sentence(s) of ``patched`` vs ``original`` — the contradiction fix.
+
+        The follow-up should show just the corrected claim, not re-post the whole reply. Falls
+        back to the full patch when the diff is empty or implausibly large (e.g. a full rewrite).
+        """
+        if not original or not patched or original.strip() == patched.strip():
+            return patched
+        try:
+            def _sents(t: str) -> list[str]:
+                return [p.strip() for p in re.split(r"(?<=[.!?])\s+|\n+", t.strip()) if p.strip()]
+
+            a, b = _sents(original), _sents(patched)
+            changed: list[str] = []
+            for tag, _i1, _i2, j1, j2 in difflib.SequenceMatcher(a=a, b=b).get_opcodes():
+                if tag in ("replace", "insert"):
+                    changed.extend(b[j1:j2])
+            text = " ".join(s for s in changed if s).strip()
+            if not text or len(text) > max(400, int(len(patched) * 0.6)):
+                return patched
+            return text
+        except Exception:
+            return patched
+
+    def _choose_correction(self, turn_state: _TurnState, patched: str) -> str:
+        """Pick the standalone correction text: the model's ``correction_note`` (minimal fix) when
+        present, else a diff of original vs patch (``minimal`` scope), else the full patch."""
+        note = (getattr(turn_state, "last_correction_note", "") or "").strip()
+        if note:
+            if len(note) > CORRECTION_NOTE_MAX_CHARS:
+                note = note[:CORRECTION_NOTE_MAX_CHARS].rsplit(" ", 1)[0].rstrip() + "…"
+            return note
+        if getattr(turn_state.cached_cfg.cfg, "correction_scope", "minimal") == "minimal":
+            return self._minimal_correction(getattr(turn_state, "original_response", ""), patched)
+        return patched
+
+    def _correction_text(
+        self, turn_state: _TurnState, corrected_text: str, *, elapsed_ms: int | None = None
+    ) -> str | None:
         """Gate + format the async_edit follow-up text; ``None`` when suppressed.
 
         Only a hard ``EVIDENCE_CONTRADICTION`` (never soft ``UNSUPPORTED_FABRICATION``), on a
-        deliverable platform, within ``async_edit_max_age_ms``. Returns the decorated message.
+        deliverable platform, within ``async_edit_max_age_ms`` (measured from turn start, a
+        staleness guard). ``elapsed_ms`` is the SHOWN time-to-correct — callers that know when
+        the reply was delivered pass the reply→correction gap; when omitted it falls back to
+        time since turn start (used only by the direct-post fallback).
         """
         try:
             cfg = turn_state.cached_cfg.cfg
@@ -1679,10 +1739,11 @@ class ReflexionRuntime:
             plat = (turn_state.platform or "").strip().lower()
             if plat in NON_DELIVERABLE_PLATFORMS:
                 return None
-            elapsed_ms = max(0, int((time.monotonic() - turn_state.created_mono) * 1000))
-            if elapsed_ms > int(cfg.async_edit_max_age_ms):
+            age_ms = max(0, int((time.monotonic() - turn_state.created_mono) * 1000))
+            if age_ms > int(cfg.async_edit_max_age_ms):
                 return None
-            marker = CORRECTION_MARKER + (f" in {elapsed_ms}ms" if cfg.correction_show_latency else "")
+            shown_ms = age_ms if elapsed_ms is None else max(0, int(elapsed_ms))
+            marker = CORRECTION_MARKER + (f" in {shown_ms}ms" if cfg.correction_show_latency else "")
             body = f"{str(corrected_text).rstrip()}\n\n{marker}"
             return str(cfg.correction_followup_template).replace("{body}", body)
         except Exception:
@@ -1732,13 +1793,21 @@ class ReflexionRuntime:
         log = logging.getLogger(LOGGER_NAME)
 
         async def _deliver() -> None:
+            # Fires right after the reply is delivered: measure time-to-correct from HERE, so the
+            # marker reflects the reply→correction gap, not the whole turn's generation time.
+            t_delivered = time.monotonic()
             try:
                 patched = await asyncio.wait_for(asyncio.wrap_future(fut), timeout=POST_DELIVERY_WAIT_S)
             except Exception:
                 return
             if not patched:
                 return
-            text = self._correction_text(turn_state, patched)
+            # Shown "time to correct" = the reflector model's own latency for the corrected answer
+            # (patch_outcome.iter_ms). Fall back to the reply→correction gap if unavailable.
+            reflector_ms = int(getattr(turn_state, "last_reflector_ms", 0) or 0)
+            shown_ms = reflector_ms if reflector_ms > 0 else max(0, int((time.monotonic() - t_delivered) * 1000))
+            corrected = self._choose_correction(turn_state, patched)
+            text = self._correction_text(turn_state, corrected, elapsed_ms=shown_ms)
             if not text:
                 return
             try:
@@ -1748,9 +1817,10 @@ class ReflexionRuntime:
                 result = await _gwpm.post(target, text, plugin_id=plugin_id)
                 if result.get("ok"):
                     log.info(
-                        "hermes_reflexion: event=async_edit_followup platform=%s via=post_delivery message_id=%s",
+                        "hermes_reflexion: event=async_edit_followup platform=%s via=post_delivery message_id=%s reflector_ms=%s",
                         turn_state.platform,
                         result.get("message_id"),
+                        shown_ms,
                     )
                 else:
                     log.warning("hermes_reflexion: event=async_edit_followup_error error=%s", result.get("error"))
@@ -1767,7 +1837,10 @@ class ReflexionRuntime:
 
         Used only when no post-delivery channel is available; may land before the reply.
         """
-        text = self._correction_text(turn_state, corrected_text)
+        corrected = self._choose_correction(turn_state, corrected_text)
+        text = self._correction_text(
+            turn_state, corrected, elapsed_ms=int(getattr(turn_state, "last_reflector_ms", 0) or 0) or None
+        )
         if not text:
             return
         post = getattr(self.ctx, "post_message", None)

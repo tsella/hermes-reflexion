@@ -20,6 +20,8 @@ try:
         DEFAULT_ASYNC_EDIT_MAX_AGE_MS,
         DEFAULT_CORRECTION_FOLLOWUP_DELAY_MS,
         DEFAULT_CORRECTION_FOLLOWUP_TEMPLATE,
+        CORRECTION_SCOPES,
+        DEFAULT_CORRECTION_SCOPE,
         DEFAULT_CORRECTION_SHOW_LATENCY,
         MAX_ASYNC_EDIT_MAX_AGE_MS,
         MAX_CORRECTION_FOLLOWUP_DELAY_MS,
@@ -36,6 +38,7 @@ try:
         DEFAULT_MEMORY_TTL_HOURS,
         DEFAULT_MEMORY_WINDOW_OMEGA,
         DEFAULT_MIN_TOOL_CALLS_FOR_LLM,
+        DEFAULT_ASYNC_REFLECTOR_TIMEOUT_MS,
         DEFAULT_REFLECTOR_TIMEOUT_MS,
         DEFAULT_ROLLING_WINDOW,
         DEFAULT_STREAM_MODE,
@@ -71,6 +74,8 @@ except ImportError:
         DEFAULT_ASYNC_EDIT_MAX_AGE_MS,
         DEFAULT_CORRECTION_FOLLOWUP_DELAY_MS,
         DEFAULT_CORRECTION_FOLLOWUP_TEMPLATE,
+        CORRECTION_SCOPES,
+        DEFAULT_CORRECTION_SCOPE,
         DEFAULT_CORRECTION_SHOW_LATENCY,
         MAX_ASYNC_EDIT_MAX_AGE_MS,
         MAX_CORRECTION_FOLLOWUP_DELAY_MS,
@@ -87,6 +92,7 @@ except ImportError:
         DEFAULT_MEMORY_TTL_HOURS,
         DEFAULT_MEMORY_WINDOW_OMEGA,
         DEFAULT_MIN_TOOL_CALLS_FOR_LLM,
+        DEFAULT_ASYNC_REFLECTOR_TIMEOUT_MS,
         DEFAULT_REFLECTOR_TIMEOUT_MS,
         DEFAULT_ROLLING_WINDOW,
         DEFAULT_STREAM_MODE,
@@ -227,6 +233,7 @@ class ReflexionConfig:
     total_budget_ms: int = DEFAULT_TOTAL_BUDGET_MS
     verifier_timeout_ms: int = DEFAULT_VERIFIER_TIMEOUT_MS
     reflector_timeout_ms: int = DEFAULT_REFLECTOR_TIMEOUT_MS
+    async_reflector_timeout_ms: int = DEFAULT_ASYNC_REFLECTOR_TIMEOUT_MS
     memory_window_omega: int = DEFAULT_MEMORY_WINDOW_OMEGA
     memory_ttl_hours: int = DEFAULT_MEMORY_TTL_HOURS
     cross_session_memory: bool = DEFAULT_CROSS_SESSION_MEMORY
@@ -237,6 +244,7 @@ class ReflexionConfig:
     correction_show_latency: bool = DEFAULT_CORRECTION_SHOW_LATENCY
     correction_followup_template: str = DEFAULT_CORRECTION_FOLLOWUP_TEMPLATE
     correction_followup_delay_ms: int = DEFAULT_CORRECTION_FOLLOWUP_DELAY_MS
+    correction_scope: str = DEFAULT_CORRECTION_SCOPE
     async_edit_max_age_ms: int = DEFAULT_ASYNC_EDIT_MAX_AGE_MS
 
     def __post_init__(self) -> None:
@@ -322,6 +330,16 @@ class ReflexionConfig:
         )
         object.__setattr__(
             self,
+            "async_reflector_timeout_ms",
+            _as_int(
+                self.async_reflector_timeout_ms,
+                DEFAULT_ASYNC_REFLECTOR_TIMEOUT_MS,
+                minimum=MIN_STAGE_TIMEOUT_MS,
+                maximum=MAX_STAGE_TIMEOUT_MS,
+            ),
+        )
+        object.__setattr__(
+            self,
             "memory_window_omega",
             _as_int(
                 self.memory_window_omega,
@@ -398,6 +416,11 @@ class ReflexionConfig:
         )
         object.__setattr__(
             self,
+            "correction_scope",
+            _as_choice(self.correction_scope, DEFAULT_CORRECTION_SCOPE, CORRECTION_SCOPES),
+        )
+        object.__setattr__(
+            self,
             "async_edit_max_age_ms",
             _as_int(
                 self.async_edit_max_age_ms,
@@ -421,6 +444,7 @@ class ReflexionConfig:
             correction_followup_delay_ms=_read_ctx_setting(
                 ctx, "correction_followup_delay_ms", DEFAULT_CORRECTION_FOLLOWUP_DELAY_MS
             ),
+            correction_scope=_read_ctx_setting(ctx, "correction_scope", DEFAULT_CORRECTION_SCOPE),
             async_edit_max_age_ms=_read_ctx_setting(
                 ctx, "async_edit_max_age_ms", DEFAULT_ASYNC_EDIT_MAX_AGE_MS
             ),
@@ -444,6 +468,9 @@ class ReflexionConfig:
             verifier_timeout_ms=_read_ctx_setting(ctx, "verifier_timeout_ms", DEFAULT_VERIFIER_TIMEOUT_MS),
             reflector_timeout_ms=_read_ctx_setting(
                 ctx, "reflector_timeout_ms", DEFAULT_REFLECTOR_TIMEOUT_MS
+            ),
+            async_reflector_timeout_ms=_read_ctx_setting(
+                ctx, "async_reflector_timeout_ms", DEFAULT_ASYNC_REFLECTOR_TIMEOUT_MS
             ),
             memory_window_omega=_read_ctx_setting(ctx, "memory_window_omega", DEFAULT_MEMORY_WINDOW_OMEGA),
             memory_ttl_hours=_read_ctx_setting(ctx, "memory_ttl_hours", DEFAULT_MEMORY_TTL_HOURS),
