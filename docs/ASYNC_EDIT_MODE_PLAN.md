@@ -2,6 +2,7 @@
 
 | Version | Change summary |
 |---|---|
+| 20261209.05 | Platform edit time windows verified: **Telegram** = no documented cap for bot-edited own messages (~48h "optimal" guidance); **WhatsApp** = **15-min hard cap** (server-side). Corrections are text-only. `async_edit_max_age_ms` guards staleness; refused/expired edits fall back to a new bubble. |
 | 20261209.04 | `async_edit` is the **default** stream mode (`DEFAULT_STREAM_MODE`); config default and zero-config resolution follow. |
 | 20261209.03 | Add per-platform edit-capability matrix (Telegram/WhatsApp/Discord/Slack/Matrix/Google Chat/Mattermost/Buzz editable; Signal/BlueBubbles/Photon not); route edit through `plugin_messages.edit` so per-platform fallback is automatic. |
 | 20261209.02 | Vendor the Hermes-core edit capability as a patch in this repo (PR upstream later); two-path behavior (edit existing bubble if capability present, else emit a new bubble); add `♻️ corrected in {ms}ms` time-to-correct flag. |
@@ -53,6 +54,12 @@ apply_correction(ctx, delivered_message_id, corrected_text, elapsed_ms):
 **Not editable** (`SUPPORTS_MESSAGE_EDITING = False`): Signal `signal/adapter.py:185`, BlueBubbles `bluebubbles/adapter.py:127`, Photon `photon/adapter.py:680`.
 
 **Default:** `gateway/platforms/base.py:2602` `edit_message` + `plugin_messages._supports_edit` treats missing override as "can't edit" → fresh send. So on non-editable surfaces a correction always arrives as a new bubble regardless of the core patch.
+
+## Edit time windows (server-enforced — async_edit must respect)
+
+- **Telegram:** Bot API `editMessageText` — a bot editing its **own** messages has **no documented hard time limit** (guidance cites ~48h as the "optimal" window). Adapter enforces none; seconds-later async edits are always safe. Only **text** is editable (not media).
+- **WhatsApp (Baileys):** **15-minute hard cap** server-side — edits older than 15 min are refused. The bridge `/edit` (`scripts/whatsapp-bridge/bridge.js:976`, `edit: key`) and the adapter enforce nothing; a refused edit returns `success=False` → the two-path seam falls back to a **new bubble**. Text-only; media can't be edited.
+- **Implication:** async_edit corrections land within seconds, so both are comfortably in-window. Set `async_edit_max_age_ms` below the tightest cap (WhatsApp 15 min) as a staleness guard, and rely on edit-fail→new-bubble for anything later. Never attempt to correct a media message.
 
 ## `♻️ corrected` marker + time-to-correct flag
 
@@ -141,7 +148,7 @@ Unit: mode acceptance; async_edit return-original + zero foreground; background 
 
 ## Risks / tradeoffs / open questions
 - **Vendored patch drift:** core patch may conflict on Hermes updates → keep it minimal, isolate in one `.patch`, re-verify with `git apply --check` after updates; the runtime `hasattr` probe means the plugin still works (new-bubble) if the patch is missing.
-- **Edit window:** Telegram/Bot API only edits the bot's own recent text messages; late corrections fall back to a fresh send (new bubble) — expected.
+- **Edit window:** WhatsApp hard-caps edits at **15 min** (server-side); Telegram has no documented cap for bot edits (~48h "optimal" guidance). Corrections are **text-only**. Anything past the window, or a refused edit, falls back to a new bubble — expected. `async_edit_max_age_ms` guards staleness (set < 15 min).
 - **Persisted marker:** `transform_llm_output` runs pre-persistence, so reconcile's `♻️ corrected` is stored in the reply — acceptable/desired; note it enters prompt history.
 - **Latency semantics:** `async_edit` `ms` is wall-clock delivery→edit; may be seconds. Confirm Tom wants seconds shown as-is vs a coarse label.
 - **Double correction:** a turn patched by reconcile then re-flagged async must not edit twice — per-turn `edited` flag.
