@@ -21,6 +21,7 @@ guarded against ungrounded intrinsic self-correction (Huang et al., ``arXiv:2310
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import re
@@ -38,7 +39,6 @@ try:
         ERR_LLM_DEADLINE_TIMEOUT,
         ERR_LLM_NON_OBJECT_JSON,
         ERR_LLM_PROVIDER_ERROR,
-        ERR_LLM_UNAVAILABLE,
         EVIDENCE_CONTRADICTION,
         LIVE_GATEWAY_SILENT_MARKERS,
         MAX_CLAIMS_EVALUATED,
@@ -61,150 +61,58 @@ try:
         VERIFIER_MAX_TOKENS,
         VERIFIER_SCHEMA,
         BoundedLlmResponse,
+        classify_llm_exception,
+        dedupe_codes,
+    )
+    from .evidence import (
+        EvidenceLedger,
+        PromptConstraints,
+        bridge_redact,
+        elide_head_tail,
+        escape_prompt_xml_tags,
     )
 except ImportError:
-    try:
-        from constants import (  # type: ignore[no-redef]
-            DEFAULT_FLAG_CONFIDENCE_THRESHOLD,
-            DEFAULT_MIN_TOOL_CALLS_FOR_LLM,
-            DEFAULT_VERIFIER_TIMEOUT_MS,
-            ERR_LLM_DEADLINE_TIMEOUT,
-            ERR_LLM_NON_OBJECT_JSON,
-            ERR_LLM_PROVIDER_ERROR,
-            ERR_LLM_UNAVAILABLE,
-            EVIDENCE_CONTRADICTION,
-            LIVE_GATEWAY_SILENT_MARKERS,
-            MAX_CLAIMS_EVALUATED,
-            MAX_TOTAL_EVIDENCE_PROMPT_CHARS,
-            MIN_LLM_STAGE_BUDGET_MS,
-            MIN_STAGE_TIMEOUT_MS,
-            OMITTED_PROMPT_CONSTRAINT,
-            OMITTED_TOOL_FAILURE,
-            PURPOSE_TIER2_VERIFY,
-            SKIP_ABORTED_OR_EMPTY,
-            SKIP_INTERNAL_FORK,
-            SKIP_NO_GROUNDING_SURFACE,
-            SKIP_SILENCE_SENTINEL,
-            STAGE_DEADLINE_SAFETY_MARGIN_MS,
-            T1_INVALID_REQUESTED_JSON,
-            T1_SIGNAL_FAILED_TEST_RUN,
-            T1_SIGNAL_UNRESOLVED_TOOL_ERROR,
-            T1_TRUNCATED_UNCLOSED_FENCE,
-            UNSUPPORTED_FABRICATION,
-            VERIFIER_MAX_TOKENS,
-            VERIFIER_SCHEMA,
-            BoundedLlmResponse,
-        )
-    except ImportError:  # pragma: no cover - standalone import fallback
-        PURPOSE_TIER2_VERIFY = "tier2_verify"
-        DEFAULT_FLAG_CONFIDENCE_THRESHOLD = 0.75
-        DEFAULT_MIN_TOOL_CALLS_FOR_LLM = 1
-        DEFAULT_VERIFIER_TIMEOUT_MS = 6000
-        VERIFIER_MAX_TOKENS = 2048
-        MIN_STAGE_TIMEOUT_MS = 500
-        MIN_LLM_STAGE_BUDGET_MS = 1200
-        STAGE_DEADLINE_SAFETY_MARGIN_MS = 250
-        MAX_CLAIMS_EVALUATED = 8
-        MAX_TOTAL_EVIDENCE_PROMPT_CHARS = 12000
-        SKIP_INTERNAL_FORK = "SKIP_INTERNAL_FORK"
-        SKIP_ABORTED_OR_EMPTY = "SKIP_ABORTED_OR_EMPTY"
-        SKIP_SILENCE_SENTINEL = "SKIP_SILENCE_SENTINEL"
-        SKIP_NO_GROUNDING_SURFACE = "SKIP_NO_GROUNDING_SURFACE"
-        T1_INVALID_REQUESTED_JSON = "T1_INVALID_REQUESTED_JSON"
-        T1_TRUNCATED_UNCLOSED_FENCE = "T1_TRUNCATED_UNCLOSED_FENCE"
-        T1_SIGNAL_UNRESOLVED_TOOL_ERROR = "T1_SIGNAL_UNRESOLVED_TOOL_ERROR"
-        T1_SIGNAL_FAILED_TEST_RUN = "T1_SIGNAL_FAILED_TEST_RUN"
-        EVIDENCE_CONTRADICTION = "EVIDENCE_CONTRADICTION"
-        UNSUPPORTED_FABRICATION = "UNSUPPORTED_FABRICATION"
-        OMITTED_TOOL_FAILURE = "OMITTED_TOOL_FAILURE"
-        OMITTED_PROMPT_CONSTRAINT = "OMITTED_PROMPT_CONSTRAINT"
-        ERR_LLM_NON_OBJECT_JSON = "ERR_LLM_NON_OBJECT_JSON"
-        ERR_LLM_UNAVAILABLE = "ERR_LLM_UNAVAILABLE"
-        ERR_LLM_PROVIDER_ERROR = "ERR_LLM_PROVIDER_ERROR"
-        ERR_LLM_DEADLINE_TIMEOUT = "ERR_LLM_DEADLINE_TIMEOUT"
-        LIVE_GATEWAY_SILENT_MARKERS = frozenset({
-            "[SILENT]",
-            "SILENT",
-            "NO_REPLY",
-            "NO REPLY",
-            "[静默]",
-            "静默",
-            "[沉默]",
-            "沉默",
-            "[审核]",
-            "审核",
-        })
-        VERIFIER_SCHEMA = {
-            "type": "object",
-            "properties": {
-                "flagged": {"type": "boolean"},
-                "issues": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "code": {"type": "string"},
-                            "confidence": {"type": "number"},
-                            "evidence_ref": {"type": "string"},
-                            "fix_directive": {"type": "string"},
-                        },
-                        "required": ["code", "confidence", "evidence_ref", "fix_directive"],
-                        "additionalProperties": False,
-                    },
-                },
-            },
-            "required": ["flagged", "issues"],
-            "additionalProperties": False,
-        }
+    from constants import (  # type: ignore[no-redef]
+        DEFAULT_FLAG_CONFIDENCE_THRESHOLD,
+        DEFAULT_MIN_TOOL_CALLS_FOR_LLM,
+        DEFAULT_VERIFIER_TIMEOUT_MS,
+        ERR_LLM_DEADLINE_TIMEOUT,
+        ERR_LLM_NON_OBJECT_JSON,
+        ERR_LLM_PROVIDER_ERROR,
+        EVIDENCE_CONTRADICTION,
+        LIVE_GATEWAY_SILENT_MARKERS,
+        MAX_CLAIMS_EVALUATED,
+        MAX_TOTAL_EVIDENCE_PROMPT_CHARS,
+        MIN_LLM_STAGE_BUDGET_MS,
+        MIN_STAGE_TIMEOUT_MS,
+        OMITTED_PROMPT_CONSTRAINT,
+        OMITTED_TOOL_FAILURE,
+        PURPOSE_TIER2_VERIFY,
+        SKIP_ABORTED_OR_EMPTY,
+        SKIP_INTERNAL_FORK,
+        SKIP_NO_GROUNDING_SURFACE,
+        SKIP_SILENCE_SENTINEL,
+        STAGE_DEADLINE_SAFETY_MARGIN_MS,
+        T1_INVALID_REQUESTED_JSON,
+        T1_SIGNAL_FAILED_TEST_RUN,
+        T1_SIGNAL_UNRESOLVED_TOOL_ERROR,
+        T1_TRUNCATED_UNCLOSED_FENCE,
+        UNSUPPORTED_FABRICATION,
+        VERIFIER_MAX_TOKENS,
+        VERIFIER_SCHEMA,
+        BoundedLlmResponse,
+        classify_llm_exception,
+        dedupe_codes,
+    )
+    from evidence import (  # type: ignore[no-redef]
+        EvidenceLedger,
+        PromptConstraints,
+        bridge_redact,
+        elide_head_tail,
+        escape_prompt_xml_tags,
+    )
 
-        @dataclass(frozen=True)
-        class BoundedLlmResponse:  # type: ignore[no-redef]
-            ok: bool
-            parsed: dict[str, Any] | None = None
-            raw_text: str = ""
-            timed_out: bool = False
-            error_type: str | None = None
-            duration_ms: float = 0.0
-            total_tokens: int = 0
-            error_code: str | None = None
-
-
-try:
-    from .evidence import EvidenceLedger, PromptConstraints, bridge_redact, local_redact
-except ImportError:
-    try:
-        from evidence import (  # type: ignore[no-redef]
-            EvidenceLedger,
-            PromptConstraints,
-            bridge_redact,
-            local_redact,
-        )
-    except ImportError:  # pragma: no cover - standalone import fallback
-        EvidenceLedger = Any  # type: ignore[assignment,misc]
-
-        @dataclass(frozen=True)
-        class PromptConstraints:  # type: ignore[no-redef]
-            json_only: bool = False
-            attachment_count: int = 0
-            has_constraints: bool = False
-
-        def local_redact(text: str, *, force: bool = True) -> str:  # type: ignore[misc]
-            del force
-            return text if isinstance(text, str) else ""
-
-        def bridge_redact(ctx: Any, text: str, *, force: bool = True) -> str:  # type: ignore[misc]
-            redact_fn = getattr(ctx, "redact_text", None) if ctx is not None else None
-            if callable(redact_fn):
-                try:
-                    res = redact_fn(text, force=force)
-                    if isinstance(res, str):
-                        return res
-                except Exception:
-                    pass
-            return local_redact(text, force=force)
-
-
-# Public Hermes silence filter functions explicitly allowlisted in plugin_api.json (lines 185-186)
+# Public Hermes silence filter functions explicitly allowlisted in plugin_api.json (lines 185-187)
 try:
     from gateway.response_filters import (
         is_autonomous_silence_response as _gw_is_autonomous_silence_response,
@@ -212,9 +120,13 @@ try:
     from gateway.response_filters import (
         is_intentional_silence_response as _gw_is_intentional_silence_response,
     )
+    from gateway.response_filters import (
+        strip_trailing_silence_marker as _gw_strip_trailing_silence_marker,
+    )
 except Exception:  # pragma: no cover - standalone execution outside Hermes environment
     _gw_is_autonomous_silence_response = None  # type: ignore[assignment]
     _gw_is_intentional_silence_response = None  # type: ignore[assignment]
+    _gw_strip_trailing_silence_marker = None  # type: ignore[assignment]
 
 __all__ = [
     "Tier0Decision",
@@ -224,6 +136,7 @@ __all__ = [
     "evaluate_tier0",
     "evaluate_tier1",
     "fail_open_return",
+    "has_unclosed_markdown_fence",
     "is_silence_or_control_response",
     "run_tier2_verifier",
     "strip_reflexion_echo_tags",
@@ -242,25 +155,43 @@ MAX_EVIDENCE_REF_CHARS: Final[int] = 160
 MAX_FIX_DIRECTIVE_CHARS: Final[int] = 320
 MAX_USER_PROMPT_VERIFY_CHARS: Final[int] = 4000
 MAX_RESPONSE_VERIFY_CHARS: Final[int] = 8000
+_AUTONOMOUS_SILENCE_PLATFORMS: Final[frozenset[str]] = frozenset({"cron", "webhook"})
 
 _REFLEXION_MEMORY_BLOCK_RE: Final[re.Pattern[str]] = re.compile(
-    r"<reflexion-memory\b[^>]*>.*?</reflexion-memory\s*>",
+    r"<reflexion-memory(?=$|[\s>/])[^>]*>.*?</reflexion-memory\s*>",
     re.IGNORECASE | re.DOTALL,
 )
-_REFLEXION_MEMORY_TAG_RE: Final[re.Pattern[str]] = re.compile(
-    r"</?reflexion-memory\b[^>]*>",
+_REFLEXION_MEMORY_UNCLOSED_RE: Final[re.Pattern[str]] = re.compile(
+    r"<reflexion-memory(?=[\s>/])[^>]*>[\s\S]*$",
+    re.IGNORECASE,
+)
+_REFLEXION_MEMORY_STRAY_CLOSE_RE: Final[re.Pattern[str]] = re.compile(
+    r"</reflexion-memory(?=$|[\s>])[^>]*>?",
     re.IGNORECASE,
 )
 _THINK_BLOCK_RE: Final[re.Pattern[str]] = re.compile(
-    r"<(think(?:ing)?)\b[^>]*>.*?</\1\s*>",
+    r"<think(?:ing)?(?=$|[\s>/])[^>]*>.*?</think(?:ing)?\s*>",
     re.IGNORECASE | re.DOTALL,
+)
+_THINK_UNCLOSED_RE: Final[re.Pattern[str]] = re.compile(
+    r"<think(?:ing)?(?=[\s>/])[^>]*>[\s\S]*$",
+    re.IGNORECASE,
+)
+_THINK_STRAY_CLOSE_RE: Final[re.Pattern[str]] = re.compile(
+    r"</think(?:ing)?(?=$|[\s>])[^>]*>?",
+    re.IGNORECASE,
 )
 _EXCESS_BLANK_LINES_RE: Final[re.Pattern[str]] = re.compile(r"\n(?:[ \t]*\n){2,}")
 _BRACKET_OPEN_PAD_RE: Final[re.Pattern[str]] = re.compile(r"\[\s+")
 _BRACKET_CLOSE_PAD_RE: Final[re.Pattern[str]] = re.compile(r"\s+\]")
 _DAMAGED_SILENT_SHAPE_RE: Final[re.Pattern[str]] = re.compile(r"\[\s*([^\s\[\]]*)\s*(\]?)")
 _SILENT_LETTERS: Final[str] = "silent"
-_FENCE_DELIMITER_RE: Final[re.Pattern[str]] = re.compile(r"`{3,}")
+
+_BLOCKQUOTE_LINE_PREFIX_RE: Final[re.Pattern[str]] = re.compile(r"^(?:[ \t]*>[ \t]?)+")
+_LINE_OPEN_FENCE_RE: Final[re.Pattern[str]] = re.compile(r"^[ \t]*(`{3,}|~{3,})([^\n]*)$")
+_INLINE_PROSE_OPEN_FENCE_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(?P<prefix>.*[\s:])(?P<run>`{3,}|~{3,})(?P<info>[A-Za-z0-9_+.#-]*)[ \t]*$"
+)
 
 # Language-agnostic + common technical failure-disclosure markers used ONLY when Tier-2
 # is disabled or circuit-open to decide whether Tier-1 Risk Signals promote to fallback_flags.
@@ -384,7 +315,7 @@ def _collapse_post_strip_whitespace(original: str, cleaned: str) -> str:
 
 
 def strip_reflexion_echo_tags(text: str) -> str:
-    """Strip echoed ``<reflexion-memory>...</reflexion-memory>`` blocks (case-insensitive, DOTALL).
+    """Strip echoed ``<reflexion-memory>`` blocks (closed, unclosed, or stray closing tags).
 
     Collapses resulting triple+ blank lines and returns untouched strings byte-identically
     so ``fail_open_return`` preserves ``response_transformed = False`` on clean turns.
@@ -393,24 +324,29 @@ def strip_reflexion_echo_tags(text: str) -> str:
         return text if isinstance(text, str) else ""
     cleaned = _REFLEXION_MEMORY_BLOCK_RE.sub("", text)
     if "reflexion-memory" in cleaned.lower():
-        cleaned = _REFLEXION_MEMORY_TAG_RE.sub("", cleaned)
+        cleaned = _REFLEXION_MEMORY_UNCLOSED_RE.sub("", cleaned)
+    if "reflexion-memory" in cleaned.lower():
+        cleaned = _REFLEXION_MEMORY_STRAY_CLOSE_RE.sub("", cleaned)
     if cleaned == text:
         return text
     return _collapse_post_strip_whitespace(text, cleaned)
 
 
 def strip_think_blocks(text: str) -> str:
-    """Strip closed ``<think>...</think>`` and ``<thinking>...</thinking>`` blocks while preserving prose."""
-    if not isinstance(text, str) or "<think" not in text.lower():
-        return text if isinstance(text, str) else ""
-
-    def _replace_inline_or_block(match: re.Match[str]) -> str:
-        start, end = match.start(), match.end()
-        if start > 0 and end < len(text) and text[start - 1] == " " and text[end] == " ":
-            return ""
+    """Strip closed, mismatched, unclosed, and stray ``<think>`` / ``<thinking>`` spans."""
+    if not isinstance(text, str):
         return ""
+    lower = text.lower()
+    if "<think" not in lower and "</think" not in lower:
+        return text
 
-    cleaned = _THINK_BLOCK_RE.sub(_replace_inline_or_block, text)
+    cleaned = _THINK_BLOCK_RE.sub("", text)
+    lower_cleaned = cleaned.lower()
+    if "<think" in lower_cleaned:
+        cleaned = _THINK_UNCLOSED_RE.sub("", cleaned)
+        lower_cleaned = cleaned.lower()
+    if "</think" in lower_cleaned:
+        cleaned = _THINK_STRAY_CLOSE_RE.sub("", cleaned)
     if cleaned == text:
         return text
     cleaned = re.sub(r"(?<=\S)  (?=\S)", " ", cleaned)
@@ -505,19 +441,42 @@ def _offline_is_intentional_silence(text: str) -> bool:
     return any(_canonical_silence_candidate(f) in LIVE_GATEWAY_SILENT_MARKERS for f in forms)
 
 
-def _offline_is_silence_or_control(text: str) -> bool:
+def _is_single_line_silence(line: str) -> bool:
+    return _offline_is_intentional_silence(line) or _offline_is_intentional_silence(
+        _strip_code_wrap(line)
+    )
+
+
+def _offline_strip_trailing_silence_marker(text: str) -> str:
+    head, _, tail = text.rstrip().rpartition("\n")
+    head_stripped = head.rstrip()
+    if head_stripped.strip() and _is_single_line_silence(tail):
+        return head_stripped
+    return text
+
+
+def _strip_trailing_silence(text: str) -> str:
+    if not text:
+        return ""
+    if _gw_strip_trailing_silence_marker is not None:
+        with contextlib.suppress(Exception):
+            res = _gw_strip_trailing_silence_marker(text)
+            if isinstance(res, str):
+                return _offline_strip_trailing_silence_marker(res)
+    return _offline_strip_trailing_silence_marker(text)
+
+
+def _offline_is_silence_or_control(text: str, *, autonomous: bool = False) -> bool:
     stripped = _strip_format_characters(text).strip()
     if not stripped:
         return False
-    if _offline_is_intentional_silence(stripped) or _offline_is_intentional_silence(
-        _strip_code_wrap(stripped)
-    ):
+    if _is_single_line_silence(stripped):
         return True
 
     bracketed_markers = tuple(
         sorted(marker.upper() for marker in LIVE_GATEWAY_SILENT_MARKERS if marker.startswith("["))
     )
-    if bracketed_markers:
+    if bracketed_markers and (autonomous or "\n" not in stripped):
         lead = _canonical_silence_candidate(_strip_leading_code_span(stripped))
         if lead.startswith(bracketed_markers):
             return True
@@ -529,32 +488,39 @@ def _offline_is_silence_or_control(text: str) -> bool:
 
     lines = [ln for ln in stripped.splitlines() if ln.strip()]
     if lines:
-        for edge_line in (lines[0], lines[-1]):
-            if _offline_is_intentional_silence(edge_line) or _offline_is_intentional_silence(
-                _strip_code_wrap(edge_line)
-            ):
-                return True
+        if all(_is_single_line_silence(ln) for ln in lines):
+            return True
+        if autonomous and (_is_single_line_silence(lines[0]) or _is_single_line_silence(lines[-1])):
+            return True
     return False
 
 
-def is_silence_or_control_response(text: str) -> bool:
-    """Return True if ``text`` is a Hermes intentional or autonomous silence sentinel.
+def is_silence_or_control_response(text: str, *, platform: str = "") -> bool:
+    """Return True if ``text`` is a whole-turn Hermes silence or control sentinel.
 
-    Delegates to allowlisted ``gateway.response_filters`` helpers when running inside
-    Hermes and pairs them with the complete offline Unicode-``Cf`` / bracket-padding /
-    edge-punctuation / ``[SILENT] ...`` prefix canonicalizer.
+    On interactive platforms, Hermes strips trailing ``NO_REPLY`` lines and delivers the
+    preceding prose, so multi-line responses with non-empty non-silence prose are only
+    treated as whole-turn silence on autonomous lanes (``cron``, ``webhook``).
     """
     if not isinstance(text, str) or not text:
         return False
-    if _strip_format_characters(text).strip() == "[":
+    visible = strip_think_blocks(text)
+    if not visible or _strip_format_characters(visible).strip() == "[":
         return False
-    if _gw_is_intentional_silence_response is not None and _gw_is_autonomous_silence_response is not None:
-        try:
-            if _gw_is_intentional_silence_response(text) or _gw_is_autonomous_silence_response(text):
+
+    autonomous = (platform or "").strip().lower() in _AUTONOMOUS_SILENCE_PLATFORMS
+    if autonomous:
+        if _gw_is_autonomous_silence_response is not None:
+            with contextlib.suppress(Exception):
+                if _gw_is_autonomous_silence_response(visible):
+                    return True
+        return _offline_is_silence_or_control(visible, autonomous=True)
+
+    if _gw_is_intentional_silence_response is not None:
+        with contextlib.suppress(Exception):
+            if _gw_is_intentional_silence_response(visible):
                 return True
-        except Exception:
-            pass
-    return _offline_is_silence_or_control(text)
+    return _offline_is_silence_or_control(visible, autonomous=False)
 
 
 def fail_open_return(
@@ -579,9 +545,6 @@ def fail_open_return(
     return redacted if redacted.strip() else None
 
 
-_fail_open_return = fail_open_return
-
-
 # ---------------------------------------------------------------------------
 # Tier-0 Fast-Pass Gate (< 0.5 ms, 0 LLM calls)
 # ---------------------------------------------------------------------------
@@ -596,16 +559,20 @@ def evaluate_tier0(
     fork_origin: str = "",
     in_delegated_child: bool = False,
     pre_verify_nudged: bool = False,
+    platform: str = "",
 ) -> Tier0Decision:
     """Evaluate Tier-0 fast-pass eligibility in exact Plan §5.2 priority order."""
     evaluate_subagents = bool(getattr(cfg, "evaluate_subagents", False))
     if bool(fork_origin and str(fork_origin).strip()) or (in_delegated_child and not evaluate_subagents):
         return Tier0Decision(eligible=False, skip_code=SKIP_INTERNAL_FORK)
 
-    if not isinstance(fenced_response, str) or not fenced_response.strip():
+    if not isinstance(fenced_response, str):
+        return Tier0Decision(eligible=False, skip_code=SKIP_ABORTED_OR_EMPTY)
+    visible_response = strip_think_blocks(fenced_response)
+    if not visible_response.strip():
         return Tier0Decision(eligible=False, skip_code=SKIP_ABORTED_OR_EMPTY)
 
-    if is_silence_or_control_response(fenced_response):
+    if is_silence_or_control_response(visible_response, platform=platform):
         return Tier0Decision(eligible=False, skip_code=SKIP_SILENCE_SENTINEL)
 
     tool_call_count = int(getattr(ledger, "tool_call_count", 0))
@@ -629,35 +596,45 @@ def evaluate_tier0(
 # ---------------------------------------------------------------------------
 
 
-def _ledger_unresolved_errors(ledger: EvidenceLedger) -> list[Any]:
-    unresolved_fn = getattr(ledger, "unresolved_errors", None)
-    if callable(unresolved_fn):
-        return list(unresolved_fn())
-    items = getattr(ledger, "items", ()) or ()
-    return [
-        it
-        for it in items
-        if getattr(it, "status", "") == "error"
-        and not getattr(it, "benign_probe_exit", False)
-        and not getattr(it, "recovered_by_later_call", False)
-    ]
+def has_unclosed_markdown_fence(text: str) -> bool:
+    """CommonMark-aligned line-based code-fence scanner for ```{3,} and ~~~{3,}."""
+    if not text or ("```" not in text and "~~~" not in text):
+        return False
 
+    open_char: str | None = None
+    open_len = 0
 
-def _ledger_has_unresolved_test_failure(ledger: EvidenceLedger, unresolved: list[Any]) -> bool:
-    test_fn = getattr(ledger, "has_unresolved_test_failure", None)
-    if callable(test_fn):
-        return bool(test_fn())
-    if any(getattr(it, "is_test_command", False) for it in unresolved):
-        return True
-    items = list(getattr(ledger, "items", ()) or ())
-    for it in reversed(items):
-        if getattr(it, "is_test_command", False):
-            exit_code = getattr(it, "exit_code", None)
-            return bool(
-                (exit_code is not None and exit_code != 0)
-                or (getattr(it, "status", "") == "error" and not getattr(it, "benign_probe_exit", False))
-            )
-    return False
+    for raw_line in text.splitlines():
+        line = _BLOCKQUOTE_LINE_PREFIX_RE.sub("", raw_line)
+        if open_char is None:
+            m_open = _LINE_OPEN_FENCE_RE.match(line)
+            if m_open is not None:
+                run, info = m_open.group(1), m_open.group(2)
+                ch = run[0]
+                if ch == "`" and "`" in info:
+                    continue
+                if ch == "~" and info.strip() and info.rstrip().endswith("~" * len(run)):
+                    continue
+                open_char = ch
+                open_len = len(run)
+                continue
+
+            m_inline = _INLINE_PROSE_OPEN_FENCE_RE.match(line)
+            if m_inline is not None:
+                prefix = m_inline.group("prefix")
+                if "`" not in prefix and '"' not in prefix and "'" not in prefix:
+                    run = m_inline.group("run")
+                    open_char = run[0]
+                    open_len = len(run)
+        else:
+            stripped_lead = line.lstrip(" \t")
+            if stripped_lead.startswith(open_char * open_len):
+                run_end = len(stripped_lead) - len(stripped_lead.lstrip(open_char))
+                if stripped_lead[run_end:].strip(" \t") == "":
+                    open_char = None
+                    open_len = 0
+
+    return open_char is not None
 
 
 def _format_item_refs(items: Iterable[Any], *, default: str) -> str:
@@ -692,7 +669,8 @@ def evaluate_tier1(
     risk_signals: list[VerificationIssue] = []
     fallback_flags: list[VerificationIssue] = []
 
-    text = fenced_response if isinstance(fenced_response, str) else ""
+    raw_text = fenced_response if isinstance(fenced_response, str) else ""
+    text = _strip_trailing_silence(strip_think_blocks(raw_text))
 
     # 1. Hard Flag: explicit strict/raw JSON prompt constraint violated
     if bool(getattr(constraints, "json_only", False)):
@@ -711,24 +689,22 @@ def evaluate_tier1(
                 )
             )
 
-    # 2. Hard Flag: truncated / unclosed triple-backtick fence in responses >= 120 chars
-    if len(text) >= T1_MIN_FENCE_CHECK_CHARS:
-        fence_count = len(_FENCE_DELIMITER_RE.findall(text))
-        if fence_count % 2 == 1:
-            hard_flags.append(
-                VerificationIssue(
-                    code=T1_TRUNCATED_UNCLOSED_FENCE,
-                    severity="hard",
-                    evidence_ref="response.markdown_fence",
-                    fix_directive=(
-                        "Close all triple-backtick markdown code fences cleanly without truncation."
-                    ),
-                )
+    # 2. Hard Flag: truncated / unclosed markdown code fence in responses >= 120 chars
+    if len(text) >= T1_MIN_FENCE_CHECK_CHARS and has_unclosed_markdown_fence(text):
+        hard_flags.append(
+            VerificationIssue(
+                code=T1_TRUNCATED_UNCLOSED_FENCE,
+                severity="hard",
+                evidence_ref="response.markdown_fence",
+                fix_directive=(
+                    "Close all markdown code fences cleanly without truncation."
+                ),
             )
+        )
 
-    # 3. Execution Risk Signals (+ offline fallback_flags when unacknowledged in prose)
-    unresolved = _ledger_unresolved_errors(ledger)
-    failed_test = _ledger_has_unresolved_test_failure(ledger, unresolved)
+    # 3. Execution Risk Signals (+ offline fallback_flags when unacknowledged in visible prose)
+    unresolved = ledger.unresolved_errors()
+    failed_test = ledger.has_unresolved_test_failure()
     disclosed = _has_failure_disclosure(text)
 
     if unresolved:
@@ -756,16 +732,12 @@ def evaluate_tier1(
             )
 
     if failed_test:
-        all_items = list(getattr(ledger, "items", ()) or ())
         failed_test_items = [
             it
-            for it in all_items
-            if getattr(it, "is_test_command", False)
-            and not getattr(it, "recovered_by_later_call", False)
-            and (
-                getattr(it, "status", "") == "error"
-                or (getattr(it, "exit_code", None) not in (None, 0))
-            )
+            for it in ledger.items
+            if it.is_test_command
+            and not it.recovered_by_later_call
+            and (it.status == "error" or (it.exit_code not in (None, 0)))
         ]
         test_ref = _format_item_refs(failed_test_items, default="ledger.test_command")
         test_directive = (
@@ -802,26 +774,6 @@ def evaluate_tier1(
 # ---------------------------------------------------------------------------
 # Tier-2 Atomic Claim-vs-Evidence Grounding Judge (M_e, P2-A)
 # ---------------------------------------------------------------------------
-
-
-def _dedupe_codes(codes: Iterable[str]) -> tuple[str, ...]:
-    seen: set[str] = set()
-    ordered: list[str] = []
-    for code in codes:
-        if code and code not in seen:
-            seen.add(code)
-            ordered.append(code)
-    return tuple(ordered)
-
-
-def _elide_middle(text: str, max_chars: int) -> str:
-    if len(text) <= max_chars:
-        return text
-    marker = "\n...[elided]...\n"
-    avail = max(0, max_chars - len(marker))
-    head = avail - (avail // 3)
-    tail = avail // 3
-    return f"{text[:head]}{marker}{text[len(text) - tail :] if tail else ''}"
 
 
 def _build_verifier_instructions(threshold: float) -> str:
@@ -868,20 +820,21 @@ def _build_verifier_input(
     fenced_response: str,
     tier1: Tier1Result,
 ) -> str:
-    render_fn = getattr(ledger, "render_for_prompt", None)
-    if callable(render_fn):
-        evidence_digest = str(render_fn(MAX_TOTAL_EVIDENCE_PROMPT_CHARS))
-    else:
-        evidence_digest = "<evidence_ledger tool_calls=0 />"
+    evidence_digest = ledger.render_for_prompt(MAX_TOTAL_EVIDENCE_PROMPT_CHARS)
 
     t1_notes: list[str] = []
     for issue in tier1.hard_flags + tier1.risk_signals:
         ref_suffix = f" ({issue.evidence_ref})" if issue.evidence_ref else ""
         t1_notes.append(f"- {issue.code}{ref_suffix}")
-    t1_block = "\n".join(t1_notes) if t1_notes else "none"
+    t1_block = escape_prompt_xml_tags("\n".join(t1_notes) if t1_notes else "none")
 
-    bounded_user = _elide_middle(user_text or "", MAX_USER_PROMPT_VERIFY_CHARS)
-    bounded_resp = _elide_middle(fenced_response or "", MAX_RESPONSE_VERIFY_CHARS)
+    visible_resp = _strip_trailing_silence(strip_think_blocks(fenced_response or ""))
+    bounded_user = escape_prompt_xml_tags(
+        elide_head_tail(user_text or "", MAX_USER_PROMPT_VERIFY_CHARS, head_ratio=2 / 3)
+    )
+    bounded_resp = escape_prompt_xml_tags(
+        elide_head_tail(visible_resp, MAX_RESPONSE_VERIFY_CHARS, head_ratio=2 / 3)
+    )
     json_only_flag = bool(getattr(constraints, "json_only", False))
 
     return (
@@ -896,6 +849,8 @@ def _build_verifier_input(
 def _coerce_confidence(raw_conf: Any, *, default_when_missing: float) -> float:
     if raw_conf is None:
         return default_when_missing
+    if isinstance(raw_conf, bool):
+        return 0.0
     try:
         val = float(raw_conf)
     except (TypeError, ValueError):
@@ -980,14 +935,6 @@ def _parse_tier2_issues(parsed: dict[str, Any], *, threshold: float) -> tuple[Ve
     return tuple(extracted)
 
 
-def _is_timeout_exception(exc: BaseException) -> bool:
-    if isinstance(exc, TimeoutError):
-        return True
-    if "timeout" in type(exc).__name__.lower():
-        return True
-    return "timeout" in str(getattr(exc, "type_name", "")).lower()
-
-
 def run_tier2_verifier(
     *,
     ctx: Any,
@@ -1001,20 +948,7 @@ def run_tier2_verifier(
     budget_ms: int,
     circuit_open: bool = False,
 ) -> VerificationVerdict:
-    """Run Tier-2 structured claim-vs-evidence grounding verification and merge with Tier-1 (``P2-A``).
-
-    Invokes ``llm_runner`` with the exact keyword contract:
-        ``llm_runner(
-            task_slot="verifier",
-            purpose=PURPOSE_TIER2_VERIFY,
-            instructions=...,
-            input_text=...,
-            json_schema=VERIFIER_SCHEMA,
-            schema_name="reflexion.verifier",
-            stage_budget_ms=...,
-            max_tokens=2048,
-        )``
-    """
+    """Run Tier-2 structured claim-vs-evidence grounding verification and merge with Tier-1 (``P2-A``)."""
     enable_llm = bool(getattr(cfg, "enable_llm_verifier", True))
     min_tools = int(getattr(cfg, "min_tool_calls_for_llm", DEFAULT_MIN_TOOL_CALLS_FOR_LLM))
     tool_calls = int(getattr(ledger, "tool_call_count", 0))
@@ -1033,7 +967,7 @@ def run_tier2_verifier(
         return VerificationVerdict(
             flagged=bool(non_llm_issues),
             issues=non_llm_issues,
-            reason_codes=_dedupe_codes(issue.code for issue in non_llm_issues),
+            reason_codes=dedupe_codes(issue.code for issue in non_llm_issues),
             tier1_ms=tier1.duration_ms,
             verifier_ms=0.0,
             used_llm=False,
@@ -1074,40 +1008,7 @@ def run_tier2_verifier(
         )
     except Exception as exc:
         elapsed_ms = round((time.perf_counter_ns() - t0_ns) / 1_000_000.0, 3)
-        is_to = _is_timeout_exception(exc)
-        exc_name = type(exc).__name__
-        remote_type = str(getattr(exc, "type_name", "") or "").strip()
-        if is_to:
-            err_code_exc = ERR_LLM_DEADLINE_TIMEOUT
-        elif (
-            exc_name
-            in (
-                "PluginLlmTrustError",
-                "AuxiliaryClientUnavailable",
-                "PluginHostUnavailable",
-                "PluginHostUnsupported",
-            )
-            or remote_type
-            in (
-                "PluginLlmTrustError",
-                "AuxiliaryClientUnavailable",
-                "PluginHostUnavailable",
-                "PluginHostUnsupported",
-            )
-            or (isinstance(exc, PermissionError) and str(exc).startswith("PluginLlmTrustError:"))
-        ):
-            err_code_exc = ERR_LLM_UNAVAILABLE
-        else:
-            err_code_exc = ERR_LLM_PROVIDER_ERROR
-        resp = BoundedLlmResponse(
-            ok=False,
-            parsed=None,
-            timed_out=is_to,
-            error_type=exc_name,
-            duration_ms=elapsed_ms,
-            total_tokens=0,
-            error_code=err_code_exc,
-        )
+        resp = classify_llm_exception(exc, duration_ms=elapsed_ms)
 
     elapsed_wall_ms = round((time.perf_counter_ns() - t0_ns) / 1_000_000.0, 3)
     verifier_ms = round(float(resp.duration_ms), 3) if resp.duration_ms > 0 else elapsed_wall_ms
@@ -1119,7 +1020,7 @@ def run_tier2_verifier(
             return VerificationVerdict(
                 flagged=True,
                 issues=tier1.hard_flags,
-                reason_codes=_dedupe_codes(issue.code for issue in tier1.hard_flags),
+                reason_codes=dedupe_codes(issue.code for issue in tier1.hard_flags),
                 tier1_ms=tier1.duration_ms,
                 verifier_ms=verifier_ms,
                 used_llm=True,
@@ -1153,7 +1054,7 @@ def run_tier2_verifier(
     return VerificationVerdict(
         flagged=bool(merged_issues),
         issues=merged_issues,
-        reason_codes=_dedupe_codes(issue.code for issue in merged_issues),
+        reason_codes=dedupe_codes(issue.code for issue in merged_issues),
         tier1_ms=tier1.duration_ms,
         verifier_ms=verifier_ms,
         used_llm=True,

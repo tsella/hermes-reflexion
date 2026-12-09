@@ -12,16 +12,12 @@ reinforcement memory (``|mem| <= Omega``) persisted in ``episodic_memory.json``:
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import json
-import os
 import re
-import tempfile
-import threading
 import time
 import unicodedata
-from collections.abc import Iterator, Sequence
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -36,195 +32,21 @@ try:
         MAX_REFLECTION_LESSON_CHARS,
         MIN_REFLECTION_LESSON_CHARS,
     )
-except ImportError:
-    try:
-        from constants import (  # type: ignore[no-redef]
-            DEFAULT_MEMORY_TTL_HOURS,
-            DEFAULT_MEMORY_WINDOW_OMEGA,
-            MAX_EPISODIC_BUCKETS,
-            MAX_EPISODIC_FILE_BYTES,
-            MAX_MEMORY_INJECT_CHARS,
-            MAX_MEMORY_WINDOW_OMEGA,
-            MAX_REFLECTION_LESSON_CHARS,
-            MIN_REFLECTION_LESSON_CHARS,
-        )
-    except ImportError:
-        DEFAULT_MEMORY_WINDOW_OMEGA = 3
-        MAX_MEMORY_WINDOW_OMEGA = 5
-        DEFAULT_MEMORY_TTL_HOURS = 72
-        MAX_REFLECTION_LESSON_CHARS = 280
-        MIN_REFLECTION_LESSON_CHARS = 20
-        MAX_MEMORY_INJECT_CHARS = 900
-        MAX_EPISODIC_FILE_BYTES = 65536
-        MAX_EPISODIC_BUCKETS = 128
-
-
-# ---------------------------------------------------------------------------
-# Fallback storage & redaction primitives (used only if sibling modules absent)
-# ---------------------------------------------------------------------------
-_FALLBACK_LOCKS_GUARD = threading.Lock()
-_FALLBACK_PATH_LOCKS: dict[str, threading.Lock] = {}
-_FALLBACK_HELD = threading.local()
-
-
-@contextlib.contextmanager
-def _fallback_path_lock(target_path: Path) -> Iterator[None]:
-    held: set[str] = getattr(_FALLBACK_HELD, "paths", None) or set()
-    if held:
-        raise RuntimeError("Nested path_lock acquisition is forbidden")
-    target = Path(target_path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = target.with_name(f".{target.name}.lock")
-    key = str(lock_path.resolve())
-    with _FALLBACK_LOCKS_GUARD:
-        tlock = _FALLBACK_PATH_LOCKS.setdefault(key, threading.Lock())
-    with tlock:
-        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
-        try:
-            if os.name == "nt":
-                import msvcrt
-
-                os.lseek(fd, 0, os.SEEK_SET)
-                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(fd, fcntl.LOCK_EX)
-            _FALLBACK_HELD.paths = {key}
-            try:
-                yield
-            finally:
-                _FALLBACK_HELD.paths = set()
-                try:
-                    if os.name == "nt":
-                        import msvcrt
-
-                        os.lseek(fd, 0, os.SEEK_SET)
-                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-                    else:
-                        import fcntl
-
-                        fcntl.flock(fd, fcntl.LOCK_UN)
-                except OSError:
-                    pass
-        finally:
-            os.close(fd)
-
-
-def _fallback_atomic_write_json(path: Path, payload: Any) -> None:
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    serialized = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n"
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=str(target.parent),
-            prefix=f".{target.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as fh:
-            tmp_path = Path(fh.name)
-            try:
-                os.chmod(tmp_path, 0o600)
-            except OSError:
-                pass
-            fh.write(serialized)
-            fh.flush()
-            try:
-                os.fsync(fh.fileno())
-            except OSError:
-                pass
-        os.replace(tmp_path, target)
-        try:
-            os.chmod(target, 0o600)
-        except OSError:
-            pass
-    except BaseException:
-        if tmp_path is not None:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-        raise
-
-
-def _fallback_read_json_safe(path: Path, default: Any) -> Any:
-    target = Path(path)
-    if not target.exists():
-        return default
-    try:
-        return json.loads(target.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return default
-
-
-_FALLBACK_CRED_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (
-        re.compile(
-            r"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}"
-            r"|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,})\b"
-        ),
-        "[redacted]",
-    ),
-    (re.compile(r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]{12,}"), r"\1[redacted]"),
-    (
-        re.compile(
-            r"(?i)\b([A-Za-z0-9_.-]*(?:api[_-]?key|token|secret|password|passwd)"
-            r"[A-Za-z0-9_.-]*\s*[:=]\s*)['\"]?[^\s'\",;}{]{6,}['\"]?"
-        ),
-        r"\1[redacted]",
-    ),
-    (re.compile(r"://[^/\s:@]+:[^/\s@]+@"), "://[redacted]@"),
-)
-
-
-def _fallback_bridge_redact(ctx: Any, text: str, *, force: bool = True) -> str:
-    raw = str(text or "")
-    if not raw:
-        return ""
-    out = raw
-    if ctx is not None and callable(getattr(ctx, "redact_text", None)):
-        try:
-            out = str(ctx.redact_text(out, force=force))
-        except Exception:
-            out = raw
-    try:
-        from agent.redact import redact_sensitive_text
-
-        out = redact_sensitive_text(
-            out,
-            force=force,
-            file_read=True,
-            secret_file=True,
-            redact_url_credentials=True,
-        )
-    except Exception:
-        pass
-    if force:
-        for pattern, repl in _FALLBACK_CRED_PATTERNS:
-            out = pattern.sub(repl, out)
-    return out
-
-
-try:
+    from .evidence import bridge_redact
     from .storage import atomic_write_json, path_lock, read_json_safe
 except ImportError:
-    try:
-        from storage import atomic_write_json, path_lock, read_json_safe  # type: ignore[no-redef]
-    except ImportError:
-        atomic_write_json = _fallback_atomic_write_json
-        path_lock = _fallback_path_lock
-        read_json_safe = _fallback_read_json_safe
-
-try:
-    from .evidence import bridge_redact
-except ImportError:
-    try:
-        from evidence import bridge_redact  # type: ignore[no-redef]
-    except ImportError:
-        bridge_redact = _fallback_bridge_redact
+    from constants import (  # type: ignore[no-redef]
+        DEFAULT_MEMORY_TTL_HOURS,
+        DEFAULT_MEMORY_WINDOW_OMEGA,
+        MAX_EPISODIC_BUCKETS,
+        MAX_EPISODIC_FILE_BYTES,
+        MAX_MEMORY_INJECT_CHARS,
+        MAX_MEMORY_WINDOW_OMEGA,
+        MAX_REFLECTION_LESSON_CHARS,
+        MIN_REFLECTION_LESSON_CHARS,
+    )
+    from evidence import bridge_redact  # type: ignore[no-redef]
+    from storage import atomic_write_json, path_lock, read_json_safe  # type: ignore[no-redef]
 
 
 # ---------------------------------------------------------------------------
@@ -240,7 +62,7 @@ _HOSTILE_TAG_RE = re.compile(
 
 # URIs: http(s), ws(s), ftp, file (keep trailing sentence punctuation / closing delimiters intact).
 _URI_RE = re.compile(r"\b(?:https?|wss?|ftp|file)://[^\s<>'\"\)\]]+", re.IGNORECASE)
-_TRAILING_URI_PUNCT = ".,;:!?"
+_TRAILING_TOKEN_PUNCT = ".,;:!?"
 
 # Email addresses (applied before @handle).
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
@@ -265,14 +87,15 @@ _IPV6_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Cross-OS home directory prefixes (with or without trailing path separator).
-_MACOS_HOME_RE = re.compile(r"/Users/[^/\s<>'\".,;:)\]]+(?:/|(?=$|[\s<>'\".,;:)\]]))")
-_LINUX_HOME_RE = re.compile(r"/home/[^/\s<>'\".,;:)\]]+(?:/|(?=$|[\s<>'\".,;:)\]]))")
-_WIN_HOME_BACKSLASH_RE = re.compile(
-    r"[A-Za-z]:\\Users\\[^\\\s<>'\".,;:)\]]+(?:\\|(?=$|[\s<>'\".,;:)\]]))"
-)
-_WIN_HOME_SLASH_RE = re.compile(
-    r"[A-Za-z]:/Users/[^/\s<>'\".,;:)\]]+(?:/|(?=$|[\s<>'\".,;:)\]]))"
+# Full cross-OS filesystem path tokens (macOS, Linux, ~/, POSIX system dirs, Windows drives).
+_FS_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_])"
+    r"(?:"
+    r"/Users/|/home/|~/|/(?:tmp|private|var|opt|etc|srv|root)/"
+    r"|[A-Za-z]:\\"
+    r"|[A-Za-z]:/(?:Users|Temp|tmp|home|var|opt|etc)/"
+    r")"
+    r"[^\s<>'\"\)\]]*"
 )
 
 # Social/chat @handles, session/task/turn/chat/msg IDs, and UUIDs.
@@ -340,9 +163,16 @@ _MEMORY_BLOCK_FOOTER = "\n</reflexion-memory>"
 
 def _replace_uri(match: re.Match[str]) -> str:
     raw = match.group(0)
-    stripped = raw.rstrip(_TRAILING_URI_PUNCT)
+    stripped = raw.rstrip(_TRAILING_TOKEN_PUNCT)
     suffix = raw[len(stripped) :]
     return f"[uri]{suffix}"
+
+
+def _replace_path(match: re.Match[str]) -> str:
+    raw = match.group(0)
+    stripped = raw.rstrip(_TRAILING_TOKEN_PUNCT)
+    suffix = raw[len(stripped) :]
+    return f"[path]{suffix}"
 
 
 def _replace_phone_if_7plus_digits(match: re.Match[str]) -> str:
@@ -382,12 +212,34 @@ def _truncate_cleanly(text: str, max_chars: int) -> str:
     return clipped.rstrip()
 
 
+def _strip_invisible_and_control_chars(text: str) -> str:
+    """Convert line/tab controls to spaces and strip Cf, Variation Selectors, C0, and C1 controls."""
+    out: list[str] = []
+    for ch in text:
+        if ch in {"\t", "\n", "\r", "\u2028", "\u2029"}:
+            out.append(" ")
+            continue
+        cp = ord(ch)
+        if cp < 0x20 or 0x7F <= cp <= 0x9F:
+            continue
+        if 0xFE00 <= cp <= 0xFE0F or 0xE0100 <= cp <= 0xE01EF:
+            continue
+        cat = unicodedata.category(ch)
+        if cat == "Cf":
+            continue
+        if cat in {"Zl", "Zp"}:
+            out.append(" ")
+            continue
+        out.append(ch)
+    return "".join(out)
+
+
 def _canonicalize_lesson_unicode(text: str) -> str:
-    """Replace lone surrogates, strip Unicode ``Cf`` format chars, and apply ``NFKC`` normalization."""
+    """Canonicalize surrogates, Cf/VS/C0/C1/Zl/Zp chars, and NFKC forms before security checks."""
     no_surrogates = _SURROGATE_RE.sub("\ufffd", text)
-    no_cf = "".join(ch for ch in no_surrogates if unicodedata.category(ch) != "Cf")
-    normalized = unicodedata.normalize("NFKC", no_cf)
-    return "".join(ch for ch in normalized if unicodedata.category(ch) != "Cf")
+    pre_cleaned = _strip_invisible_and_control_chars(no_surrogates)
+    normalized = unicodedata.normalize("NFKC", pre_cleaned)
+    return _strip_invisible_and_control_chars(normalized)
 
 
 def sanitize_reflection_lesson(ctx: Any, raw_lesson: str) -> str | None:
@@ -409,20 +261,13 @@ def sanitize_reflection_lesson(ctx: Any, raw_lesson: str) -> str | None:
 
     # 1. Parent-first credential & vault redaction (host-isolation safe) + local fallback.
     scrubbed = _canonicalize_lesson_unicode(bridge_redact(ctx, cleaned, force=True))
-    # Apply fallback credential patterns unconditionally so test stubs that return raw text
-    # still have sk-/ghp_/AKIA/Bearer/URL-userinfo credentials scrubbed.
-    for pattern, repl in _FALLBACK_CRED_PATTERNS:
-        scrubbed = pattern.sub(repl, scrubbed)
 
     # 2. Deterministic cross-OS PII & identifier scrubber.
     scrubbed = _URI_RE.sub(_replace_uri, scrubbed)
     scrubbed = _EMAIL_RE.sub("[email]", scrubbed)
     scrubbed = _IPV6_RE.sub("[ip]", scrubbed)
     scrubbed = _IPV4_RE.sub("[ip]", scrubbed)
-    scrubbed = _MACOS_HOME_RE.sub("~/", scrubbed)
-    scrubbed = _LINUX_HOME_RE.sub("~/", scrubbed)
-    scrubbed = _WIN_HOME_BACKSLASH_RE.sub("~/", scrubbed)
-    scrubbed = _WIN_HOME_SLASH_RE.sub("~/", scrubbed)
+    scrubbed = _FS_PATH_RE.sub(_replace_path, scrubbed)
     scrubbed = _HANDLE_RE.sub("[id]", scrubbed)
     scrubbed = _PREFIXED_ID_RE.sub("[id]", scrubbed)
     scrubbed = _UUID_RE.sub("[id]", scrubbed)
@@ -439,11 +284,7 @@ def sanitize_reflection_lesson(ctx: Any, raw_lesson: str) -> str | None:
     scrubbed = _canonicalize_lesson_unicode(scrubbed)
     if _HOSTILE_TAG_RE.search(scrubbed):
         return None
-    scrubbed = "".join(
-        ch if (ord(ch) >= 32 and ord(ch) != 127) else " " for ch in scrubbed
-    )
-    scrubbed = scrubbed.replace("<", "").replace(">", "")
-    scrubbed = " ".join(scrubbed.split())
+    scrubbed = " ".join(scrubbed.replace("<", "").replace(">", "").split())
 
     if _has_forbidden_injection_syntax(scrubbed):
         return None
@@ -516,6 +357,7 @@ class EpisodicMemoryStore:
                 norm_lesson = _canonicalize_lesson_unicode(lesson)
                 if _HOSTILE_TAG_RE.search(norm_lesson):
                     continue
+                norm_lesson = _FS_PATH_RE.sub(_replace_path, norm_lesson)
                 norm_lesson = " ".join(norm_lesson.replace("<", "").replace(">", "").split())
                 if _has_forbidden_injection_syntax(norm_lesson):
                     continue

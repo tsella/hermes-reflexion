@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any, Final
 
-# Plugin identity & logger namespace
-PLUGIN_ID: Final[str] = "hermes-reflexion"
+# Plugin version & logger namespace
 PLUGIN_VERSION: Final[str] = "0.1.4"
 LOGGER_NAME: Final[str] = "hermes_reflexion"
 
@@ -69,6 +69,7 @@ SAFE_RECONCILE_EDIT_CHARS: dict[str, int] = {
 DEFAULT_TOTAL_BUDGET_MS: Final[int] = 12000
 MIN_TOTAL_BUDGET_MS: Final[int] = 1000
 MAX_TOTAL_BUDGET_MS: Final[int] = 20000
+MAX_ASYNC_TOTAL_BUDGET_MS: Final[int] = 24000
 
 DEFAULT_VERIFIER_TIMEOUT_MS: Final[int] = 6000
 DEFAULT_REFLECTOR_TIMEOUT_MS: Final[int] = 6500
@@ -79,10 +80,10 @@ MAX_STAGE_TIMEOUT_MS: Final[int] = 15000
 # Reasoning-model-safe auxiliary LLM max_tokens budgets
 VERIFIER_MAX_TOKENS: Final[int] = 2048
 REFLECT_ONLY_MAX_TOKENS: Final[int] = 1024
-CLI_APPEND_NOTE_MAX_TOKENS: Final[int] = 1024
+CLI_APPEND_NOTE_MAX_TOKENS: Final[int] = 1536
 REFLECT_PATCH_MIN_MAX_TOKENS: Final[int] = 2048
-REFLECT_PATCH_MAX_MAX_TOKENS: Final[int] = 4096
-REFLECT_PATCH_HEADROOM_TOKENS: Final[int] = 1280
+REFLECT_PATCH_MAX_MAX_TOKENS: Final[int] = 6144
+REFLECT_PATCH_HEADROOM_TOKENS: Final[int] = 1536
 
 MIN_LLM_STAGE_BUDGET_MS: Final[int] = 1200
 STAGE_DEADLINE_SAFETY_MARGIN_MS: Final[int] = 250
@@ -175,7 +176,7 @@ EVIDENCE_CONTRADICTION: Final[str] = "EVIDENCE_CONTRADICTION"
 UNSUPPORTED_FABRICATION: Final[str] = "UNSUPPORTED_FABRICATION"
 
 # --- async_edit correction surfacing ---
-# Auto-edit / follow-up fires ONLY on a hard contradiction, never on a soft fabrication (decision 20261209.07).
+# Auto-edit / follow-up fires ONLY on hard contradictions, never soft fabrications (decision 20261209.07).
 HARD_CONTRADICTION_CODES: Final[frozenset[str]] = frozenset({EVIDENCE_CONTRADICTION})
 CORRECTION_MARKER: Final[str] = "♻️ corrected"
 DEFAULT_CORRECTION_SHOW_LATENCY: Final[bool] = True
@@ -202,6 +203,15 @@ OMITTED_PROMPT_CONSTRAINT: Final[str] = "OMITTED_PROMPT_CONSTRAINT"
 SPLIT_EDIT_GUARD: Final[str] = "SPLIT_EDIT_GUARD"
 PRE_VERIFY_RETRY_RESOLVED: Final[str] = "PRE_VERIFY_RETRY_RESOLVED"
 STREAM_MODE_RELOAD_REQUIRED: Final[str] = "STREAM_MODE_RELOAD_REQUIRED"
+ASYNC_FOLLOWUP_POST_DELIVERY: Final[str] = "ASYNC_FOLLOWUP_POST_DELIVERY"
+ASYNC_FOLLOWUP_DIRECT: Final[str] = "ASYNC_FOLLOWUP_DIRECT"
+ASYNC_FOLLOWUP_SOFT_ONLY: Final[str] = "ASYNC_FOLLOWUP_SOFT_ONLY"
+ASYNC_FOLLOWUP_NON_DELIVERABLE: Final[str] = "ASYNC_FOLLOWUP_NON_DELIVERABLE"
+ASYNC_FOLLOWUP_UNAVAILABLE: Final[str] = "ASYNC_FOLLOWUP_UNAVAILABLE"
+ASYNC_FOLLOWUP_STALE: Final[str] = "ASYNC_FOLLOWUP_STALE"
+ASYNC_FOLLOWUP_EMPTY: Final[str] = "ASYNC_FOLLOWUP_EMPTY"
+ASYNC_FOLLOWUP_SEND_FAILED: Final[str] = "ASYNC_FOLLOWUP_SEND_FAILED"
+ASYNC_EDIT_HOST_ISOLATION_UNSUPPORTED: Final[str] = "ASYNC_EDIT_HOST_ISOLATION_UNSUPPORTED"
 
 # Monotonic Re-Verification Gate rejection codes
 GATE_EMPTY_PATCH: Final[str] = "GATE_EMPTY_PATCH"
@@ -345,9 +355,10 @@ REFLECTOR_PATCH_SCHEMA: Final[dict[str, Any]] = {
             "type": "array",
             "items": {"type": "string"},
             "description": (
-                "One short sentence PER contradiction (same count/order as the verifier issues), "
-                "each stating ONLY the corrected fact that fixes that specific contradiction — no "
-                "re-explanation, no restating the rest of the answer. Each is posted as its own line."
+                "One short factual sentence strictly per EVIDENCE_CONTRADICTION issue in "
+                "<flagged_issues> (same count and order as EVIDENCE_CONTRADICTION items only; "
+                "empty array [] when no EVIDENCE_CONTRADICTION issue was flagged), each stating "
+                "ONLY the corrected fact without re-explaining or restating the rest of the answer."
             ),
         },
     },
@@ -383,3 +394,63 @@ class BoundedLlmResponse:
     duration_ms: float = 0.0
     total_tokens: int = 0
     error_code: str | None = None
+
+
+_UNAVAILABLE_LLM_EXC_NAMES: Final[frozenset[str]] = frozenset({
+    "PluginLlmTrustError",
+    "AuxiliaryClientUnavailable",
+    "PluginHostUnavailable",
+    "PluginHostUnsupported",
+})
+
+
+def dedupe_codes(*groups: Iterable[str]) -> tuple[str, ...]:
+    """Preserve first-seen order across one or more iterables of non-empty reason codes."""
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for group in groups:
+        for code in group:
+            if code and code not in seen:
+                seen.add(code)
+                ordered.append(code)
+    return tuple(ordered)
+
+
+def is_llm_timeout_exception(exc: BaseException) -> bool:
+    """Return True when ``exc`` represents a local or bridged IPC timeout."""
+    if isinstance(exc, TimeoutError):
+        return True
+    if "timeout" in type(exc).__name__.lower():
+        return True
+    return "timeout" in str(getattr(exc, "type_name", "")).lower()
+
+
+def is_llm_unavailable_exception(exc: BaseException) -> bool:
+    """Return True when ``exc`` indicates an untrusted or unconfigured auxiliary LLM bridge."""
+    exc_name = type(exc).__name__
+    if exc_name in _UNAVAILABLE_LLM_EXC_NAMES:
+        return True
+    remote_type = str(getattr(exc, "type_name", "") or "").strip()
+    if remote_type in _UNAVAILABLE_LLM_EXC_NAMES:
+        return True
+    return isinstance(exc, PermissionError) and str(exc).startswith("PluginLlmTrustError:")
+
+
+def classify_llm_exception(exc: BaseException, *, duration_ms: float = 0.0) -> BoundedLlmResponse:
+    """Classify an auxiliary LLM exception into a zero-PII ``BoundedLlmResponse``."""
+    timed_out = is_llm_timeout_exception(exc)
+    if timed_out:
+        err_code = ERR_LLM_DEADLINE_TIMEOUT
+    elif is_llm_unavailable_exception(exc):
+        err_code = ERR_LLM_UNAVAILABLE
+    else:
+        err_code = ERR_LLM_PROVIDER_ERROR
+    return BoundedLlmResponse(
+        ok=False,
+        parsed=None,
+        timed_out=timed_out,
+        error_type=type(exc).__name__,
+        duration_ms=duration_ms,
+        total_tokens=0,
+        error_code=err_code,
+    )
