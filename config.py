@@ -17,6 +17,11 @@ try:
         CLI_PATCH_STYLES,
         CONFIG_CACHE_TTL_SECONDS,
         DEFAULT_CLI_PATCH_STYLE,
+        DEFAULT_ASYNC_EDIT_MAX_AGE_MS,
+        DEFAULT_CORRECTION_FOLLOWUP_TEMPLATE,
+        DEFAULT_CORRECTION_SHOW_LATENCY,
+        MAX_ASYNC_EDIT_MAX_AGE_MS,
+        MIN_ASYNC_EDIT_MAX_AGE_MS,
         DEFAULT_CROSS_SESSION_MEMORY,
         DEFAULT_ENABLE_IN_TURN_PRE_VERIFY,
         DEFAULT_ENABLE_LLM_VERIFIER,
@@ -60,6 +65,11 @@ except ImportError:
         CLI_PATCH_STYLES,
         CONFIG_CACHE_TTL_SECONDS,
         DEFAULT_CLI_PATCH_STYLE,
+        DEFAULT_ASYNC_EDIT_MAX_AGE_MS,
+        DEFAULT_CORRECTION_FOLLOWUP_TEMPLATE,
+        DEFAULT_CORRECTION_SHOW_LATENCY,
+        MAX_ASYNC_EDIT_MAX_AGE_MS,
+        MIN_ASYNC_EDIT_MAX_AGE_MS,
         DEFAULT_CROSS_SESSION_MEMORY,
         DEFAULT_ENABLE_IN_TURN_PRE_VERIFY,
         DEFAULT_ENABLE_LLM_VERIFIER,
@@ -218,6 +228,9 @@ class ReflexionConfig:
     kpi_log_interval_turns: int = DEFAULT_KPI_LOG_INTERVAL_TURNS
     rolling_window: int = DEFAULT_ROLLING_WINDOW
     evaluate_subagents: bool = DEFAULT_EVALUATE_SUBAGENTS
+    correction_show_latency: bool = DEFAULT_CORRECTION_SHOW_LATENCY
+    correction_followup_template: str = DEFAULT_CORRECTION_FOLLOWUP_TEMPLATE
+    async_edit_max_age_ms: int = DEFAULT_ASYNC_EDIT_MAX_AGE_MS
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -355,12 +368,42 @@ class ReflexionConfig:
             "evaluate_subagents",
             _as_bool(self.evaluate_subagents, DEFAULT_EVALUATE_SUBAGENTS),
         )
+        object.__setattr__(
+            self,
+            "correction_show_latency",
+            _as_bool(self.correction_show_latency, DEFAULT_CORRECTION_SHOW_LATENCY),
+        )
+        _tmpl = self.correction_followup_template
+        object.__setattr__(
+            self,
+            "correction_followup_template",
+            _tmpl if isinstance(_tmpl, str) and _tmpl.strip() else DEFAULT_CORRECTION_FOLLOWUP_TEMPLATE,
+        )
+        object.__setattr__(
+            self,
+            "async_edit_max_age_ms",
+            _as_int(
+                self.async_edit_max_age_ms,
+                DEFAULT_ASYNC_EDIT_MAX_AGE_MS,
+                minimum=MIN_ASYNC_EDIT_MAX_AGE_MS,
+                maximum=MAX_ASYNC_EDIT_MAX_AGE_MS,
+            ),
+        )
 
     @classmethod
     def from_ctx(cls, ctx: Any) -> ReflexionConfig:
         """Build a clamped ``ReflexionConfig`` from a Hermes ``PluginContext`` or mapping."""
         return cls(
             stream_mode=_read_ctx_setting(ctx, "stream_mode", DEFAULT_STREAM_MODE),
+            correction_show_latency=_read_ctx_setting(
+                ctx, "correction_show_latency", DEFAULT_CORRECTION_SHOW_LATENCY
+            ),
+            correction_followup_template=_read_ctx_setting(
+                ctx, "correction_followup_template", DEFAULT_CORRECTION_FOLLOWUP_TEMPLATE
+            ),
+            async_edit_max_age_ms=_read_ctx_setting(
+                ctx, "async_edit_max_age_ms", DEFAULT_ASYNC_EDIT_MAX_AGE_MS
+            ),
             enable_llm_verifier=_read_ctx_setting(ctx, "enable_llm_verifier", DEFAULT_ENABLE_LLM_VERIFIER),
             enable_in_turn_pre_verify=_read_ctx_setting(
                 ctx, "enable_in_turn_pre_verify", DEFAULT_ENABLE_IN_TURN_PRE_VERIFY

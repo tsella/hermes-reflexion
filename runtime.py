@@ -40,6 +40,9 @@ try:
         CIRCUIT_BREAKER_COOLDOWN_SECONDS,
         CIRCUIT_BREAKER_STRIKE_THRESHOLD,
         CONFIG_CACHE_TTL_SECONDS,
+        CORRECTION_MARKER,
+        HARD_CONTRADICTION_CODES,
+        NON_DELIVERABLE_PLATFORMS,
         ERR_LLM_BUDGET_EXHAUSTED,
         ERR_LLM_CIRCUIT_OPEN,
         ERR_LLM_DEADLINE_TIMEOUT,
@@ -98,6 +101,9 @@ except ImportError:
         CIRCUIT_BREAKER_COOLDOWN_SECONDS,
         CIRCUIT_BREAKER_STRIKE_THRESHOLD,
         CONFIG_CACHE_TTL_SECONDS,
+        CORRECTION_MARKER,
+        HARD_CONTRADICTION_CODES,
+        NON_DELIVERABLE_PLATFORMS,
         ERR_LLM_BUDGET_EXHAUSTED,
         ERR_LLM_CIRCUIT_OPEN,
         ERR_LLM_DEADLINE_TIMEOUT,
@@ -602,6 +608,8 @@ class _TurnState:
     settled: bool = False
     kpi_committed: bool = False
     async_dispatched: bool = False
+    last_outcome: str = ""
+    last_reason_codes: tuple[str, ...] = ()
 
     def clear_foreground(self) -> None:
         """Scrub in-memory tool excerpts once foreground settlement finishes."""
@@ -1529,6 +1537,10 @@ class ReflexionRuntime:
             aux_stage_timeouts=aux_timeouts,
         )
 
+        with turn_state.lock:
+            turn_state.last_outcome = patch_outcome.outcome
+            turn_state.last_reason_codes = tuple(patch_outcome.reason_codes)
+
         if patch_outcome.outcome == OUTCOME_PATCHED and patch_outcome.patched_text:
             return patch_outcome.patched_text
         return None
@@ -1554,6 +1566,8 @@ class ReflexionRuntime:
         scrubbed_ledger: EvidenceLedger,
         scrubbed_response: str,
         prior_overhead_ms: float,
+        reflection_only: bool = True,
+        followup: bool = False,
     ) -> None:
         with self._async_lock:
             if self._closed or self._async_pending_count >= ASYNC_AUDIT_MAX_PENDING:
@@ -1577,7 +1591,7 @@ class ReflexionRuntime:
         def _audit_job() -> None:
             t_job_ns = time.perf_counter_ns()
             try:
-                self._run_verification_pipeline(
+                patched = self._run_verification_pipeline(
                     turn_state=turn_state,
                     fenced_response=scrubbed_response,
                     user_text=scrubbed_user_text,
@@ -1588,12 +1602,14 @@ class ReflexionRuntime:
                     pre_verify_nudged=False,
                     fork_origin="",
                     in_delegated_child=False,
-                    force_reflection_only=True,
+                    force_reflection_only=reflection_only,
                     split_cap=None,
                     pre_split_blocked=False,
                     t0_ns=t_job_ns,
                     ctx_for_redact=self.ctx,
                 )
+                if followup and patched:
+                    self._maybe_post_correction(turn_state, patched)
             except Exception as exc:
                 self._telemetry(turn_state.data_dir).log_warning_once(
                     key=f"async_audit_err:{type(exc).__name__}",
@@ -1635,6 +1651,39 @@ class ReflexionRuntime:
                 self._async_pending_count = max(0, self._async_pending_count - 1)
 
         fut.add_done_callback(_on_done)
+
+    def _maybe_post_correction(self, turn_state: _TurnState, corrected_text: str) -> None:
+        """async_edit: post a decorated follow-up bubble on a HARD contradiction (no core patch).
+
+        Fires only for a hard ``EVIDENCE_CONTRADICTION`` (never a soft ``UNSUPPORTED_FABRICATION``),
+        on a deliverable platform, within ``async_edit_max_age_ms``. Uses ``ctx.post_message``;
+        the correction is a NEW message (edit-in-place needs the vendored core patch).
+        """
+        try:
+            cfg = turn_state.cached_cfg.cfg
+            codes = set(getattr(turn_state, "last_reason_codes", ()) or ())
+            if not (codes & HARD_CONTRADICTION_CODES):
+                return
+            plat = (turn_state.platform or "").strip().lower()
+            if plat in NON_DELIVERABLE_PLATFORMS:
+                return
+            post = getattr(self.ctx, "post_message", None)
+            if not callable(post):
+                return
+            elapsed_ms = max(0, int((time.monotonic() - turn_state.created_mono) * 1000))
+            if elapsed_ms > int(cfg.async_edit_max_age_ms):
+                return
+            marker = CORRECTION_MARKER + (f" in {elapsed_ms}ms" if cfg.correction_show_latency else "")
+            body = f"{str(corrected_text).rstrip()}\n\n{marker}"
+            text = str(cfg.correction_followup_template).replace("{body}", body)
+            post(text)
+            logging.getLogger(LOGGER_NAME).info(
+                "hermes_reflexion: event=async_edit_followup platform=%s elapsed_ms=%s", plat, elapsed_ms
+            )
+        except Exception as exc:  # never let a follow-up failure affect the turn
+            logging.getLogger(LOGGER_NAME).warning(
+                "hermes_reflexion: event=async_edit_followup_error error_type=%s", type(exc).__name__
+            )
 
     # ------------------------------------------------------------------
     # Exact 8 Narrow Lifecycle Hook Callbacks (Plan §8.1 — NO **kwargs)
@@ -2022,8 +2071,8 @@ class ReflexionRuntime:
                     self.ctx, raw_response, fenced_response, split_blocked=pre_split_blocked
                 )
 
-            # async_audit mode: retain unsettled _TurnState for on_post_llm_call background handoff.
-            if cfg.stream_mode == "async_audit":
+            # async_audit / async_edit: retain unsettled _TurnState for on_post_llm_call background handoff.
+            if cfg.stream_mode in ("async_audit", "async_edit"):
                 elapsed_ms = (time.perf_counter_ns() - t0_ns) / 1_000_000.0
                 with turn_state.lock:
                     turn_state.fenced_response = fenced_response
@@ -2178,7 +2227,7 @@ class ReflexionRuntime:
             )
             return
 
-        if cfg.stream_mode == "async_audit":
+        if cfg.stream_mode in ("async_audit", "async_edit"):
             # Pre-redact all prompt surfaces while the hook RPC context is active (P1-A, P1-3).
             scrubbed_user = bridge_redact(self.ctx, user_text, force=True)
             scrubbed_resp = bridge_redact(self.ctx, fenced_resp, force=True)
@@ -2186,6 +2235,7 @@ class ReflexionRuntime:
                 if item.redacted_excerpt:
                     item.redacted_excerpt = bridge_redact(self.ctx, item.redacted_excerpt, force=True)
             hook_elapsed_ms = (time.perf_counter_ns() - t0_ns) / 1_000_000.0
+            is_edit = cfg.stream_mode == "async_edit"
             self._submit_async_audit(
                 turn_state=turn_state,
                 scrubbed_user_text=scrubbed_user,
@@ -2193,6 +2243,8 @@ class ReflexionRuntime:
                 scrubbed_ledger=ledger_snap,
                 scrubbed_response=scrubbed_resp,
                 prior_overhead_ms=prior_overhead_ms + hook_elapsed_ms,
+                reflection_only=not is_edit,
+                followup=is_edit,
             )
             return
 

@@ -22,7 +22,7 @@ PURPOSE_REFLECT_PATCH: Final[str] = "reflect_patch"
 PURPOSE_REFLECT_ONLY: Final[str] = "reflect_only"
 
 # Execution / delivery modes & classic CLI patch styles
-STREAM_MODES: Final[tuple[str, ...]] = ("reconcile", "hold", "observe_only", "async_audit")
+STREAM_MODES: Final[tuple[str, ...]] = ("reconcile", "hold", "observe_only", "async_audit", "async_edit")
 CLI_PATCH_STYLES: Final[tuple[str, ...]] = ("replace", "append_note")
 
 DEFAULT_STREAM_MODE: Final[str] = "reconcile"
@@ -172,6 +172,18 @@ T1_SIGNAL_FAILED_TEST_RUN: Final[str] = "T1_SIGNAL_FAILED_TEST_RUN"
 # Tier-2 semantic grounding violation codes
 EVIDENCE_CONTRADICTION: Final[str] = "EVIDENCE_CONTRADICTION"
 UNSUPPORTED_FABRICATION: Final[str] = "UNSUPPORTED_FABRICATION"
+
+# --- async_edit correction surfacing ---
+# Auto-edit / follow-up fires ONLY on a hard contradiction, never on a soft fabrication (decision 20261209.07).
+HARD_CONTRADICTION_CODES: Final[frozenset[str]] = frozenset({EVIDENCE_CONTRADICTION})
+CORRECTION_MARKER: Final[str] = "♻️ corrected"
+DEFAULT_CORRECTION_SHOW_LATENCY: Final[bool] = True
+DEFAULT_CORRECTION_FOLLOWUP_TEMPLATE: Final[str] = "✏️ Slight correction to my previous message:\n\n{body}"
+DEFAULT_ASYNC_EDIT_MAX_AGE_MS: Final[int] = 45000
+MIN_ASYNC_EDIT_MAX_AGE_MS: Final[int] = 1000
+MAX_ASYNC_EDIT_MAX_AGE_MS: Final[int] = 840000
+# Platforms with no user-facing delivery channel: never post a correction follow-up.
+NON_DELIVERABLE_PLATFORMS: Final[frozenset[str]] = frozenset({"cron", "api_server", "subagent", "headless"})
 OMITTED_TOOL_FAILURE: Final[str] = "OMITTED_TOOL_FAILURE"
 OMITTED_PROMPT_CONSTRAINT: Final[str] = "OMITTED_PROMPT_CONSTRAINT"
 

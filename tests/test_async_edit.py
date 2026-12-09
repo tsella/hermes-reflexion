@@ -1,0 +1,134 @@
+"""Unit tests for the plugin-only ``async_edit`` correction follow-up (no core patch)."""
+
+from __future__ import annotations
+
+import time
+import types
+from pathlib import Path
+
+import pytest
+
+from config import ReflexionConfig
+from constants import EVIDENCE_CONTRADICTION, UNSUPPORTED_FABRICATION, CORRECTION_MARKER
+from runtime import ReflexionRuntime, _TurnState
+
+
+class _FakeCtx:
+    def __init__(self) -> None:
+        self.posted: list[str] = []
+
+    def post_message(self, text: str) -> dict:
+        self.posted.append(text)
+        return {"ok": True, "message_id": "m1"}
+
+
+def _make_turn_state(platform: str = "telegram", cfg: ReflexionConfig | None = None,
+                     created_mono: float | None = None) -> _TurnState:
+    cfg = cfg or ReflexionConfig(stream_mode="async_edit", correction_show_latency=True)
+    ts = _TurnState(
+        scope_key="scope",
+        data_dir=Path("/tmp"),
+        turn_key=("scope", "t1"),
+        turn_id="t1",
+        session_id="s1",
+        task_id="",
+        platform=platform,
+        model="",
+        user_text="",
+        constraints=None,  # not used by _maybe_post_correction
+        cached_cfg=types.SimpleNamespace(cfg=cfg),
+    )
+    if created_mono is not None:
+        ts.created_mono = created_mono
+    return ts
+
+
+class _Self:
+    def __init__(self, ctx: _FakeCtx) -> None:
+        self.ctx = ctx
+
+
+def _run(ts: _TurnState, ctx: _FakeCtx, corrected: str = "the value is 42") -> list[str]:
+    ReflexionRuntime._maybe_post_correction(_Self(ctx), ts, corrected)
+    return ctx.posted
+
+
+def test_hard_contradiction_posts_decorated_followup():
+    ctx = _FakeCtx()
+    ts = _make_turn_state()
+    ts.last_reason_codes = (EVIDENCE_CONTRADICTION,)
+    posted = _run(ts, ctx)
+    assert len(posted) == 1
+    text = posted[0]
+    assert "Slight correction to my previous message" in text
+    assert "the value is 42" in text
+    assert CORRECTION_MARKER in text
+    assert "in " in text and "ms" in text  # latency shown when correction_show_latency=True
+
+
+def test_soft_fabrication_does_not_post():
+    ctx = _FakeCtx()
+    ts = _make_turn_state()
+    ts.last_reason_codes = (UNSUPPORTED_FABRICATION,)
+    assert _run(ts, ctx) == []
+
+
+def test_no_codes_does_not_post():
+    ctx = _FakeCtx()
+    ts = _make_turn_state()
+    ts.last_reason_codes = ()
+    assert _run(ts, ctx) == []
+
+
+def test_non_deliverable_platform_does_not_post():
+    ctx = _FakeCtx()
+    ts = _make_turn_state(platform="cron")
+    ts.last_reason_codes = (EVIDENCE_CONTRADICTION,)
+    assert _run(ts, ctx) == []
+
+
+def test_stale_correction_skipped_by_max_age():
+    ctx = _FakeCtx()
+    cfg = ReflexionConfig(stream_mode="async_edit", async_edit_max_age_ms=1000)
+    ts = _make_turn_state(cfg=cfg, created_mono=time.monotonic() - 5.0)  # 5s old > 1s cap
+    ts.last_reason_codes = (EVIDENCE_CONTRADICTION,)
+    assert _run(ts, ctx) == []
+
+
+def test_latency_hidden_when_flag_off():
+    ctx = _FakeCtx()
+    cfg = ReflexionConfig(stream_mode="async_edit", correction_show_latency=False)
+    ts = _make_turn_state(cfg=cfg)
+    ts.last_reason_codes = (EVIDENCE_CONTRADICTION,)
+    posted = _run(ts, ctx)
+    assert len(posted) == 1
+    assert "in " not in posted[0] and "ms" not in posted[0]
+    assert CORRECTION_MARKER in posted[0]
+
+
+def test_custom_template_body_substitution():
+    ctx = _FakeCtx()
+    cfg = ReflexionConfig(
+        stream_mode="async_edit",
+        correction_show_latency=False,
+        correction_followup_template="CORRECTION >>> {body}",
+    )
+    ts = _make_turn_state(cfg=cfg)
+    ts.last_reason_codes = (EVIDENCE_CONTRADICTION,)
+    posted = _run(ts, ctx)
+    assert posted[0].startswith("CORRECTION >>> ")
+    assert "the value is 42" in posted[0]
+
+
+def test_missing_post_message_is_safe():
+    ts = _make_turn_state()
+    ts.last_reason_codes = (EVIDENCE_CONTRADICTION,)
+    # ctx without post_message -> no raise, no crash
+    ReflexionRuntime._maybe_post_correction(_Self(object()), ts, "x")
+
+
+def test_async_edit_mode_accepted_and_defaults():
+    c = ReflexionConfig(stream_mode="async_edit")
+    assert c.stream_mode == "async_edit"
+    assert c.correction_show_latency is True
+    assert "{body}" in c.correction_followup_template
