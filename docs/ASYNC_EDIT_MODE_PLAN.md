@@ -2,13 +2,14 @@
 
 | Version | Change summary |
 |---|---|
+| 20261209.04 | `async_edit` is the **default** stream mode (`DEFAULT_STREAM_MODE`); config default and zero-config resolution follow. |
 | 20261209.03 | Add per-platform edit-capability matrix (Telegram/WhatsApp/Discord/Slack/Matrix/Google Chat/Mattermost/Buzz editable; Signal/BlueBubbles/Photon not); route edit through `plugin_messages.edit` so per-platform fallback is automatic. |
 | 20261209.02 | Vendor the Hermes-core edit capability as a patch in this repo (PR upstream later); two-path behavior (edit existing bubble if capability present, else emit a new bubble); add `♻️ corrected in {ms}ms` time-to-correct flag. |
 | 20261209.01 | Initial `async_edit` stream mode + `♻️ corrected` marker plan. |
 
 > **For Hermes:** Implement task-by-task. Plugin repo: `~/.hermes/plugins/hermes-reflexion` (`github.com/tsella/hermes-reflexion`). Core changes are **vendored here as a patch** under `patches/` and applied locally now; a PR to Hermes core follows later.
 
-**Goal:** Add a new `async_edit` stream mode that verifies a reply *after* delivery (zero foreground wait) and, on a detected contradiction, corrects the already-sent message. Correction is applied **in place** when the messaging surface can edit, otherwise as a **new bubble**. Every correction carries a `♻️ corrected` marker (optionally `♻️ corrected in {ms}ms`).
+**Goal:** Add `async_edit` as the **default** stream mode: it verifies a reply *after* delivery (zero foreground wait) and, on a detected contradiction, corrects the already-sent message. Correction is applied **in place** when the messaging surface can edit, otherwise as a **new bubble**. Every correction carries a `♻️ corrected` marker (optionally `♻️ corrected in {ms}ms`).
 
 **Architecture:** `reconcile`/`hold` produce `patched_text` synchronously inside `on_transform_llm_output` and return it to the host, which edits the delivered bubble. `async_audit` verifies in the background but with `force_reflection_only=True`, so it never produces `patched_text`. `async_edit` = deliver original now → run the **full** verify→reflect→gate pipeline in the background (`reflection_only=False`) → if it yields `patched_text`, apply the correction through a single "edit-or-new-bubble" seam that degrades per platform.
 
@@ -101,9 +102,9 @@ Prove the plumbing end-to-end before building the mode. Log what `on_stream_end`
 4. Implement.
 **Verify:** both branches green; no double marker.
 
-### Task 3 — Plugin: register `async_edit` mode
-**Files:** `constants.py:25` (+`"async_edit"`), add `OUTCOME_ASYNC_EDITED`, `CORRECTION_MARKER`; `config.py` (add `correction_show_latency`, `async_edit_verifier_timeout_ms`, `async_edit_max_age_ms`); `plugin.yaml` (mode description + version bump).
-**Steps (TDD):** config accepts `async_edit`, rejects garbage; new config keys round-trip.
+### Task 3 — Plugin: register `async_edit` mode and make it the DEFAULT
+**Files:** `constants.py:25` (+`"async_edit"`) and `constants.py:28` → `DEFAULT_STREAM_MODE = "async_edit"`; add `OUTCOME_ASYNC_EDITED`, `CORRECTION_MARKER`; `config.py` (default `stream_mode="async_edit"` in the dataclass/`from_ctx` fallback, add `correction_show_latency`, `async_edit_verifier_timeout_ms`, `async_edit_max_age_ms`); `plugin.yaml` (mode description + default + version bump).
+**Steps (TDD):** a zero-config `ReflexionConfig` resolves `stream_mode == "async_edit"`; config accepts `async_edit`, rejects garbage; new config keys round-trip.
 
 ### Task 4 — Plugin: async_edit delivery path
 **Objective:** In `on_transform_llm_output`, `stream_mode=="async_edit"` → return original text immediately, stash delivered `message_id` (from Task 1) + turn start time on `_TurnState`; defer to `on_post_llm_call` (clone the `:2024` async_audit branch).
@@ -126,7 +127,7 @@ Prove the plumbing end-to-end before building the mode. Log what `on_stream_end`
 Record `edited`/`posted`, edit latency, `async_edited` count in telemetry + `/hermes-reflexion-stats`; update `README.md` (mode table, marker, two-path, per-platform matrix, vendored patch), `CHANGELOG.md`, `plugin.yaml`.
 
 ### Task 8 — Suite + live reload
-`cd ~/.hermes/plugins/hermes-reflexion && PYTHONPATH=$HOME/.hermes/hermes-agent ~/.hermes/cache/scratch/rfx-venv/bin/python -m pytest tests/ -q --tb=short -p no:warnings`; reload plugin; set `stream_mode=async_edit`, live false-claim test, confirm correction lands (`edited` on Telegram, `posted` on Signal); restore Tom's preferred mode.
+`cd ~/.hermes/plugins/hermes-reflexion && PYTHONPATH=$HOME/.hermes/hermes-agent ~/.hermes/cache/scratch/rfx-venv/bin/python -m pytest tests/ -q --tb=short -p no:warnings`; reload plugin; set `stream_mode=async_edit` (already the default), live false-claim test, confirm correction lands (`edited` on Telegram, `posted` on Signal); leave `stream_mode` at the default `async_edit`.
 
 ---
 
@@ -144,3 +145,4 @@ Unit: mode acceptance; async_edit return-original + zero foreground; background 
 - **Persisted marker:** `transform_llm_output` runs pre-persistence, so reconcile's `♻️ corrected` is stored in the reply — acceptable/desired; note it enters prompt history.
 - **Latency semantics:** `async_edit` `ms` is wall-clock delivery→edit; may be seconds. Confirm Tom wants seconds shown as-is vs a coarse label.
 - **Double correction:** a turn patched by reconcile then re-flagged async must not edit twice — per-turn `edited` flag.
+- **Default on non-editable surfaces:** with `async_edit` as the out-of-the-box default, Signal/BlueBubbles/Photon users get every correction as a new bubble (no edit API) — expected, but confirm that UX is acceptable as the default. Consider an auto-effective mode: `async_edit` when the surface can edit, else degrade to a new bubble (already the fallback).
