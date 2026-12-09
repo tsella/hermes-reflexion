@@ -4,6 +4,40 @@ All notable changes to `hermes-reflexion` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.5] - 2026-12-09
+
+### Added
+- **`async_edit` Post-Delivery Follow-Up Stream Mode (`async_delivery.py`, `runtime.py`, `config.py`, `constants.py`, `plugin.yaml`)**:
+  - Added `stream_mode: "async_edit"` (preserving `DEFAULT_STREAM_MODE = "reconcile"` out-of-the-box) for `0 ms` foreground LLM latency with background verification, episodic verbal memory persistence, and concise post-delivery follow-up corrections strictly on hard `EVIDENCE_CONTRADICTION` violations.
+  - Added 6 typed configuration settings across `constants.py`, `config.py`, and `plugin.yaml` (`23` total schema settings): `async_reflector_timeout_ms` (`10000`), `correction_show_latency` (`true`), `correction_followup_template` (`"✏️ Correction to my previous message:\n\n{body}"`), `correction_followup_delay_ms` (`2000`), `correction_scope` (`"minimal"` | `"full"`), and `async_edit_max_age_ms` (`45000`).
+  - Added `corrections: list[str]` to `REFLECTOR_PATCH_SCHEMA` (one concise factual sentence per `EVIDENCE_CONTRADICTION` issue) with sentence/whitespace-aware `400`-character truncation (`_truncate_correction_note`) and suppression of overlong unguided rewrites in `minimal` scope.
+  - Added `AsyncFollowupTicket` deferred single-commit KPI accounting (`OUTCOME_PATCHED` with `ASYNC_FOLLOWUP_POST_DELIVERY` / `ASYNC_FOLLOWUP_DIRECT` strictly on confirmed `ok=True` send; `OUTCOME_REFLECTED_ONLY` with closed `ASYNC_FOLLOWUP_*` codes on soft-only, non-deliverable, host-isolated, stale, empty, or failed deliveries) backed by persistent-session post-delivery watchdogs, active-delivery grace windows, and `asyncio.CancelledError` cleanup.
+- **Self-Healing `kpi_snapshot.json` & Per-Platform Telemetry Metadata (`telemetry.py`, `reporter.py`)**:
+  - Added automatic `kpi_snapshot.json` corruption quarantine (`kpi_snapshot.corrupt.json`) and lossless replay rebuild from `telemetry.jsonl` + `telemetry.jsonl.1` (`KPI_SNAPSHOT_REBUILT` warn-once diagnostic).
+  - Added `by_platform_meta` tracking (`by_reason_code`, `skip_reasons`, `aux_tokens_total`, `aux_stage_timeouts_total`, `pre_verify_nudges_total`) so `--platform <name>` reports stay exact even after `> 500` turns on other platforms evict older samples from `recent_timings`.
+
+### Changed
+- **13-Module Runtime Decomposition (`async_delivery.py`, `llm_parse.py`, `runtime.py`)**:
+  - Extracted `llm_parse.py` (`call_with_supported_kwargs`, RFC 8259 string-aware `<think>`/`</think>` stripper, and structured JSON recovery) and `async_delivery.py` (isolating all optional `importlib.import_module("gateway.*")` post-delivery seam accesses so `runtime.py` contains zero private Hermes core imports).
+  - Scaled background `async_audit` / `async_edit` wall-clock turn budgets up to `MAX_ASYNC_TOTAL_BUDGET_MS = 24000` (`verifier_timeout_ms + async_reflector_timeout_ms * max_reflexion_iterations + 1000`) independent of foreground `0.5 * hook_callback_timeout`, and expanded `REFLECT_PATCH_MAX_MAX_TOKENS` to `6144` (`+ 1536` headroom, `CLI_APPEND_NOTE_MAX_TOKENS = 1536`).
+  - Gated `async_edit` soft-only, non-deliverable (`cron`, `api_server`, `subagent`, `headless`), channel-less, and `plugins.isolation: host` (`RemotePluginContext`, warn-once `ASYNC_EDIT_HOST_ISOLATION_UNSUPPORTED`) turns upstream to `PURPOSE_REFLECT_ONLY` to avoid wasted full-rewrite token spend.
+
+### Fixed
+- **Post-Delivery Generation Safety, Non-Blocking Timers & Shutdown KPI Closure (`async_delivery.py`, `runtime.py`)**:
+  - Resolved `_SESSION_TURN_EVENT._hermes_run_generation` on the hook thread so `register_post_delivery` chains behind Hermes core's `(cur_gen, bg_release)` slot without `generation=None` clobber, offloading `correction_followup_delay_ms > 0` direct fallbacks to daemon `threading.Timer` instances instead of blocking background workers.
+  - Closed pre-attachment `AsyncFollowupTicket.attach_settlement` races, post-unload `delay_ms == 0` send races, queued executor future cancellation KPI drops on `close()`, and cross-session ticket cancellation in `on_session_finalize(session_id=...)`.
+- **Engine Attribution, Reasoning-Model Gate Length Ratio & `<think>` Recovery (`evidence.py`, `verifier.py`, `reflector.py`, `llm_parse.py`)**:
+  - Hardened compound shell POSIX `exit 1` classification (`;`, `&&`, `||`, pipes, `set -e`), wrapper-aware test runner detection, scoped `recovery_key` retry attribution (preventing `pwd`/`git status` from masking prior `git push` failures), prose exit-code isolation on `status="ok"` file/MCP reads, and `_detect_json_only` clause precision.
+  - Fixed `verify_candidate_patch` and reflector prompt length targets to measure `<think>`-stripped visible response length instead of raw CoT-bearing `fenced_response` length, and exempted `json_only` turns with `original_hard_flag_count == 0` from contradictory `PATCH_MIN_LENGTH_RATIO` rejections.
+  - Hardened `_strip_think_outside_json_strings` to preserve literal `<think` / `</think>` inside RFC 8259 JSON string values while recovering prefilled-`<think>` bare closing `</think>` traces and mismatched `<think>...</thinking>` tags, and handled interactive vs autonomous (`cron`, `webhook`) trailing `NO_REPLY` markers and CommonMark code fences.
+- **Refcounted `path_lock`, Crash-Safe JSONL Append & Side-Effect-Free Pure Reads (`storage.py`, `telemetry.py`, `episodic_memory.py`, `reporter.py`)**:
+  - Refcounted `_PATH_LOCKS` entries so active waiters are never evicted under `>= 1024`-path lock-cache pruning, healed crash-truncated trailing JSONL lines missing `\n` before appending, validated `--export` before bundle reads, and made pure read queries on uninitialized directories side-effect-free (creating zero `.*.lock` files).
+
+### Security
+- **Structural XML Prompt Tag Neutralization, Egress `corrections` Redaction & Symlink Hardening (`evidence.py`, `reflector.py`, `episodic_memory.py`, `storage.py`, `reporter.py`, `async_delivery.py`)**:
+  - Added `escape_prompt_xml_tags` across all user, Tier-1, Evidence Ledger, flagged-issue, and candidate-response XML prompt blocks, neutralizing invisible-character (`Cf`/VS/C0/C1) and arbitrary whitespace-padded tag-breakout payloads (`</candidate_response>`, `</flagged_issues>`, etc.).
+  - Enforced `bridge_redact(ctx, ..., force=False)` egress secret scrubbing and silence/unclosed-tag/malformed-sentinel filtering on every `corrections` entry, suppressed raw delivery `error` / `message_id` strings from `async_edit` logs (using `DEBUG` on clean follow-ups and `log_warning_once` static codes on failures), expanded cross-OS filesystem path scrubbing in `episodic_memory.py`, enforced `0o700` ancestor creation on sandboxed `exports/` directories, and blocked symlink reads in `read_jsonl_tail`.
+
 ## [0.1.4] - 2026-12-08
 
 ### Changed

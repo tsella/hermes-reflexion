@@ -75,7 +75,10 @@ Because `hermes-reflexion` hooks Hermes's pre-persistence `transform_llm_output`
 | **HTTP OpenAI Server (`/v1/chat/completions`, `/v1/responses`, `/v1/runs`)** | `stream=false` returns **100% clean patched JSON**; `/v1/responses` & `/v1/runs` SSE emit authoritative patched `completed` payloads; `/v1/chat/completions?stream=true` appends the transformed correction chunk before `[DONE]`. | Keeps the SSE connection open and emits **only** the verified/patched chunks before `[DONE]`. |
 | **Cron Jobs & Inbound Webhooks** | Runs before target delivery; scheduled reports and GitHub/chat webhooks deliver **only** verified output while preserving `[SILENT]` / `NO_REPLY` sentinels. | Identical. |
 
-Need **0 ms foreground LLM latency** even on tool-heavy turns, or want a **shadow rollout** first? Switch `stream_mode` to **`async_audit`** (runs verification & verbal memory learning on a background worker after delivery) or **`observe_only`** (logs KPIs and builds episodic memory without touching replies).
+Need **0 ms foreground LLM latency** even on tool-heavy turns, or want a **shadow rollout** first? Switch `stream_mode` to:
+- **`async_edit`** — delivers the reply immediately (`0 ms` foreground delay), runs full verification and patching on a background worker (`async_reflector_timeout_ms: 10000`, up to `24s` background budget), and posts a concise decorated follow-up correction after delivery **only** on hard `EVIDENCE_CONTRADICTION` findings (via the gateway adapter's post-delivery callback or a non-blocking ordering timer fallback; automatically degrades to `reflected_only` on soft findings, non-deliverable surfaces, or `plugins.isolation: host`).
+- **`async_audit`** — runs verification and episodic verbal memory learning on a background worker after delivery without altering or following up on replies.
+- **`observe_only`** — runs foreground verification, logs KPIs, and builds episodic memory without touching replies.
 
 ---
 
@@ -110,13 +113,14 @@ plugins:
       llm:
         allow_task_override: true
       settings:
-        stream_mode: reconcile            # "reconcile" (default), "hold", "observe_only", or "async_audit"
+        stream_mode: reconcile            # "reconcile" (default), "hold", "observe_only", "async_audit", or "async_edit"
         enable_llm_verifier: true         # Tier-2 atomic claim-vs-evidence judge (false = 0-token Tier-1 only)
         enable_in_turn_pre_verify: true   # In-turn Actor retry on file-editing coding turns
         max_reflexion_iterations: 1       # Bounded M_sr patch + re-verify iterations (1 or 2)
-        total_budget_ms: 12000            # Hard wall-clock deadline per turn (< 0.5 * 30s hook cap)
+        total_budget_ms: 12000            # Hard foreground wall-clock deadline per turn (< 0.5 * 30s hook cap)
         verifier_timeout_ms: 6000         # Per-call Tier-2 reflexion_verifier deadline
-        reflector_timeout_ms: 6500        # Per-call M_sr reflexion_reflector deadline
+        reflector_timeout_ms: 6500        # Per-call foreground M_sr reflexion_reflector deadline
+        async_reflector_timeout_ms: 10000 # Per-call background async_audit / async_edit reflector deadline
         memory_window_omega: 3            # Shinn et al. sliding episodic memory buffer Ω (0..5)
         cross_session_memory: false       # Session-isolated by default against cross-user poisoning
         kpi_log_interval_turns: 25        # Low-volume INFO KPI rollup cadence
@@ -138,7 +142,7 @@ auxiliary:
 - **Asymmetric Auxiliary `reasoning_effort` Defaults (`v0.1.4`+):** At load time, `hermes-reflexion` registers task-tuned defaults directly on its auxiliary slots (`inherit_from="background_review"`):
   - `reflexion_verifier` ($M_e$): `reasoning_effort: "none"` — disables unnecessary chain-of-thought overhead on structured claim-vs-evidence classification (automatically stepped up to `"low"` by Hermes's `auxiliary_reasoning_floor` on mandatory-reasoning endpoints that cannot disable thinking).
   - `reflexion_reflector` ($M_{sr}$): `reasoning_effort: "low"` — preserves concise causal synthesis for grounded patching and zero-PII episodic lessons without deep thinking latency.
-- **Defense-in-Depth Headroom:** Compact violations-only schemas (`~12` output tokens on clean turns), reasoning-safe token budgets (`2,048..4,096` tokens), `<think>`-aware JSON recovery, and `12,000 ms` turn deadlines protect mandatory-reasoning routes automatically.
+- **Defense-in-Depth Headroom:** Compact violations-only schemas (`~12` output tokens on clean turns), reasoning-safe token budgets (`2,048..6,144` tokens), `<think>`-aware JSON recovery, and `12,000 ms` foreground / `24,000 ms` background turn deadlines protect mandatory-reasoning routes automatically.
 
 For **sub-second verification latency and minimal auxiliary token cost**, you can also pin `auxiliary.reflexion_verifier` and `auxiliary.reflexion_reflector` in `~/.hermes/config.yaml` to dedicated fast flash/haiku/mini models or override `reasoning_effort` explicitly (`config.yaml` settings always win over plugin defaults; when pinning a dedicated `provider`/`model` route, Hermes resets inherited route fields as a unit to avoid cross-route leakage, so include `reasoning_effort` explicitly on pinned routes if you want to enforce `"none"` / `"low"` there too):
 
@@ -183,24 +187,27 @@ python3 ~/.hermes/plugins/hermes-reflexion/reporter.py report \
 
 **Example `/hermes-reflexion-stats` Terminal Output:**
 ```text
-Hermes Reflexion Telemetry (rolling window W=50, partition=VALID)
-=================================================================
+Hermes Reflexion Telemetry (window W=50, platform=all)
+======================================================
 
-Cumulative Turn-Outcome KPIs (Closed 8-State Partition):
-  turns_seen     : 168  (evaluated=50, skipped=118)
-  clean          :  43  (86.0% of evaluated)
-  flagged        :   6  (12.0% -> patched=5, reflected_only=0, rejected=1)
-  timeouts       :   1  (verifier_timeout=1, reflector_timeout=0, aux_stage=0)
-  errors         :   0  (verifier_error=0, reflector_error=0)
+Closed 8-State KPI Partition [invariant=OK]:
+  Cumulative : turns_seen=168 (evaluated=50, skipped=118 [70.2%])
+               clean=43 (86.0%) | flagged=6 (12.0%) -> patched=5 (83.3%), reflected_only=0, rejected=1
+               timeouts=1 (verifier=1, reflector=0) | errors=0 (verifier=0, reflector=0)
+  Window W=50: turns_seen=50 (evaluated=50, skipped=0) | clean=43 (86.0%) | flagged=6 (12.0%) | patched=5 | timeouts=1 | errors=0
 
-Rolling Stage & Iteration Latency (ms, W=50 evaluated turns):
-  total_ms       : mean=142.30 | p50=0.65   | p95=1410.20 | max=2180.40
-  tier1_ms       : mean=0.42   | p50=0.39   | p95=0.88    | max=1.45
-  verifier_ms    : mean=118.10 | p50=0.00   | p95=645.50  | max=890.20
-  iter_ms (M_sr) : mean=812.15 | p50=784.35 | p95=1120.40 | max=1290.20 [n=6]
+Stage & Iteration Latency (last W=50 evaluated turns, samples=50):
+  total_ms   : mean=142.30 ms | p50=0.65 ms | p95=1410.20 ms | max=2180.40 ms (n=50)
+  tier1_ms   : mean=0.42 ms | p50=0.39 ms | p95=0.88 ms | max=1.45 ms (n=50)
+  verifier_ms: mean=118.10 ms | p50=0.00 ms | p95=645.50 ms | max=890.20 ms (n=50)
+  iter_ms    : mean=812.15 ms | p50=784.35 ms | p95=1120.40 ms | max=1290.20 ms (n=6)
+  aux_tokens_total=14820 | aux_stage_timeouts_total=0 | pre_verify_nudges_total=1
 
-Episodic Verbal Memory (TTL=72h):
-  active_buckets=4 | active_lessons=7 | top_codes=EVIDENCE_CONTRADICTION(3), OMITTED_TOOL_FAILURE(2)
+Episodic Verbal Memory Store (zero-PII counts):
+  active_buckets=4 | active_lessons=7 | expired_lessons=0
+  active_lessons_by_reason_code:
+    - EVIDENCE_CONTRADICTION: 4
+    - OMITTED_TOOL_FAILURE: 3
 ```
 
 ---
@@ -211,16 +218,17 @@ Configure under `plugins.entries.hermes-reflexion.settings` in `~/.hermes/config
 
 | Key | Type | Default | Bounds / Allowed Values | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| `stream_mode` | `str` | `reconcile` | `reconcile` \| `hold` \| `observe_only` \| `async_audit` | Live streaming reconciliation vs strict pre-delivery hold vs shadow observation vs `0 ms` foreground async background reflection. |
+| `stream_mode` | `str` | `reconcile` | `reconcile` \| `hold` \| `observe_only` \| `async_audit` \| `async_edit` | Live streaming reconciliation vs strict pre-delivery hold vs shadow observation vs `0 ms` foreground async audit vs `0 ms` foreground async post-delivery follow-up correction on hard contradictions. |
 | `enable_llm_verifier` | `bool` | `true` | `true` \| `false` | Enables Tier-2 structured atomic claim-vs-evidence judge (`false` runs 0-token deterministic Tier-1 checks only). |
 | `enable_in_turn_pre_verify` | `bool` | `true` | `true` \| `false` | Enables in-turn `pre_verify` Actor retry on coding or held file-edit turns in `reconcile` and `hold` modes (`attempt == 0`). |
 | `max_reflexion_iterations` | `int` | `1` | `1..2` | Maximum $M_{sr}$ patch and monotonic re-verification iterations per flagged turn. |
 | `min_tool_calls_for_llm` | `int` | `1` | `0..10` | Minimum tool calls in $\mathcal{E}_t$ required to trigger Tier-2 LLM verification unless a Tier-1 Risk Signal fired. |
 | `verify_toolless_turns` | `bool` | `false` | `true` \| `false` | Verify turns with zero tool calls and zero structural constraints (keep `false` to prevent ungrounded self-critique regressions). |
 | `flag_confidence_threshold` | `float` | `0.75` | `0.50..0.99` | Minimum Tier-2 violation confidence required to flag a draft response. |
-| `total_budget_ms` | `int` | `12000` | `1000..20000` | Hard per-turn wall-clock budget in ms (automatically clamped below `0.5 * hook_callback_timeout` whenever `hook_callback_timeout > 0`). |
+| `total_budget_ms` | `int` | `12000` | `1000..20000` | Hard per-turn foreground wall-clock budget in ms (clamped below `0.5 * hook_callback_timeout` whenever `hook_callback_timeout > 0`). |
 | `verifier_timeout_ms` | `int` | `6000` | `500..15000` | Per-call wall-clock deadline in ms for `reflexion_verifier`. |
-| `reflector_timeout_ms` | `int` | `6500` | `500..15000` | Per-call wall-clock deadline in ms for `reflexion_reflector`. |
+| `reflector_timeout_ms` | `int` | `6500` | `500..15000` | Per-call wall-clock deadline in ms for foreground `reflexion_reflector` calls. |
+| `async_reflector_timeout_ms` | `int` | `10000` | `500..15000` | Per-call wall-clock deadline in ms for background `async_audit` and `async_edit` `reflexion_reflector` calls. |
 | `memory_window_omega` | `int` | `3` | `0..5` | Shinn et al. sliding episodic verbal memory window $\Omega$ (`0` disables episodic injection). |
 | `memory_ttl_hours` | `int` | `72` | `1..720` | Expiry horizon in hours for stored verbal reflection lessons. |
 | `cross_session_memory` | `bool` | `false` | `true` \| `false` | `false` isolates episodic memory strictly per hashed `session_id`; `true` shares lessons per platform on single-user profiles. |
@@ -228,6 +236,11 @@ Configure under `plugins.entries.hermes-reflexion.settings` in `~/.hermes/config
 | `kpi_log_interval_turns` | `int` | `25` | `0..1000` | Evaluated-turn cadence for low-volume `INFO` KPI rollup log lines (`0` disables periodic rollups). |
 | `rolling_window` | `int` | `50` | `5..500` | Default rolling window $W$ for latency percentiles (`p50`/`p95`/`max`) and `/hermes-reflexion-stats`. |
 | `evaluate_subagents` | `bool` | `false` | `true` \| `false` | Evaluate `delegate_task` child subagent turns instead of fast-skipping them. |
+| `correction_show_latency` | `bool` | `true` | `true` \| `false` | Append elapsed reflector millisecond latency (`in <N>ms`) to the `async_edit` correction marker (`♻️ corrected`). |
+| `correction_followup_template` | `str` | `"✏️ Correction to my previous message:\n\n{body}"` | String containing `{body}` | Template used to format `async_edit` follow-up correction messages (falls back to default if `{body}` is missing). |
+| `correction_followup_delay_ms` | `int` | `2000` | `0..30000` | Non-blocking timer ordering delay in ms before direct-post fallback sends an `async_edit` follow-up when no adapter post-delivery slot is available. |
+| `correction_scope` | `str` | `minimal` | `minimal` \| `full` | Scope of `async_edit` follow-up corrections (`minimal` = concise per-contradiction factual sentence(s) capped to `400` chars; `full` = entire grounded patched response). |
+| `async_edit_max_age_ms` | `int` | `45000` | `1000..840000` | Maximum turn age in ms within which an `async_edit` follow-up correction may be sent before being suppressed as stale. |
 
 ---
 
@@ -265,8 +278,8 @@ Configure under `plugins.entries.hermes-reflexion.settings` in `~/.hermes/config
   - `evaluated` — eligible evidence-bearing turns checked by $M_e$
   - `clean` — evaluated turns verified grounded on the first pass
   - `flagged` — turns where Tier-1 or Tier-2 caught a grounding contradiction, fabrication, masked tool error, or broken format constraint
-  - `patched` — flagged turns repaired before delivery (via `transform_llm_output` rewrite or `pre_verify` coding retry) and cleared by the monotonic gate
-  - `reflected_only` — flagged turns where a verbal lesson $r_t$ was saved without rewriting live text (`observe_only`, `async_audit`, or multi-bubble `SPLIT_EDIT_GUARD`)
+  - `patched` — flagged turns repaired (via `transform_llm_output` rewrite, `pre_verify` coding retry, or confirmed `async_edit` follow-up delivery) and cleared by the monotonic gate
+  - `reflected_only` — flagged turns where a verbal lesson $r_t$ was saved without live/follow-up user modification (`observe_only`, `async_audit`, multi-bubble `SPLIT_EDIT_GUARD`, or suppressed/undelivered `async_edit` turns)
   - `rejected` — candidate patches blocked by the monotonic re-verification gate (failing open safely so answers never regress)
   - `timeouts` — turns hitting the plugin's hard internal wall-clock budget (failing open cleanly well below Hermes's 30s hook cap, backed by a 3-strike 60s circuit breaker)
   - `errors` — auxiliary LLM or parse errors (failing open cleanly without raw exception leakage)
@@ -286,22 +299,25 @@ INFO hermes_reflexion: event=kpi_rollup window=50 kpis={evaluated:50,clean:43,fl
 
 | File | Role |
 | :--- | :--- |
-| `plugin.yaml` | Manifest v2 metadata, 8 lifecycle hooks declaration, tags, and 17-key `config_schema` |
+| `plugin.yaml` | Manifest v2 metadata, 8 lifecycle hooks declaration, tags, and 23-key `config_schema` |
 | `pyproject.toml` | Tooling-only `ruff` and `pytest` settings (zero `[project]`/`[build-system]` PM install hooks) |
 | `__init__.py` | `register(ctx)` entrypoint: auxiliary slots, 8 narrow-signature hooks, `/hermes-reflexion-stats`, `hermes reflexion-stats` |
-| `constants.py` | Tokenized timeouts, `SAFE_RECONCILE_EDIT_CHARS`, closed 8-state KPI codes, silence markers, and JSON schemas |
-| `config.py` | Frozen `ReflexionConfig`, `StreamingConfig`-aware gateway detector, and `2.0s` per-profile TTL cache |
-| `storage.py` | Non-nested cross-process `fcntl.flock` / `msvcrt` `path_lock`, atomic `0o600` JSON writes, and `5 MiB` rotating JSONL I/O |
-| `evidence.py` | Multimodal `user_message` normalizer, local & parent-bridged redaction, POSIX `exit 1` & retry recovery, `EvidenceLedger` |
+| `constants.py` | Tokenized timeouts, `SAFE_RECONCILE_EDIT_CHARS`, `async_edit` caps, closed 8-state KPI codes, silence markers, and JSON schemas |
+| `config.py` | Frozen 23-field `ReflexionConfig`, `StreamingConfig`-aware gateway detector, and `2.0s` per-profile TTL cache |
+| `storage.py` | Refcounted non-nested cross-process `fcntl.flock` / `msvcrt` `path_lock`, atomic `0o600` JSON writes, and crash-safe `5 MiB` rotating JSONL I/O |
+| `evidence.py` | Multimodal `user_message` normalizer, structural XML prompt fencing, local & parent-bridged redaction, compound POSIX `exit 1` & scoped retry recovery, `EvidenceLedger` |
+| `llm_parse.py` | Two-stage `call_with_supported_kwargs` negotiation, RFC 8259 string-aware `<think>`/`</think>` stripper, and structured JSON recovery |
 | `verifier.py` | `<reflexion-memory>` echo fence, `fail_open_return`, and Two-Tier Generic Grounding Verifier $M_e$ (Tier-0 / Tier-1 / Tier-2) |
-| `reflector.py` | Self-Reflection & Patcher $M_{sr}$, `<think>` & `ctx.redact_text` egress scrubber, `pre_verify` nudge, and Monotonic Gate |
+| `reflector.py` | Self-Reflection & Patcher $M_{sr}$, per-contradiction `corrections` scrubber, `<think>` & `ctx.redact_text` egress redaction, `pre_verify` nudge, and Monotonic Gate |
 | `episodic_memory.py` | Session-scoped $\Omega \le 3$ verbal memory store with parent-first redaction, cross-OS PII scrubber, and prompt-injection filter |
-| `telemetry.py` | Atomic single-commit 8-state KPI partition engine, delta `kpi_snapshot.json`, and zero-PII `warn`-default structured logger |
-| `reporter.py` | `_SilentArgumentParser`, sandboxed `exports/` confinement, and Text / Markdown / JSON KPI & latency reporter |
-| `runtime.py` | Bounded wall-clock LLM runner (`BoundedSemaphore(4)`), 3-strike circuit breaker, and `reconcile`/`hold`/`observe_only`/`async_audit` coordinator |
+| `telemetry.py` | Atomic single-commit 8-state KPI partition engine, self-healing `kpi_snapshot.json` (`by_platform_meta`), and zero-PII `warn`-default structured logger |
+| `reporter.py` | `_SilentArgumentParser`, sandboxed `0o700` `exports/` confinement, and side-effect-free Text / Markdown / JSON KPI & latency reporter |
+| `async_delivery.py` | Guarded `async_edit` follow-up formatter, generation-safe post-delivery callback registration, `AsyncFollowupTicket`, and non-blocking `threading.Timer` direct fallback |
+| `runtime.py` | Bounded wall-clock LLM runner (`BoundedSemaphore(4)`), 3-strike circuit breaker, and `reconcile`/`hold`/`observe_only`/`async_audit`/`async_edit` coordinator |
 | `CHANGELOG.md` | Versioned release history following Keep a Changelog and Semantic Versioning |
 | `docs/IMPLEMENTATION_PLAN.md` | Deep-dive feasibility evaluation, cross-interface delivery proofs, threat model, and adversarial review ledger |
-| `tests/` | Hermetic `conftest.py` isolation fixture plus unit, security/privacy, multi-process locking, and live `PluginManager` / `PluginHost` / `hermes plugins validate` integration tests |
+| `docs/ASYNC_EDIT_MODE_PLAN.md` | `async_edit` post-delivery follow-up design, post-MVP hardening record, and future core in-place edit roadmap |
+| `tests/` | 6-file hermetic test suite (`conftest.py`, `test_verifier_and_gate.py`, `test_episodic_security.py`, `test_interfaces_and_kpi.py`, `test_async_edit.py`, `test_hermes_integration.py`) |
 
 ---
 
