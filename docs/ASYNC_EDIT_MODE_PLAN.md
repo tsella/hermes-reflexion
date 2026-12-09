@@ -2,6 +2,7 @@
 
 | Version | Change summary |
 |---|---|
+| 20261209.07 | Lock open items: persist rewrite = **post-patch turns only** (`turn_id` added going forward); memory/compression drift **accepted** (raw-row only); auto-edit **only on hard `CONTRADICTED`/`EVIDENCE_CONTRADICTION`** (soft `UNSUPPORTED_FABRICATION` never auto-edits); per-platform edit caps confirmed in spike; latency shown **raw** (`♻️ corrected in {ms}ms`). |
 | 20261209.06 | Lock decisions: **persist the correction** to the core store (new scoped rewrite API; requires storing `turn_id` on assistant rows), **decorated follow-up bubble** on non-editable surfaces, **larger async budget**, **edit all segments**, **concurrency capacity plan**, **scope edit/persist APIs**, **strip marker from store + prompt history** (display-only), **durable idempotency**. |
 | 20261209.05 | Platform edit time windows verified: **Telegram** = no documented cap for bot-edited own messages (~48h "optimal" guidance); **WhatsApp** = **15-min hard cap** (server-side). Corrections are text-only. `async_edit_max_age_ms` guards staleness; refused/expired edits fall back to a new bubble. |
 | 20261209.04 | `async_edit` is the **default** stream mode (`DEFAULT_STREAM_MODE`); config default and zero-config resolution follow. |
@@ -70,7 +71,7 @@ apply_correction(ctx, session_id, turn_id, segment_ids, corrected_text, elapsed_
 
 - `CORRECTION_MARKER = "♻️ corrected"`; `correction_show_latency` (default **true**) → `"♻️ corrected in {ms}ms"`.
 - **Display-only:** `strip_correction_marker()` (regex over both variants) is applied at (a) persistence for async_edit, (b) `get_messages` prompt-history assembly, (c) memory/compression input. The model never sees the marker; the user always does on a correction.
-- `ms`: reconcile = foreground verify+reflect; async_edit = delivery→edit-applied.
+- `ms` (shown **raw**, e.g. `♻️ corrected in 2300ms`): reconcile = foreground verify+reflect; async_edit = delivery→edit-applied.
 
 ## Per-platform edit-capability matrix (verified in core)
 
@@ -129,7 +130,8 @@ In `on_transform_llm_output` (`stream_mode=="async_edit"`): return original imme
 
 ### Task 5 — Plugin: background patch worker (bigger budget)
 `on_post_llm_call` submits a background job (`_run_verification_pipeline(force_reflection_only=False)` under `async_edit_total_budget_ms`); on `patched_text` → `apply_correction(...)`. Durable idempotency (state DB `turn_id` flag); honor `async_edit_max_age_ms`.
-**TDD:** fabricate → `edited`/`followed_up` + persisted corrected; clean → no-op; timeout → no-op; already-corrected turn (recovery) → no double; stale → skip.
+**Auto-edit gate (decision):** only act when the verdict carries a **hard** `CONTRADICTED`/`EVIDENCE_CONTRADICTION` code; a soft `UNSUPPORTED_FABRICATION` never auto-edits (reflection/lesson only, no visible change).
+**TDD:** fabricate → `edited`/`followed_up` + persisted corrected; clean → no-op; soft-only finding → no edit; timeout → no-op; already-corrected (recovery) → no double; stale → skip.
 
 ### Task 6 — Plugin: reconcile marker + strip-on-read
 On reconcile patch (`runtime.py:2070`) append marker to the **returned/delivered** text; ensure `get_messages` strip (Task 1b) keeps it out of prompt history. Idempotent.
@@ -156,14 +158,14 @@ Full pytest green; reload; live Telegram false-claim → edited + marker + persi
 Mode default; async_edit zero-foreground; edit-all-segments; followed-up on non-editable; skipped on api_server/cron; persist corrected + marker-stripped store/history; scoped id rejection; durable idempotency; staleness; concurrency saturation; reconcile marker stripped from history; live Telegram (edit) + Signal (follow-up) + a cron turn (skipped).
 
 ## Risks / tradeoffs / open questions (refreshed)
-- **`turn_id` on rows (new):** rows don't carry `turn_id` today; the persist rewrite must add it (new rows only — turns before the patch can't be corrected in store). Confirm keying in spike.
-- **Memory/compression drift:** correcting the raw row does **not** rewrite already-materialized summaries/embeddings — those keep the wrong text. Scope: raw conversation row only; note the gap.
+- **`turn_id` on rows:** rows don't carry `turn_id` today; the persist rewrite adds it (new rows only). **Accepted:** store-side correction applies to **post-patch turns only**; pre-patch turns get delivery-only correction. Confirm keying in spike.
+- **Memory/compression drift — ACCEPTED:** correcting the raw row does **not** rewrite already-materialized summaries/embeddings; scope is the raw conversation row only. Long-term memory may keep the wrong text — accepted.
 - **Persistence race:** a concurrent next-turn read during the rewrite could see old/new; update is small+atomic per row — acceptable, but serialize per session.
 - **api_server / cron:** no delivery channel → `skipped` (no user-visible correction). Accepted.
-- **False-positive corrections:** verifier could "correct" a correct message; monotonic gate mitigates but not fully. Mitigation: only patch when the gate accepts; consider a confidence floor. User accepted wrong-first UX.
+- **False-positive corrections — mitigated by decision:** auto-edit fires **only on a hard `CONTRADICTED`/`EVIDENCE_CONTRADICTION`**; soft `UNSUPPORTED_FABRICATION` never auto-edits (reflection/lesson only). Monotonic gate still applies. User accepted wrong-first UX.
 - **Per-platform caps unverified** beyond Telegram/WhatsApp: verify Discord/Slack/Matrix/Google Chat/Mattermost/Buzz edit windows in the spike.
 - **Vendored patch drift:** one `.patch`, `git apply --check` after Hermes updates; `hasattr` probe → graceful follow-up mode if absent.
 - **Cost:** default-on-every-turn + larger budget = more aux tokens/LLM calls; concurrency plan must cap spend.
 - **Follow-up re-entrancy:** the correction follow-up is posted via `ctx.post_message` (not a new turn) so it isn't re-verified — confirm it can't trigger a recursive correction.
 - **Marker strip robustness:** regex must cover `♻️ corrected`, `♻️ corrected in Nms`, and localized variants.
-- **Latency display:** still open — raw `♻️ corrected in 2300ms` vs coarse `~2s`.
+- **Latency display — DECIDED:** raw `♻️ corrected in {ms}ms` (e.g. `♻️ corrected in 2300ms`).
