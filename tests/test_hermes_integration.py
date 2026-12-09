@@ -1132,7 +1132,7 @@ def test_v012_reasoning_model_think_recovery_schema_coercion_and_diagnostic_code
                 "```json\n"
                 '{"reflection_lesson": "Match node counts strictly to kubectl output.", '
                 '"patched_response": "Service check returned 12 healthy nodes.", '
-                '"correction_note": "Service check returned 12 healthy nodes."}\n'
+                '"corrections": ["Service check returned 12 healthy nodes."]}\n'
                 "```"
             )
             toks = 2900
@@ -1525,7 +1525,7 @@ def test_v012_reasoning_model_think_recovery_schema_coercion_and_diagnostic_code
                 {
                     "reflection_lesson": "Verify exact node counts against kubectl output every turn.",
                     "patched_response": "x",  # fails GATE_LENGTH_DRIFT -> triggers iter 2
-                    "correction_note": "The node count differs from the kubectl output.",
+                    "corrections": ["The node count differs from the kubectl output."],
                 }
             )
             resp = SimpleNamespace(

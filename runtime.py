@@ -615,7 +615,7 @@ class _TurnState:
     last_outcome: str = ""
     last_reason_codes: tuple[str, ...] = ()
     last_reflector_ms: float = 0.0
-    last_correction_note: str = ""
+    last_corrections: tuple[str, ...] = ()
 
     def clear_foreground(self) -> None:
         """Scrub in-memory tool excerpts once foreground settlement finishes."""
@@ -1556,7 +1556,7 @@ class ReflexionRuntime:
             turn_state.last_outcome = patch_outcome.outcome
             turn_state.last_reason_codes = tuple(patch_outcome.reason_codes)
             turn_state.last_reflector_ms = float(sum(patch_outcome.iter_ms)) if patch_outcome.iter_ms else 0.0
-            turn_state.last_correction_note = patch_outcome.correction_note or ""
+            turn_state.last_corrections = tuple(patch_outcome.corrections or ())
 
         if patch_outcome.outcome == OUTCOME_PATCHED and patch_outcome.patched_text:
             return patch_outcome.patched_text
@@ -1681,16 +1681,18 @@ class ReflexionRuntime:
             self._register_post_delivery(turn_state, fut, delivery)
 
     def _choose_correction(self, turn_state: _TurnState, patched: str) -> str:
-        """Pick the standalone correction text: the model's ``correction_note`` (minimal fix) when
-        present; ``full`` scope or a missing note falls back to the whole patched response."""
+        """Pick the standalone correction text: the model's per-contradiction ``corrections``
+        (one line each) when present; ``full`` scope or no corrections falls back to the patch."""
         if getattr(turn_state.cached_cfg.cfg, "correction_scope", "minimal") == "full":
             return patched
-        note = (getattr(turn_state, "last_correction_note", "") or "").strip()
-        if not note:
+        corrections = tuple(getattr(turn_state, "last_corrections", ()) or ())
+        lines = [c.strip() for c in corrections if isinstance(c, str) and c.strip()]
+        if not lines:
             return patched
-        if len(note) > CORRECTION_NOTE_MAX_CHARS:
-            note = note[:CORRECTION_NOTE_MAX_CHARS].rsplit(" ", 1)[0].rstrip() + "…"
-        return note
+        body = "\n".join(lines)
+        if len(body) > CORRECTION_NOTE_MAX_CHARS:
+            body = body[:CORRECTION_NOTE_MAX_CHARS].rsplit("\n", 1)[0].rstrip() + "…"
+        return body
 
     def _correction_text(
         self, turn_state: _TurnState, corrected_text: str, *, elapsed_ms: int | None = None

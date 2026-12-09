@@ -154,14 +154,21 @@ def test_elapsed_override_used_for_marker():
 
 def test_choose_correction_prefers_note():
     ts = _make_turn_state()
-    ts.last_correction_note = "6 times 7 equals 42."
+    ts.last_corrections = ("6 times 7 equals 42.",)
     out = ReflexionRuntime._choose_correction(_Self(_FakeCtx()), ts, "a long fully rewritten answer here")
     assert out == "6 times 7 equals 42."
 
 
+def test_choose_correction_per_contradiction_lines():
+    ts = _make_turn_state()
+    ts.last_corrections = ("4 times 5 equals 20.", "6 times 7 equals 42.")
+    out = ReflexionRuntime._choose_correction(_Self(_FakeCtx()), ts, "patched")
+    assert out == "4 times 5 equals 20.\n6 times 7 equals 42."
+
+
 def test_choose_correction_caps_overlong_note():
     ts = _make_turn_state()
-    ts.last_correction_note = "word " * 200  # > 400 chars
+    ts.last_corrections = ("word " * 200,)  # > 400 chars
     out = ReflexionRuntime._choose_correction(_Self(_FakeCtx()), ts, "patched")
     assert len(out) <= 401
     assert out.endswith("…")

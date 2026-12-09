@@ -341,16 +341,17 @@ REFLECTOR_PATCH_SCHEMA: Final[dict[str, Any]] = {
                 "preserving redaction sentinels and disclosing unresolved tool failures honestly."
             ),
         },
-        "correction_note": {
-            "type": "string",
+        "corrections": {
+            "type": "array",
+            "items": {"type": "string"},
             "description": (
-                "ONE short sentence stating ONLY the corrected fact(s) that fix the specific "
-                "contradiction — no re-explanation, no restating the rest of the answer, no unrelated "
-                "content. Posted as a standalone correction message."
+                "One short sentence PER contradiction (same count/order as the verifier issues), "
+                "each stating ONLY the corrected fact that fixes that specific contradiction — no "
+                "re-explanation, no restating the rest of the answer. Each is posted as its own line."
             ),
         },
     },
-    "required": ["reflection_lesson", "patched_response", "correction_note"],
+    "required": ["reflection_lesson", "patched_response", "corrections"],
     "additionalProperties": False,
 }
 
