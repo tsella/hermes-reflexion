@@ -26,7 +26,13 @@ config_schema:
   stream_mode:
     type: str
     default: reconcile
-    description: "Execution and delivery mode: 'reconcile' (default, 0 ms streaming delay on clean turns + in-place surface reconciliation), 'hold' (strict zero-leak pre-delivery hold_stream gate), 'observe_only' (foreground verification + verbal memory without live rewrites), or 'async_audit' (0 ms foreground LLM latency, background verification + verbal memory)"
+    choices:
+      - reconcile
+      - hold
+      - observe_only
+      - async_audit
+      - async_edit
+    description: "Execution and delivery mode: 'reconcile' (default, 0 ms streaming delay on clean turns + in-place surface reconciliation), 'hold' (strict zero-leak pre-delivery hold_stream gate), 'observe_only' (foreground verification + verbal memory without live rewrites), 'async_audit' (0 ms foreground LLM latency, background verification + verbal memory), or 'async_edit' (0 ms foreground LLM latency, background verification + verbal memory + post-delivery follow-up correction on hard EVIDENCE_CONTRADICTION)"
   enable_llm_verifier:
     type: bool
     default: true
@@ -54,7 +60,7 @@ config_schema:
   total_budget_ms:
     type: int
     default: 12000
-    description: "Hard per-turn wall-clock budget in milliseconds across verification and reflection stages (clamped to 1000..20000 and below 0.5 * hook_callback_timeout when > 0)"
+    description: "Hard per-turn wall-clock budget in milliseconds across foreground verification and reflection stages (clamped to 1000..20000 and below 0.5 * hook_callback_timeout when > 0)"
   verifier_timeout_ms:
     type: int
     default: 6000
@@ -62,7 +68,11 @@ config_schema:
   reflector_timeout_ms:
     type: int
     default: 6500
-    description: "Per-call wall-clock deadline in milliseconds for the M_sr reflexion_reflector auxiliary LLM call (clamped to 500..15000)"
+    description: "Per-call wall-clock deadline in milliseconds for foreground M_sr reflexion_reflector auxiliary LLM calls (clamped to 500..15000)"
+  async_reflector_timeout_ms:
+    type: int
+    default: 10000
+    description: "Per-call wall-clock deadline in milliseconds for background async_audit and async_edit reflexion_reflector auxiliary LLM calls (clamped to 500..15000)"
   memory_window_omega:
     type: int
     default: 3
@@ -78,6 +88,9 @@ config_schema:
   cli_stream_patch_style:
     type: str
     default: replace
+    choices:
+      - replace
+      - append_note
     description: "Classic CLI interactive REPL patch style: 'replace' (default, keeps state.db pure) or 'append_note' (appends concise grounding note on interactive REPL turns)"
   kpi_log_interval_turns:
     type: int
@@ -91,3 +104,26 @@ config_schema:
     type: bool
     default: false
     description: "Evaluate delegated subagent child turns (ctx.in_delegated_child()) instead of fast-skipping them"
+  correction_show_latency:
+    type: bool
+    default: true
+    description: "Append elapsed reflector millisecond latency ('in <N>ms') to the async_edit correction marker"
+  correction_followup_template:
+    type: str
+    default: "✏️ Correction to my previous message:\n\n{body}"
+    description: "Template string containing '{body}' used to format async_edit follow-up correction messages"
+  correction_followup_delay_ms:
+    type: int
+    default: 2000
+    description: "Ordering delay in milliseconds before direct-post fallback sends an async_edit follow-up when no adapter post-delivery slot is available (clamped to 0..30000)"
+  correction_scope:
+    type: str
+    default: minimal
+    choices:
+      - minimal
+      - full
+    description: "Scope of async_edit follow-up corrections: 'minimal' (concise per-contradiction factual sentence(s) capped to 400 chars) or 'full' (entire grounded patched response)"
+  async_edit_max_age_ms:
+    type: int
+    default: 45000
+    description: "Maximum turn age in milliseconds within which an async_edit follow-up correction may be sent before being suppressed as stale (clamped to 1000..840000)"

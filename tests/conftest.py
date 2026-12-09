@@ -9,6 +9,7 @@ enabled on disk, or when ``hermes_cli.plugins._ensure_plugins_discovered()`` has
 
 from __future__ import annotations
 
+import contextlib
 import sys
 from collections.abc import Iterator
 from pathlib import Path
@@ -46,22 +47,16 @@ def teardown_plugin_manager(plugins_mod: Any, mgr: Any) -> None:
         return
     clear_submods = getattr(plugins_mod, "_clear_plugin_submodules", None)
     if callable(clear_submods):
-        try:
+        with contextlib.suppress(Exception):
             clear_submods(mgr)
-        except Exception:
-            pass
     unload_fn = getattr(mgr, "unload", None)
     if callable(unload_fn):
-        try:
+        with contextlib.suppress(Exception):
             unload_fn()
-        except Exception:
-            pass
     host_inst = getattr(mgr, "_plugin_host_instance", None)
     if host_inst is not None and callable(getattr(host_inst, "shutdown", None)):
-        try:
+        with contextlib.suppress(Exception):
             host_inst.shutdown()
-        except Exception:
-            pass
     by_home = getattr(plugins_mod, "_plugin_managers_by_home", None)
     if isinstance(by_home, dict):
         stale_keys = [k for k, v in list(by_home.items()) if v is mgr or k == getattr(mgr, "scope_key", "")]

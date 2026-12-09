@@ -16,15 +16,11 @@ and closed 8-state KPI & iteration latency telemetry onto Hermes's 8 lifecycle h
 
 from __future__ import annotations
 
-import asyncio
 import concurrent.futures
+import contextlib
 import contextvars
-import inspect
-import json
 import logging
-import math
 import os
-import re
 import secrets
 import threading
 import time
@@ -34,53 +30,31 @@ from pathlib import Path
 from typing import Any, Final
 
 try:
-    from .config import CachedProfileConfig, ProfileConfigCache, ReflexionConfig
-    from .constants import (
-        AUX_TASK_REFLECTOR,
-        AUX_TASK_VERIFIER,
-        CIRCUIT_BREAKER_COOLDOWN_SECONDS,
-        CIRCUIT_BREAKER_STRIKE_THRESHOLD,
-        CONFIG_CACHE_TTL_SECONDS,
-        CORRECTION_MARKER,
-        CORRECTION_NOTE_MAX_CHARS,
-        HARD_CONTRADICTION_CODES,
-        NON_DELIVERABLE_PLATFORMS,
-        ERR_LLM_BUDGET_EXHAUSTED,
-        ERR_LLM_CIRCUIT_OPEN,
-        ERR_LLM_DEADLINE_TIMEOUT,
-        ERR_LLM_EMPTY_OUTPUT,
-        ERR_LLM_JSON_INVALID,
-        ERR_LLM_JSON_TRUNCATED,
-        ERR_LLM_NON_OBJECT_JSON,
-        ERR_LLM_PROVIDER_ERROR,
-        ERR_LLM_SCHEMA_INVALID,
-        ERR_LLM_THINK_TRUNCATED,
-        ERR_LLM_UNAVAILABLE,
-        LOGGER_NAME,
-        MAX_INFLIGHT_LLM_WORKERS,
-        MAX_INFLIGHT_TURNS,
-        OUTCOME_CLEAN,
-        OUTCOME_PATCHED,
-        OUTCOME_SKIPPED,
-        OUTCOME_VERIFIER_ERROR,
-        OUTCOME_VERIFIER_TIMEOUT,
-        PLUGIN_VERSION,
-        PRE_VERIFY_RETRY_RESOLVED,
-        SAFE_RECONCILE_EDIT_CHARS,
-        SKIP_ABORTED_OR_EMPTY,
-        SKIP_INTERNAL_FORK,
-        SKIP_NO_GROUNDING_SURFACE,
-        SPLIT_EDIT_GUARD,
-        STREAM_MODE_RELOAD_REQUIRED,
-        TURN_STATE_TTL_SECONDS,
-        BoundedLlmResponse,
+    from . import constants as _c
+    from .async_delivery import (
+        POST_DELIVERY_WAIT_S,
+        AsyncFollowupTicket,
+        choose_correction,
+        dispatch_direct_correction,
+        format_correction_followup,
+        is_host_isolated_context,
+        post_correction_sync,
+        register_post_delivery,
+        resolve_post_delivery,
     )
+    from .config import CachedProfileConfig, ProfileConfigCache, ReflexionConfig, _as_bool
     from .episodic_memory import EpisodicMemoryStore
     from .evidence import (
         EvidenceLedger,
         PromptConstraints,
         bridge_redact,
         normalize_user_message,
+    )
+    from .llm_parse import (
+        _extract_llm_total_tokens,
+        _normalize_structured_payload,
+        _recover_or_classify_structured_output,
+        call_with_supported_kwargs,
     )
     from .reflector import build_pre_verify_nudge, run_reflector_and_gate
     from .telemetry import TelemetryManager, TurnSettlement, hash_turn_ref
@@ -92,50 +66,23 @@ try:
         strip_reflexion_echo_tags,
     )
 except ImportError:
+    import constants as _c  # type: ignore[no-redef]
+    from async_delivery import (  # type: ignore[no-redef]
+        POST_DELIVERY_WAIT_S,
+        AsyncFollowupTicket,
+        choose_correction,
+        dispatch_direct_correction,
+        format_correction_followup,
+        is_host_isolated_context,
+        post_correction_sync,
+        register_post_delivery,
+        resolve_post_delivery,
+    )
     from config import (  # type: ignore[no-redef]
         CachedProfileConfig,
         ProfileConfigCache,
         ReflexionConfig,
-    )
-    from constants import (  # type: ignore[no-redef]
-        AUX_TASK_REFLECTOR,
-        AUX_TASK_VERIFIER,
-        CIRCUIT_BREAKER_COOLDOWN_SECONDS,
-        CIRCUIT_BREAKER_STRIKE_THRESHOLD,
-        CONFIG_CACHE_TTL_SECONDS,
-        CORRECTION_MARKER,
-        CORRECTION_NOTE_MAX_CHARS,
-        HARD_CONTRADICTION_CODES,
-        NON_DELIVERABLE_PLATFORMS,
-        ERR_LLM_BUDGET_EXHAUSTED,
-        ERR_LLM_CIRCUIT_OPEN,
-        ERR_LLM_DEADLINE_TIMEOUT,
-        ERR_LLM_EMPTY_OUTPUT,
-        ERR_LLM_JSON_INVALID,
-        ERR_LLM_JSON_TRUNCATED,
-        ERR_LLM_NON_OBJECT_JSON,
-        ERR_LLM_PROVIDER_ERROR,
-        ERR_LLM_SCHEMA_INVALID,
-        ERR_LLM_THINK_TRUNCATED,
-        ERR_LLM_UNAVAILABLE,
-        LOGGER_NAME,
-        MAX_INFLIGHT_LLM_WORKERS,
-        MAX_INFLIGHT_TURNS,
-        OUTCOME_CLEAN,
-        OUTCOME_PATCHED,
-        OUTCOME_SKIPPED,
-        OUTCOME_VERIFIER_ERROR,
-        OUTCOME_VERIFIER_TIMEOUT,
-        PLUGIN_VERSION,
-        PRE_VERIFY_RETRY_RESOLVED,
-        SAFE_RECONCILE_EDIT_CHARS,
-        SKIP_ABORTED_OR_EMPTY,
-        SKIP_INTERNAL_FORK,
-        SKIP_NO_GROUNDING_SURFACE,
-        SPLIT_EDIT_GUARD,
-        STREAM_MODE_RELOAD_REQUIRED,
-        TURN_STATE_TTL_SECONDS,
-        BoundedLlmResponse,
+        _as_bool,
     )
     from episodic_memory import EpisodicMemoryStore  # type: ignore[no-redef]
     from evidence import (  # type: ignore[no-redef]
@@ -143,6 +90,12 @@ except ImportError:
         PromptConstraints,
         bridge_redact,
         normalize_user_message,
+    )
+    from llm_parse import (  # type: ignore[no-redef]
+        _extract_llm_total_tokens,
+        _normalize_structured_payload,
+        _recover_or_classify_structured_output,
+        call_with_supported_kwargs,
     )
     from reflector import (  # type: ignore[no-redef]
         build_pre_verify_nudge,
@@ -167,411 +120,31 @@ try:
 except Exception:  # pragma: no cover - standalone execution outside Hermes environment
     _gw_get_session_env = None  # type: ignore[assignment]
 
-__all__ = ["ReflexionRuntime", "call_with_supported_kwargs"]
+__all__ = [
+    "POST_DELIVERY_WAIT_S",
+    "ReflexionRuntime",
+    "_recover_or_classify_structured_output",
+    "call_with_supported_kwargs",
+]
+
+# Re-exposed at module level so trust-gate integration tests can override task keys cleanly.
+AUX_TASK_VERIFIER: str = _c.AUX_TASK_VERIFIER
+AUX_TASK_REFLECTOR: str = _c.AUX_TASK_REFLECTOR
 
 # Tokenized runtime operational limits & static telemetry codes
 ASYNC_AUDIT_MAX_WORKERS: Final[int] = 2
 ASYNC_AUDIT_MAX_PENDING: Final[int] = 32
-ASYNC_AUDIT_FINALIZE_CAP_MS: Final[int] = 5000
+ASYNC_FINALIZE_MIN_WAIT_S: Final[float] = 5.0
 MAX_CACHED_TELEMETRY_SCOPES: Final[int] = 64
-MAX_JSON_SCAN_OFFSETS: Final[int] = 32
 MIN_DIRECT_WAIT_TIMEOUT_S: Final[float] = 0.05
-POST_DELIVERY_WAIT_S: Final[float] = 15.0
 CIRCUIT_OPEN_CODE: Final[str] = "LLM_TIMEOUT_CIRCUIT_OPEN"
 SKIP_ASYNC_QUEUE_SATURATED: Final[str] = "SKIP_ASYNC_QUEUE_SATURATED"
 SINGLE_QUERY_ENV_VAR: Final[str] = "HERMES_SINGLE_QUERY_SESSION"
 EPISODIC_MEMORY_FILENAME: Final[str] = "episodic_memory.json"
-_FALSY_STRINGS: Final[frozenset[str]] = frozenset({"0", "false", "no", "off"})
-_UNAVAILABLE_EXC_NAMES: Final[frozenset[str]] = frozenset({
-    "PluginLlmTrustError",
-    "AuxiliaryClientUnavailable",
-    "PluginHostUnavailable",
-    "PluginHostUnsupported",
-})
-_UNEXPECTED_KWARG_RE: Final[re.Pattern[str]] = re.compile(
-    r"unexpected keyword argument\s+['\"`]([A-Za-z_][A-Za-z0-9_]*)['\"`]"
-)
-_JSON_FENCE_RE: Final[re.Pattern[str]] = re.compile(
-    r"```(?:json)?\s*(.*?)```",
-    re.DOTALL | re.IGNORECASE,
-)
-_THINK_OPEN_AT_POS_RE: Final[re.Pattern[str]] = re.compile(
-    r"<(think(?:ing)?)(?=$|[\s>/])[^>]*>?",
-    re.IGNORECASE,
-)
-_THINK_CLOSE_TAG_RE_BY_NAME: Final[dict[str, re.Pattern[str]]] = {
-    "think": re.compile(r"</think\s*>", re.IGNORECASE),
-    "thinking": re.compile(r"</thinking\s*>", re.IGNORECASE),
-}
-
-
-def call_with_supported_kwargs(
-    target_fn: Callable[..., Any],
-    invoke_fn: Callable[..., Any],
-    *,
-    optional_kwargs: Mapping[str, Any] | None = None,
-) -> tuple[Any, frozenset[str]]:
-    """Invoke ``invoke_fn(**accepted_optional_kwargs)`` across Hermes ``PluginContext`` versions.
-
-    Negotiates optional newer keyword arguments in two stages:
-      1. ``inspect.signature(target_fn)`` pre-filtering when ``target_fn`` exposes an explicit
-         parameter list without ``**kwargs`` (zero exception overhead on in-process ``PluginContext``).
-      2. Iterative ``(TypeError, RuntimeError)`` retry stripping rejected optional keyword arguments
-         when ``target_fn`` is a ``(*args, **kwargs)`` proxy (such as ``RemotePluginContext``'s
-         ``functools.partial`` bridge raising ``TypeError`` or ``PluginHostError``) or an opaque
-         callable. Unrelated ``TypeError``/``RuntimeError`` exceptions inside the callee propagate.
-    """
-    opt = dict(optional_kwargs) if optional_kwargs else {}
-    if not opt:
-        return invoke_fn(), frozenset()
-
-    try:
-        params = inspect.signature(target_fn).parameters
-    except (TypeError, ValueError):
-        active_opt = dict(opt)
-    else:
-        if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
-            active_opt = dict(opt)
-        else:
-            accepted_names = {
-                name
-                for name, param in params.items()
-                if param.kind
-                in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
-            }
-            active_opt = {k: v for k, v in opt.items() if k in accepted_names}
-
-    max_retries = len(active_opt)
-    for _ in range(max_retries + 1):
-        try:
-            return invoke_fn(**active_opt), frozenset(active_opt)
-        except (TypeError, RuntimeError) as exc:
-            if not active_opt:
-                raise
-            msg = str(exc)
-            if "unexpected keyword argument" not in msg:
-                raise
-            match = _UNEXPECTED_KWARG_RE.search(msg)
-            if match is not None:
-                bad_key = match.group(1)
-                if bad_key not in active_opt:
-                    raise
-                active_opt.pop(bad_key, None)
-                continue
-            mentioned = [k for k in active_opt if k in msg]
-            if mentioned:
-                for k in mentioned:
-                    active_opt.pop(k, None)
-            else:
-                active_opt.pop(next(reversed(active_opt)), None)
-
-    return invoke_fn(), frozenset()
 
 
 def _scope_key(data_dir: Path) -> str:
     return str(Path(data_dir).resolve(strict=False))
-
-
-def _safe_nonneg_int(value: Any) -> int:
-    if isinstance(value, bool) or value is None:
-        return 0
-    try:
-        return max(0, int(value))
-    except (TypeError, ValueError, OverflowError):
-        return 0
-
-
-def _is_llm_timeout_exception(exc: BaseException) -> bool:
-    if isinstance(exc, TimeoutError):
-        return True
-    if "timeout" in type(exc).__name__.lower():
-        return True
-    return "timeout" in str(getattr(exc, "type_name", "")).lower()
-
-
-def _is_llm_unavailable_exception(exc: BaseException) -> bool:
-    exc_name = type(exc).__name__
-    if exc_name in _UNAVAILABLE_EXC_NAMES:
-        return True
-    remote_type = str(getattr(exc, "type_name", "") or "").strip()
-    if remote_type in _UNAVAILABLE_EXC_NAMES:
-        return True
-    return isinstance(exc, PermissionError) and str(exc).startswith("PluginLlmTrustError:")
-
-
-def _extract_llm_total_tokens(result: Any) -> int:
-    usage = result.get("usage") if isinstance(result, Mapping) else getattr(result, "usage", None)
-    if isinstance(usage, Mapping):
-        total = _safe_nonneg_int(usage.get("total_tokens"))
-        if total > 0:
-            return total
-        return _safe_nonneg_int(usage.get("input_tokens")) + _safe_nonneg_int(usage.get("output_tokens"))
-    if usage is not None:
-        total = _safe_nonneg_int(getattr(usage, "total_tokens", 0))
-        if total > 0:
-            return total
-        return _safe_nonneg_int(getattr(usage, "input_tokens", 0)) + _safe_nonneg_int(
-            getattr(usage, "output_tokens", 0)
-        )
-    if isinstance(result, Mapping):
-        return _safe_nonneg_int(result.get("total_tokens"))
-    return _safe_nonneg_int(getattr(result, "total_tokens", 0))
-
-
-def _normalize_structured_payload(payload: Any, schema_name: str) -> dict[str, Any] | None:
-    """Validate and normalize a candidate structured dict against ``schema_name`` semantics."""
-    if not isinstance(payload, Mapping):
-        return None
-    d = dict(payload)
-
-    if schema_name == "reflexion.verifier":
-        if "flagged" not in d:
-            return None
-        raw_flagged = d.get("flagged")
-        if isinstance(raw_flagged, bool):
-            flagged = raw_flagged
-        elif isinstance(raw_flagged, str):
-            tok = raw_flagged.strip().lower()
-            if tok == "true":
-                flagged = True
-            elif tok == "false":
-                flagged = False
-            else:
-                return None
-        else:
-            return None
-
-        raw_issues = d.get("issues")
-        if raw_issues is None:
-            issues_list: list[dict[str, Any]] = []
-        elif isinstance(raw_issues, list):
-            issues_list = []
-            for item in raw_issues:
-                if not isinstance(item, Mapping):
-                    return None
-                if item.get("code") is not None and not isinstance(item.get("code"), str):
-                    return None
-                if item.get("evidence_ref") is not None and not isinstance(item.get("evidence_ref"), str):
-                    return None
-                if item.get("fix_directive") is not None and not isinstance(item.get("fix_directive"), str):
-                    return None
-                raw_conf = item.get("confidence")
-                if raw_conf is not None:
-                    if isinstance(raw_conf, bool) or not isinstance(raw_conf, (int, float, str)):
-                        return None
-                    try:
-                        conf_val = float(raw_conf)
-                    except (TypeError, ValueError):
-                        return None
-                    if not math.isfinite(conf_val):
-                        return None
-                issues_list.append(dict(item))
-        else:
-            return None
-
-        for legacy_key in ("claims", "violations", "findings"):
-            legacy_entries = d.get(legacy_key)
-            if legacy_entries is not None:
-                if not isinstance(legacy_entries, list):
-                    return None
-                for entry in legacy_entries:
-                    if not isinstance(entry, Mapping):
-                        return None
-                    if entry.get("code") is not None and not isinstance(entry.get("code"), str):
-                        return None
-                    if entry.get("verdict") is not None and not isinstance(entry.get("verdict"), str):
-                        return None
-
-        d["flagged"] = flagged
-        d["issues"] = issues_list
-        return d
-
-    if schema_name == "reflexion.reflect_patch":
-        raw_patch = d.get("patched_response")
-        if not isinstance(raw_patch, str):
-            return None
-        raw_lesson = d.get("reflection_lesson")
-        if raw_lesson is None:
-            d["reflection_lesson"] = ""
-        elif isinstance(raw_lesson, str):
-            d["reflection_lesson"] = raw_lesson
-        else:
-            return None
-        return d
-
-    if schema_name == "reflexion.reflect_only":
-        raw_lesson = d.get("reflection_lesson")
-        if not isinstance(raw_lesson, str) or not raw_lesson.strip():
-            return None
-        return d
-
-    return d
-
-
-def _strip_think_outside_json_strings(raw_text: str) -> tuple[str, bool]:
-    """Strip closed ``<think>...</think>`` blocks outside JSON strings and stop at unclosed ``<think``.
-
-    Preserves literal ``<think`` / ``</think>`` substrings inside RFC 8259 double-quoted JSON
-    string values while guaranteeing scratchpad text inside an unclosed ``<think>`` block is
-    discarded and flagged via ``has_unclosed_think = True``.
-    """
-    out: list[str] = []
-    n = len(raw_text)
-    i = 0
-    container_depth = 0
-    in_json_string = False
-    has_unclosed_think = False
-
-    while i < n:
-        ch = raw_text[i]
-        if in_json_string:
-            out.append(ch)
-            if ch == "\\" and i + 1 < n:
-                out.append(raw_text[i + 1])
-                i += 2
-                continue
-            if ch == '"' or ch in ("\n", "\r"):
-                in_json_string = False
-            i += 1
-            continue
-
-        if ch == "<":
-            open_match = _THINK_OPEN_AT_POS_RE.match(raw_text, i)
-            if open_match is not None:
-                open_tok = open_match.group(0)
-                if open_tok.endswith("/>"):
-                    i = open_match.end()
-                    continue
-                if not open_tok.endswith(">"):
-                    has_unclosed_think = True
-                    break
-                tag_key = open_match.group(1).lower()
-                close_match = _THINK_CLOSE_TAG_RE_BY_NAME[tag_key].search(raw_text, open_match.end())
-                if close_match is None:
-                    has_unclosed_think = True
-                    break
-                if out and not out[-1].isspace():
-                    out.append("\n")
-                i = close_match.end()
-                continue
-
-        if ch in ("{", "["):
-            container_depth += 1
-        elif ch in ("}", "]") and container_depth > 0:
-            container_depth -= 1
-        elif ch == '"' and container_depth > 0:
-            in_json_string = True
-
-        out.append(ch)
-        i += 1
-
-    return "".join(out), has_unclosed_think
-
-
-def _recover_or_classify_structured_output(
-    raw_result: Any,
-    *,
-    schema_name: str,
-) -> tuple[dict[str, Any] | None, str, str | None]:
-    """Recover ``<think>``-wrapped or fenced JSON for ``schema_name``, or return a closed error code."""
-    if raw_result is None:
-        return None, "", ERR_LLM_EMPTY_OUTPUT
-
-    if isinstance(raw_result, Mapping):
-        if "parsed" not in raw_result and "text" not in raw_result:
-            norm = _normalize_structured_payload(raw_result, schema_name)
-            if norm is not None:
-                return norm, "", None
-            return None, "", ERR_LLM_NON_OBJECT_JSON
-        raw_text = str(raw_result.get("text") or "")
-        pre_parsed = raw_result.get("parsed")
-    else:
-        raw_text = str(getattr(raw_result, "text", "") or "")
-        pre_parsed = getattr(raw_result, "parsed", None)
-
-    if not raw_text.strip():
-        if pre_parsed is not None:
-            norm = _normalize_structured_payload(pre_parsed, schema_name)
-            if norm is not None:
-                return norm, raw_text, None
-            return None, raw_text, ERR_LLM_NON_OBJECT_JSON
-        return None, raw_text, ERR_LLM_EMPTY_OUTPUT
-
-    scan_target, has_unclosed_think = _strip_think_outside_json_strings(raw_text)
-    had_outer_think = has_unclosed_think or (scan_target != raw_text)
-    if pre_parsed is not None and not had_outer_think:
-        norm = _normalize_structured_payload(pre_parsed, schema_name)
-        if norm is not None:
-            return norm, raw_text, None
-
-    scan_stripped = scan_target.strip()
-    if not scan_stripped:
-        return (
-            None,
-            raw_text,
-            ERR_LLM_THINK_TRUNCATED if has_unclosed_think else ERR_LLM_EMPTY_OUTPUT,
-        )
-
-    saw_valid_json = (pre_parsed is not None) and not had_outer_think
-
-    # (a) Direct JSON parse of cleaned reply
-    try:
-        loaded = json.loads(scan_stripped)
-    except ValueError:
-        pass
-    else:
-        saw_valid_json = True
-        norm = _normalize_structured_payload(loaded, schema_name)
-        if norm is not None:
-            return norm, raw_text, None
-        if not has_unclosed_think:
-            return None, raw_text, ERR_LLM_NON_OBJECT_JSON
-
-    # (b) Fenced ```json ... ``` blocks in reverse order (preferring final conclusion block)
-    for block in reversed(_JSON_FENCE_RE.findall(scan_target)):
-        candidate = block.strip()
-        if not candidate:
-            continue
-        try:
-            loaded = json.loads(candidate)
-        except ValueError:
-            continue
-        saw_valid_json = True
-        norm = _normalize_structured_payload(loaded, schema_name)
-        if norm is not None:
-            return norm, raw_text, None
-
-    # (c) Balanced JSONDecoder.raw_decode across up to 32 '{' offsets (preferring schema_name match)
-    decoder = json.JSONDecoder()
-    search_pos = 0
-    scanned = 0
-    while scanned < MAX_JSON_SCAN_OFFSETS:
-        brace_idx = scan_target.find("{", search_pos)
-        if brace_idx == -1:
-            break
-        search_pos = brace_idx + 1
-        scanned += 1
-        try:
-            loaded, _end = decoder.raw_decode(scan_target, brace_idx)
-        except ValueError:
-            continue
-        saw_valid_json = True
-        norm = _normalize_structured_payload(loaded, schema_name)
-        if norm is not None:
-            return norm, raw_text, None
-
-    if has_unclosed_think:
-        return None, raw_text, ERR_LLM_THINK_TRUNCATED
-    if saw_valid_json:
-        return None, raw_text, ERR_LLM_NON_OBJECT_JSON
-    if "{" in scan_target:
-        return None, raw_text, ERR_LLM_JSON_TRUNCATED
-    return None, raw_text, ERR_LLM_JSON_INVALID
-
-
-def _extract_llm_parsed_and_text(result: Any) -> tuple[dict[str, Any] | None, str]:
-    parsed, raw_text, _ = _recover_or_classify_structured_output(result, schema_name="")
-    return parsed, raw_text
 
 
 @dataclass
@@ -602,9 +175,6 @@ class _TurnState:
     created_mono: float = field(default_factory=time.monotonic)
     ledger: EvidenceLedger = field(default_factory=EvidenceLedger)
     lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
-    api_calls: int = 0
-    input_tokens: int = 0
-    output_tokens: int = 0
     pre_verify_nudged: bool = False
     iter_ms: list[float] = field(default_factory=list)
     plugin_overhead_ms: float = 0.0
@@ -612,10 +182,14 @@ class _TurnState:
     settled: bool = False
     kpi_committed: bool = False
     async_dispatched: bool = False
-    last_outcome: str = ""
     last_reason_codes: tuple[str, ...] = ()
     last_reflector_ms: float = 0.0
     last_corrections: tuple[str, ...] = ()
+
+    def needs_settlement(self) -> bool:
+        """Return True when neither foreground settlement nor async dispatch has claimed this turn."""
+        with self.lock:
+            return not self.kpi_committed and not self.async_dispatched
 
     def clear_foreground(self) -> None:
         """Scrub in-memory tool excerpts once foreground settlement finishes."""
@@ -638,7 +212,7 @@ class ReflexionRuntime:
         self.ctx = ctx
         self.registered_hold_stream: bool = bool(registered_hold_stream)
         self._aux_tasks_registered: bool = bool(aux_tasks_registered)
-        self._cfg_cache = ProfileConfigCache(ttl_seconds=CONFIG_CACHE_TTL_SECONDS)
+        self._cfg_cache = ProfileConfigCache(ttl_seconds=_c.CONFIG_CACHE_TTL_SECONDS)
         self._turn_ref_salt: str = secrets.token_hex(16)
 
         # Leaf lock guarding _turns and _session_to_turn ONLY (never held across path_lock/ctx/LLM).
@@ -651,20 +225,25 @@ class ReflexionRuntime:
         self._telemetry_by_scope: dict[str, TelemetryManager] = {}
 
         # Bounded wall-clock LLM worker semaphore & per-profile circuit breaker (P0-1).
-        self._inflight_llm_sem = threading.BoundedSemaphore(MAX_INFLIGHT_LLM_WORKERS)
+        self._inflight_llm_sem = threading.BoundedSemaphore(_c.MAX_INFLIGHT_LLM_WORKERS)
         self._circuit_lock = threading.Lock()
         self._circuits: dict[str, _CircuitState] = {}
 
-        # Bounded async_audit worker pool (max_workers=2, pending cap <= 32, P1-3).
+        # Bounded async_audit / async_edit worker pool & deferred follow-up tickets (P1-3).
         self._async_lock = threading.Lock()
         self._async_executor: concurrent.futures.ThreadPoolExecutor | None = None
         self._async_futures: set[concurrent.futures.Future[Any]] = set()
+        self._pending_tickets: dict[AsyncFollowupTicket, None] = {}
         self._async_pending_count: int = 0
         self._closed: bool = False
 
     # ------------------------------------------------------------------
     # Profile-Safe Context & Config Helpers
     # ------------------------------------------------------------------
+
+    def _is_closed(self) -> bool:
+        with self._async_lock:
+            return self._closed
 
     def _data_dir(self) -> Path:
         """Resolve ``Path(self.ctx.state.data_dir)`` dynamically per call (str-safe under host mode)."""
@@ -684,9 +263,9 @@ class ReflexionRuntime:
 
     def emit_startup_log(self, cfg: ReflexionConfig) -> None:
         """Emit the single low-volume ``INFO`` startup milestone without touching disk."""
-        logging.getLogger(LOGGER_NAME).info(
+        logging.getLogger(_c.LOGGER_NAME).info(
             "event=plugin_startup version=%s stream_mode=%s hold_stream=%s",
-            PLUGIN_VERSION,
+            _c.PLUGIN_VERSION,
             cfg.stream_mode,
             "true" if self.registered_hold_stream else "false",
         )
@@ -727,7 +306,7 @@ class ReflexionRuntime:
             self._telemetry(data_dir).log_warning_once(
                 key=f"stream_mode_drift:{cfg.stream_mode}:{self.registered_hold_stream}",
                 event="config_drift",
-                code=STREAM_MODE_RELOAD_REQUIRED,
+                code=_c.STREAM_MODE_RELOAD_REQUIRED,
                 configured_mode=cfg.stream_mode,
                 registered_hold=self.registered_hold_stream,
             )
@@ -737,7 +316,7 @@ class ReflexionRuntime:
         if self.registered_hold_stream:
             return None
         plat = (platform or "").strip().lower()
-        cap = SAFE_RECONCILE_EDIT_CHARS.get(plat)
+        cap = _c.SAFE_RECONCILE_EDIT_CHARS.get(plat)
         if cap is None:
             return None
         if not cached_cfg.is_streaming(plat):
@@ -757,22 +336,18 @@ class ReflexionRuntime:
         if os.environ.get(SINGLE_QUERY_ENV_VAR, "").strip() == "1":
             return False
         if _gw_get_session_env is not None:
-            try:
+            with contextlib.suppress(Exception):
                 if str(_gw_get_session_env(SINGLE_QUERY_ENV_VAR, "") or "").strip() == "1":
                     return False
-            except Exception:
-                pass
         display_cfg = cached_cfg.raw_host_cfg.get("display")
-        if isinstance(display_cfg, Mapping) and "streaming" in display_cfg:
-            raw_stream = display_cfg.get("streaming")
-            if raw_stream is False:
-                return False
-            if isinstance(raw_stream, str) and raw_stream.strip().lower() in _FALSY_STRINGS:
-                return False
-        return True
+        return not (
+            isinstance(display_cfg, Mapping)
+            and "streaming" in display_cfg
+            and not _as_bool(display_cfg.get("streaming"), True)
+        )
 
     # ------------------------------------------------------------------
-    # Turn Registry & Idempotent KPI Settlement (Leaf Lock Only)
+    # Turn Registry & Idempotent KPI Settlement (Leaf Locks Only)
     # ------------------------------------------------------------------
 
     @staticmethod
@@ -810,53 +385,52 @@ class ReflexionRuntime:
         reserve_slots: int = 0,
     ) -> list[_TurnState]:
         """Evict TTL-expired and LRU-overflow turns (caller MUST hold ``_turns_lock``)."""
-        evicted_unsettled: list[_TurnState] = []
-        cutoff = now_mono - TURN_STATE_TTL_SECONDS
+        dropped: list[_TurnState] = []
+        cutoff = now_mono - _c.TURN_STATE_TTL_SECONDS
 
         expired_keys = [k for k, st in self._turns.items() if st.created_mono < cutoff]
         for key in expired_keys:
             st = self._drop_turn_unlocked(key)
-            if st is not None and not st.kpi_committed and not st.async_dispatched:
-                evicted_unsettled.append(st)
+            if st is not None:
+                dropped.append(st)
 
-        max_allowed = max(1, MAX_INFLIGHT_TURNS - max(0, reserve_slots))
+        max_allowed = max(1, _c.MAX_INFLIGHT_TURNS - max(0, reserve_slots))
         if len(self._turns) > max_allowed:
             overflow = len(self._turns) - max_allowed
-            # Prefer evicting already-settled turns first, then oldest created_mono.
             ordered = sorted(
                 self._turns.items(),
                 key=lambda kv: (0 if kv[1].kpi_committed else 1, kv[1].created_mono),
             )
             for key, _ in ordered[:overflow]:
                 st = self._drop_turn_unlocked(key)
-                if st is not None and not st.kpi_committed and not st.async_dispatched:
-                    evicted_unsettled.append(st)
+                if st is not None:
+                    dropped.append(st)
 
-        return evicted_unsettled
+        return dropped
 
     def _register_turn(self, state: _TurnState) -> list[_TurnState]:
         """Insert ``state`` into registry and return any prior unsettled turns to settle."""
         now_mono = time.monotonic()
-        unsettled_to_close: list[_TurnState] = []
+        dropped: list[_TurnState] = []
         with self._turns_lock:
             if state.session_id:
                 prev_key = self._session_to_turn.pop((state.scope_key, state.session_id), None)
                 if prev_key is not None:
                     prev = self._drop_turn_unlocked(prev_key)
-                    if prev is not None and not prev.kpi_committed and not prev.async_dispatched:
-                        unsettled_to_close.append(prev)
+                    if prev is not None:
+                        dropped.append(prev)
 
             existing = self._drop_turn_unlocked(state.turn_key)
-            if existing is not None and not existing.kpi_committed and not existing.async_dispatched:
-                unsettled_to_close.append(existing)
+            if existing is not None:
+                dropped.append(existing)
 
-            unsettled_to_close.extend(self._evict_expired_and_cap_unlocked(now_mono, reserve_slots=1))
+            dropped.extend(self._evict_expired_and_cap_unlocked(now_mono, reserve_slots=1))
 
             self._turns[state.turn_key] = state
-            # Secondary index ONLY when bool(session_id.strip()) (P2-2).
             if state.session_id:
                 self._session_to_turn[(state.scope_key, state.session_id)] = state.turn_key
-        return unsettled_to_close
+
+        return [st for st in dropped if st.needs_settlement()]
 
     def _lookup_turn(
         self,
@@ -878,11 +452,14 @@ class ReflexionRuntime:
                 mapped_key = self._session_to_turn.get((scope, clean_sess))
                 if mapped_key is not None:
                     found = self._turns.get(mapped_key)
+                    if found is not None and (
+                        not clean_turn or not found.turn_id or found.turn_id == clean_turn
+                    ):
+                        return found
+                if not clean_turn:
+                    found = self._turns.get((scope, f"sess:{clean_sess}"))
                     if found is not None:
                         return found
-                found = self._turns.get((scope, f"sess:{clean_sess}"))
-                if found is not None:
-                    return found
             if clean_task:
                 return self._turns.get((scope, f"task:{clean_task}"))
             if not clean_turn and not clean_sess and not clean_task:
@@ -916,7 +493,6 @@ class ReflexionRuntime:
             if clean_sess:
                 mapped_key = self._session_to_turn.get((scope, clean_sess))
                 if mapped_key is not None and mapped_key in self._turns:
-                    # Guard against popping a newer turn when caller supplied a stale non-matching turn_id.
                     candidate = self._turns[mapped_key]
                     if not clean_turn or not candidate.turn_id or candidate.turn_id == clean_turn:
                         return self._drop_turn_unlocked(mapped_key)
@@ -993,8 +569,8 @@ class ReflexionRuntime:
                 ev_count = stale.ledger.tool_call_count
             self._settle_turn(
                 stale,
-                outcome=OUTCOME_SKIPPED,
-                reason_codes=(SKIP_ABORTED_OR_EMPTY,),
+                outcome=_c.OUTCOME_SKIPPED,
+                reason_codes=(_c.SKIP_ABORTED_OR_EMPTY,),
                 total_ms=overhead_ms,
                 evidence_items=ev_count,
             )
@@ -1036,17 +612,17 @@ class ReflexionRuntime:
                 state.consecutive_timeouts += 1
                 strikes = state.consecutive_timeouts
                 now = time.monotonic()
-                if strikes >= CIRCUIT_BREAKER_STRIKE_THRESHOLD:
+                if strikes >= _c.CIRCUIT_BREAKER_STRIKE_THRESHOLD:
                     if state.open_until_mono <= now:
                         tripped_now = True
-                    state.open_until_mono = now + CIRCUIT_BREAKER_COOLDOWN_SECONDS
+                    state.open_until_mono = now + _c.CIRCUIT_BREAKER_COOLDOWN_SECONDS
 
         if tripped_now:
-            logging.getLogger(LOGGER_NAME).warning(
+            logging.getLogger(_c.LOGGER_NAME).warning(
                 "event=circuit_trip code=%s strikes=%d cooldown_s=%.1f",
                 CIRCUIT_OPEN_CODE,
                 strikes,
-                CIRCUIT_BREAKER_COOLDOWN_SECONDS,
+                _c.CIRCUIT_BREAKER_COOLDOWN_SECONDS,
             )
 
     def _call_llm_bounded(
@@ -1061,44 +637,44 @@ class ReflexionRuntime:
         stage_budget_ms: int,
         max_tokens: int,
         data_dir: Path | None = None,
-    ) -> BoundedLlmResponse:
+    ) -> _c.BoundedLlmResponse:
         """Execute ``ctx.llm.complete_structured`` under a hard plugin-owned wall-clock deadline."""
         resolved_dir = data_dir if data_dir is not None else self._data_dir()
         scope = _scope_key(resolved_dir)
 
         if stage_budget_ms <= 0:
-            return BoundedLlmResponse(
+            return _c.BoundedLlmResponse(
                 ok=False,
                 parsed=None,
                 timed_out=True,
                 error_type="StageBudgetExhausted",
                 duration_ms=0.0,
                 total_tokens=0,
-                error_code=ERR_LLM_BUDGET_EXHAUSTED,
+                error_code=_c.ERR_LLM_BUDGET_EXHAUSTED,
             )
 
         if self._is_circuit_open(scope):
-            return BoundedLlmResponse(
+            return _c.BoundedLlmResponse(
                 ok=False,
                 parsed=None,
                 timed_out=True,
                 error_type="CircuitBreakerOpen",
                 duration_ms=0.0,
                 total_tokens=0,
-                error_code=ERR_LLM_CIRCUIT_OPEN,
+                error_code=_c.ERR_LLM_CIRCUIT_OPEN,
             )
 
         llm_facade = getattr(self.ctx, "llm", None)
         complete_fn = getattr(llm_facade, "complete_structured", None) if llm_facade is not None else None
         if not callable(complete_fn):
-            return BoundedLlmResponse(
+            return _c.BoundedLlmResponse(
                 ok=False,
                 parsed=None,
                 timed_out=False,
                 error_type="LlmUnavailable",
                 duration_ms=0.0,
                 total_tokens=0,
-                error_code=ERR_LLM_UNAVAILABLE,
+                error_code=_c.ERR_LLM_UNAVAILABLE,
             )
 
         aux_task = AUX_TASK_VERIFIER if task_slot == "verifier" else AUX_TASK_REFLECTOR
@@ -1106,14 +682,14 @@ class ReflexionRuntime:
 
         if not self._inflight_llm_sem.acquire(blocking=False):
             self._record_circuit_outcome(scope=scope, timed_out=True)
-            return BoundedLlmResponse(
+            return _c.BoundedLlmResponse(
                 ok=False,
                 parsed=None,
                 timed_out=True,
                 error_type="MaxInflightWorkersExceeded",
                 duration_ms=0.0,
                 total_tokens=0,
-                error_code=ERR_LLM_CIRCUIT_OPEN,
+                error_code=_c.ERR_LLM_CIRCUIT_OPEN,
             )
 
         done_event = threading.Event()
@@ -1160,14 +736,14 @@ class ReflexionRuntime:
         except BaseException as exc:
             self._inflight_llm_sem.release()
             elapsed_ms = round((time.perf_counter_ns() - t0_ns) / 1_000_000.0, 3)
-            return BoundedLlmResponse(
+            return _c.BoundedLlmResponse(
                 ok=False,
                 parsed=None,
                 timed_out=False,
                 error_type=type(exc).__name__,
                 duration_ms=elapsed_ms,
                 total_tokens=0,
-                error_code=ERR_LLM_PROVIDER_ERROR,
+                error_code=_c.ERR_LLM_PROVIDER_ERROR,
             )
 
         completed = done_event.wait(timeout=stage_timeout_s)
@@ -1175,14 +751,14 @@ class ReflexionRuntime:
 
         if not completed or not done_event.is_set():
             self._record_circuit_outcome(scope=scope, timed_out=True)
-            return BoundedLlmResponse(
+            return _c.BoundedLlmResponse(
                 ok=False,
                 parsed=None,
                 timed_out=True,
                 error_type="WallClockTimeoutError",
                 duration_ms=elapsed_ms,
                 total_tokens=0,
-                error_code=ERR_LLM_DEADLINE_TIMEOUT,
+                error_code=_c.ERR_LLM_DEADLINE_TIMEOUT,
             )
 
         exc = outcome_box.get("exc")
@@ -1199,7 +775,7 @@ class ReflexionRuntime:
                     normalized = _normalize_structured_payload(dict(cause_instance), schema_name)
                     if normalized is not None:
                         self._record_circuit_outcome(scope=scope, timed_out=False)
-                        return BoundedLlmResponse(
+                        return _c.BoundedLlmResponse(
                             ok=True,
                             parsed=normalized,
                             raw_text="",
@@ -1210,33 +786,19 @@ class ReflexionRuntime:
                             error_code=None,
                         )
                 self._record_circuit_outcome(scope=scope, timed_out=False)
-                return BoundedLlmResponse(
+                return _c.BoundedLlmResponse(
                     ok=False,
                     parsed=None,
                     timed_out=False,
                     error_type=type(exc).__name__,
                     duration_ms=elapsed_ms,
                     total_tokens=0,
-                    error_code=ERR_LLM_SCHEMA_INVALID,
+                    error_code=_c.ERR_LLM_SCHEMA_INVALID,
                 )
 
-            is_timeout = _is_llm_timeout_exception(exc)
-            self._record_circuit_outcome(scope=scope, timed_out=is_timeout)
-            if is_timeout:
-                exc_error_code = ERR_LLM_DEADLINE_TIMEOUT
-            elif _is_llm_unavailable_exception(exc):
-                exc_error_code = ERR_LLM_UNAVAILABLE
-            else:
-                exc_error_code = ERR_LLM_PROVIDER_ERROR
-            return BoundedLlmResponse(
-                ok=False,
-                parsed=None,
-                timed_out=is_timeout,
-                error_type=type(exc).__name__,
-                duration_ms=elapsed_ms,
-                total_tokens=0,
-                error_code=exc_error_code,
-            )
+            classified = _c.classify_llm_exception(exc, duration_ms=elapsed_ms)
+            self._record_circuit_outcome(scope=scope, timed_out=classified.timed_out)
+            return classified
 
         raw_result = outcome_box.get("result")
         tokens = _extract_llm_total_tokens(raw_result)
@@ -1247,7 +809,7 @@ class ReflexionRuntime:
         self._record_circuit_outcome(scope=scope, timed_out=False)
 
         if parsed_dict is None:
-            return BoundedLlmResponse(
+            return _c.BoundedLlmResponse(
                 ok=False,
                 parsed=None,
                 raw_text=raw_text,
@@ -1255,10 +817,10 @@ class ReflexionRuntime:
                 error_type="StructuredParseError",
                 duration_ms=elapsed_ms,
                 total_tokens=tokens,
-                error_code=parse_error_code or ERR_LLM_JSON_INVALID,
+                error_code=parse_error_code or _c.ERR_LLM_JSON_INVALID,
             )
 
-        return BoundedLlmResponse(
+        return _c.BoundedLlmResponse(
             ok=True,
             parsed=parsed_dict,
             raw_text=raw_text,
@@ -1269,7 +831,7 @@ class ReflexionRuntime:
             error_code=None,
         )
 
-    def _make_llm_runner(self, data_dir: Path) -> Callable[..., BoundedLlmResponse]:
+    def _make_llm_runner(self, data_dir: Path) -> Callable[..., _c.BoundedLlmResponse]:
         def _runner(
             *,
             task_slot: str,
@@ -1280,7 +842,7 @@ class ReflexionRuntime:
             schema_name: str,
             stage_budget_ms: int,
             max_tokens: int,
-        ) -> BoundedLlmResponse:
+        ) -> _c.BoundedLlmResponse:
             return self._call_llm_bounded(
                 task_slot=task_slot,
                 purpose=purpose,
@@ -1336,7 +898,7 @@ class ReflexionRuntime:
             )
 
     # ------------------------------------------------------------------
-    # Shared Verification + Reflection Pipeline (Foreground & Async Audit)
+    # Shared Verification + Reflection Pipeline (Foreground & Async)
     # ------------------------------------------------------------------
 
     def _run_verification_pipeline(
@@ -1357,6 +919,10 @@ class ReflexionRuntime:
         pre_split_blocked: bool,
         t0_ns: int,
         ctx_for_redact: Any,
+        is_background: bool = False,
+        skip_tier0: bool = False,
+        has_delivery_channel: bool = True,
+        defer_patch_ticket: AsyncFollowupTicket | None = None,
     ) -> str | None:
         """Run Tier-0 -> Tier-1 -> Tier-2 -> M_sr & Monotonic Gate, settling turn once."""
         cached_cfg = turn_state.cached_cfg
@@ -1366,25 +932,27 @@ class ReflexionRuntime:
         eff_platform = turn_state.platform or "cli"
         eff_session = turn_state.session_id
 
-        t0_decision = evaluate_tier0(
-            fenced_response=fenced_response,
-            constraints=constraints,
-            ledger=ledger_snap,
-            cfg=cfg,
-            fork_origin=fork_origin,
-            in_delegated_child=in_delegated_child,
-            pre_verify_nudged=pre_verify_nudged,
-        )
-        if not t0_decision.eligible:
-            total_ms = prior_overhead_ms + (time.perf_counter_ns() - t0_ns) / 1_000_000.0
-            self._settle_turn(
-                turn_state,
-                outcome=OUTCOME_SKIPPED,
-                reason_codes=(t0_decision.skip_code or SKIP_NO_GROUNDING_SURFACE,),
-                total_ms=total_ms,
-                evidence_items=ledger_snap.tool_call_count,
+        if not skip_tier0:
+            t0_decision = evaluate_tier0(
+                fenced_response=fenced_response,
+                constraints=constraints,
+                ledger=ledger_snap,
+                cfg=cfg,
+                fork_origin=fork_origin,
+                in_delegated_child=in_delegated_child,
+                pre_verify_nudged=pre_verify_nudged,
+                platform=eff_platform,
             )
-            return None
+            if not t0_decision.eligible:
+                total_ms = prior_overhead_ms + (time.perf_counter_ns() - t0_ns) / 1_000_000.0
+                self._settle_turn(
+                    turn_state,
+                    outcome=_c.OUTCOME_SKIPPED,
+                    reason_codes=(t0_decision.skip_code or _c.SKIP_NO_GROUNDING_SURFACE,),
+                    total_ms=total_ms,
+                    evidence_items=ledger_snap.tool_call_count,
+                )
+                return None
 
         tier1 = evaluate_tier1(
             fenced_response=fenced_response,
@@ -1392,7 +960,24 @@ class ReflexionRuntime:
             ledger=ledger_snap,
         )
 
-        turn_budget_ms = cached_cfg.effective_budget_ms()
+        eff_reflector_timeout_ms = (
+            cfg.async_reflector_timeout_ms
+            if is_background or cfg.stream_mode in ("async_audit", "async_edit")
+            else cfg.reflector_timeout_ms
+        )
+        if is_background:
+            turn_budget_ms = min(
+                _c.MAX_ASYNC_TOTAL_BUDGET_MS,
+                max(
+                    cfg.total_budget_ms,
+                    cfg.verifier_timeout_ms
+                    + eff_reflector_timeout_ms * cfg.max_reflexion_iterations
+                    + 1000,
+                ),
+            )
+        else:
+            turn_budget_ms = cached_cfg.effective_budget_ms()
+
         elapsed_before_t2_ms = int((time.perf_counter_ns() - t0_ns) / 1_000_000.0)
         verifier_budget_ms = max(0, turn_budget_ms - elapsed_before_t2_ms)
         llm_runner = self._make_llm_runner(data_dir)
@@ -1414,7 +999,7 @@ class ReflexionRuntime:
             total_ms = prior_overhead_ms + (time.perf_counter_ns() - t0_ns) / 1_000_000.0
             self._settle_turn(
                 turn_state,
-                outcome=OUTCOME_VERIFIER_TIMEOUT,
+                outcome=_c.OUTCOME_VERIFIER_TIMEOUT,
                 reason_codes=verdict.reason_codes,
                 tier1_ms=verdict.tier1_ms,
                 verifier_ms=verdict.verifier_ms,
@@ -1429,7 +1014,7 @@ class ReflexionRuntime:
             total_ms = prior_overhead_ms + (time.perf_counter_ns() - t0_ns) / 1_000_000.0
             self._settle_turn(
                 turn_state,
-                outcome=OUTCOME_VERIFIER_ERROR,
+                outcome=_c.OUTCOME_VERIFIER_ERROR,
                 reason_codes=verdict.reason_codes,
                 tier1_ms=verdict.tier1_ms,
                 verifier_ms=verdict.verifier_ms,
@@ -1447,8 +1032,8 @@ class ReflexionRuntime:
             if pre_verify_nudged:
                 self._settle_turn(
                     turn_state,
-                    outcome=OUTCOME_PATCHED,
-                    reason_codes=(PRE_VERIFY_RETRY_RESOLVED,),
+                    outcome=_c.OUTCOME_PATCHED,
+                    reason_codes=(_c.PRE_VERIFY_RETRY_RESOLVED,),
                     tier1_ms=verdict.tier1_ms,
                     verifier_ms=verdict.verifier_ms,
                     iter_ms=prior_iter_ms,
@@ -1460,7 +1045,7 @@ class ReflexionRuntime:
             else:
                 self._settle_turn(
                     turn_state,
-                    outcome=OUTCOME_CLEAN,
+                    outcome=_c.OUTCOME_CLEAN,
                     reason_codes=(),
                     tier1_ms=verdict.tier1_ms,
                     verifier_ms=verdict.verifier_ms,
@@ -1478,7 +1063,25 @@ class ReflexionRuntime:
             reflection_only = True
         elif pre_split_blocked:
             reflection_only = True
-            reflection_only_reason = SPLIT_EDIT_GUARD
+            reflection_only_reason = _c.SPLIT_EDIT_GUARD
+        elif cfg.stream_mode == "async_edit":
+            if is_host_isolated_context(self.ctx):
+                self._telemetry(data_dir).log_warning_once(
+                    key="async_edit_host_isolation",
+                    event="async_edit_degraded",
+                    code=_c.ASYNC_EDIT_HOST_ISOLATION_UNSUPPORTED,
+                )
+                reflection_only = True
+                reflection_only_reason = _c.ASYNC_FOLLOWUP_UNAVAILABLE
+            elif eff_platform.lower() in _c.NON_DELIVERABLE_PLATFORMS:
+                reflection_only = True
+                reflection_only_reason = _c.ASYNC_FOLLOWUP_NON_DELIVERABLE
+            elif not any(iss.code in _c.HARD_CONTRADICTION_CODES for iss in verdict.issues):
+                reflection_only = True
+                reflection_only_reason = _c.ASYNC_FOLLOWUP_SOFT_ONLY
+            elif not has_delivery_channel:
+                reflection_only = True
+                reflection_only_reason = _c.ASYNC_FOLLOWUP_UNAVAILABLE
 
         cli_append_note = (
             False
@@ -1487,14 +1090,6 @@ class ReflexionRuntime:
         )
         elapsed_after_verify_ms = int((time.perf_counter_ns() - t0_ns) / 1_000_000.0)
         remaining_budget_ms = max(0, turn_budget_ms - elapsed_after_verify_ms)
-
-        # Mode-dependent reflector budget: async (background) gets the larger async budget;
-        # inline (foreground) modes stay snappy.
-        eff_reflector_timeout_ms = (
-            cfg.async_reflector_timeout_ms
-            if cfg.stream_mode in ("async_audit", "async_edit")
-            else cfg.reflector_timeout_ms
-        )
 
         patch_outcome = run_reflector_and_gate(
             ctx=ctx_for_redact,
@@ -1537,8 +1132,46 @@ class ReflexionRuntime:
                 cfg=cfg,
             )
 
+        with turn_state.lock:
+            turn_state.last_reason_codes = tuple(patch_outcome.reason_codes)
+            turn_state.last_reflector_ms = (
+                float(sum(patch_outcome.iter_ms)) if patch_outcome.iter_ms else 0.0
+            )
+            turn_state.last_corrections = tuple(patch_outcome.corrections or ())
+
         combined_iters = prior_iter_ms + patch_outcome.iter_ms
         total_ms = prior_overhead_ms + (time.perf_counter_ns() - t0_ns) / 1_000_000.0
+        total_aux_tokens = verdict.aux_tokens + patch_outcome.aux_tokens
+
+        if (
+            defer_patch_ticket is not None
+            and patch_outcome.outcome == _c.OUTCOME_PATCHED
+            and patch_outcome.patched_text
+        ):
+            base_codes = tuple(patch_outcome.reason_codes)
+            ver_t1_ms = verdict.tier1_ms
+            ver_t2_ms = verdict.verifier_ms
+            ev_count = ledger_snap.tool_call_count
+
+            def _deferred_settle(delivered_ok: bool, delivery_code: str) -> None:
+                final_outcome = _c.OUTCOME_PATCHED if delivered_ok else _c.OUTCOME_REFLECTED_ONLY
+                final_codes = _c.dedupe_codes(base_codes, (delivery_code,))
+                self._settle_turn(
+                    turn_state,
+                    outcome=final_outcome,
+                    reason_codes=final_codes,
+                    tier1_ms=ver_t1_ms,
+                    verifier_ms=ver_t2_ms,
+                    iter_ms=combined_iters,
+                    total_ms=total_ms,
+                    evidence_items=ev_count,
+                    aux_tokens=total_aux_tokens,
+                    aux_stage_timeouts=aux_timeouts,
+                )
+
+            defer_patch_ticket.settle_fn = _deferred_settle
+            return patch_outcome.patched_text
+
         self._settle_turn(
             turn_state,
             outcome=patch_outcome.outcome,
@@ -1548,22 +1181,16 @@ class ReflexionRuntime:
             iter_ms=combined_iters,
             total_ms=total_ms,
             evidence_items=ledger_snap.tool_call_count,
-            aux_tokens=verdict.aux_tokens + patch_outcome.aux_tokens,
+            aux_tokens=total_aux_tokens,
             aux_stage_timeouts=aux_timeouts,
         )
 
-        with turn_state.lock:
-            turn_state.last_outcome = patch_outcome.outcome
-            turn_state.last_reason_codes = tuple(patch_outcome.reason_codes)
-            turn_state.last_reflector_ms = float(sum(patch_outcome.iter_ms)) if patch_outcome.iter_ms else 0.0
-            turn_state.last_corrections = tuple(patch_outcome.corrections or ())
-
-        if patch_outcome.outcome == OUTCOME_PATCHED and patch_outcome.patched_text:
+        if patch_outcome.outcome == _c.OUTCOME_PATCHED and patch_outcome.patched_text:
             return patch_outcome.patched_text
         return None
 
     # ------------------------------------------------------------------
-    # Background Async Audit Pool (P1-3)
+    # Background Async Audit & async_edit Follow-Up Pool (P1-3)
     # ------------------------------------------------------------------
 
     def _ensure_async_executor_unlocked(self) -> concurrent.futures.ThreadPoolExecutor:
@@ -1573,6 +1200,23 @@ class ReflexionRuntime:
                 thread_name_prefix="hermes-reflexion-audit",
             )
         return self._async_executor
+
+    def _register_ticket(self, ticket: AsyncFollowupTicket) -> None:
+        evicted: AsyncFollowupTicket | None = None
+        with self._async_lock:
+            if self._closed:
+                evicted = ticket
+            else:
+                if len(self._pending_tickets) >= ASYNC_AUDIT_MAX_PENDING:
+                    evicted = next(iter(self._pending_tickets))
+                    self._pending_tickets.pop(evicted, None)
+                self._pending_tickets[ticket] = None
+        if evicted is not None:
+            evicted.finish(delivered_ok=False, code=_c.ASYNC_FOLLOWUP_SEND_FAILED)
+
+    def _dispose_ticket(self, ticket: AsyncFollowupTicket) -> None:
+        with self._async_lock:
+            self._pending_tickets.pop(ticket, None)
 
     def _submit_async_audit(
         self,
@@ -1585,30 +1229,54 @@ class ReflexionRuntime:
         prior_overhead_ms: float,
         reflection_only: bool = True,
         followup: bool = False,
+        skip_tier0: bool = False,
     ) -> None:
+        with turn_state.lock:
+            turn_state.async_dispatched = True
+
         with self._async_lock:
             if self._closed or self._async_pending_count >= ASYNC_AUDIT_MAX_PENDING:
                 saturated = True
+                executor = None
             else:
                 saturated = False
                 self._async_pending_count += 1
-                turn_state.async_dispatched = True
                 executor = self._ensure_async_executor_unlocked()
 
-        if saturated:
+        if saturated or executor is None:
+            with turn_state.lock:
+                turn_state.async_dispatched = False
             self._settle_turn(
                 turn_state,
-                outcome=OUTCOME_SKIPPED,
+                outcome=_c.OUTCOME_SKIPPED,
                 reason_codes=(SKIP_ASYNC_QUEUE_SATURATED,),
                 total_ms=prior_overhead_ms,
                 evidence_items=scrubbed_ledger.tool_call_count,
             )
             return
 
-        # async_edit: deliver the correction AFTER the reply via the adapter's post-delivery
-        # callback (the same mechanism run_goals uses). Resolve the target on THIS thread, where
-        # the session context is bound, before handing the job to the executor.
-        delivery = self._resolve_post_delivery() if followup else None
+        telemetry_mgr = self._telemetry(turn_state.data_dir)
+        ticket: AsyncFollowupTicket | None = None
+        registered_post_delivery = False
+        has_delivery_channel = True
+
+        if followup:
+            ticket = AsyncFollowupTicket(turn_state=turn_state, on_dispose=self._dispose_ticket)
+            self._register_ticket(ticket)
+            delivery_handle = resolve_post_delivery(self.ctx)
+            if delivery_handle is not None:
+                registered_post_delivery = register_post_delivery(
+                    delivery_handle,
+                    ticket,
+                    telemetry_mgr=telemetry_mgr,
+                )
+            has_delivery_channel = bool(
+                registered_post_delivery
+                or (
+                    not is_host_isolated_context(self.ctx)
+                    and callable(getattr(self.ctx, "post_message", None))
+                )
+            )
 
         def _audit_job() -> str | None:
             t_job_ns = time.perf_counter_ns()
@@ -1629,13 +1297,48 @@ class ReflexionRuntime:
                     pre_split_blocked=False,
                     t0_ns=t_job_ns,
                     ctx_for_redact=self.ctx,
+                    is_background=True,
+                    skip_tier0=skip_tier0,
+                    has_delivery_channel=has_delivery_channel,
+                    defer_patch_ticket=ticket,
                 )
-                # Fallback only when no post-delivery channel exists: post directly (may misorder).
-                if followup and delivery is None and patched:
-                    self._maybe_post_correction(turn_state, patched)
+                if ticket is not None:
+                    if not patched:
+                        ticket.mark_already_settled()
+                    elif registered_post_delivery:
+                        watchdog = threading.Timer(
+                            POST_DELIVERY_WAIT_S,
+                            lambda: ticket.finish(
+                                delivered_ok=False,
+                                code=_c.ASYNC_FOLLOWUP_SEND_FAILED,
+                            ),
+                        )
+                        watchdog.daemon = True
+                        if ticket.add_timer(watchdog):
+                            with contextlib.suppress(Exception):
+                                watchdog.start()
+                        with ticket.lock:
+                            was_abandoned = ticket.delivery_abandoned
+                        if not ticket.patch_ready.done():
+                            ticket.patch_ready.set_result(patched)
+                        if was_abandoned:
+                            ticket.finish(
+                                delivered_ok=False,
+                                code=_c.ASYNC_FOLLOWUP_SEND_FAILED,
+                            )
+                    else:
+                        dispatch_direct_correction(
+                            ctx=self.ctx,
+                            ticket=ticket,
+                            patched_text=patched,
+                            telemetry_mgr=telemetry_mgr,
+                            is_closed_fn=self._is_closed,
+                        )
                 return patched
             except Exception as exc:
-                self._telemetry(turn_state.data_dir).log_warning_once(
+                if ticket is not None:
+                    ticket.mark_already_settled()
+                telemetry_mgr.log_warning_once(
                     key=f"async_audit_err:{type(exc).__name__}",
                     event="async_audit_error",
                     code="ASYNC_AUDIT_FAILED",
@@ -1644,8 +1347,8 @@ class ReflexionRuntime:
                 total_ms = prior_overhead_ms + (time.perf_counter_ns() - t_job_ns) / 1_000_000.0
                 self._settle_turn(
                     turn_state,
-                    outcome=OUTCOME_VERIFIER_ERROR,
-                    reason_codes=(ERR_LLM_PROVIDER_ERROR,),
+                    outcome=_c.OUTCOME_VERIFIER_ERROR,
+                    reason_codes=(_c.ERR_LLM_PROVIDER_ERROR,),
                     total_ms=total_ms,
                     evidence_items=scrubbed_ledger.tool_call_count,
                 )
@@ -1655,12 +1358,15 @@ class ReflexionRuntime:
         try:
             fut = executor.submit(copied_ctx.run, _audit_job)
         except Exception:
+            if ticket is not None:
+                ticket.mark_already_settled()
             with self._async_lock:
                 self._async_pending_count = max(0, self._async_pending_count - 1)
-            turn_state.async_dispatched = False
+            with turn_state.lock:
+                turn_state.async_dispatched = False
             self._settle_turn(
                 turn_state,
-                outcome=OUTCOME_SKIPPED,
+                outcome=_c.OUTCOME_SKIPPED,
                 reason_codes=(SKIP_ASYNC_QUEUE_SATURATED,),
                 total_ms=prior_overhead_ms,
                 evidence_items=scrubbed_ledger.tool_call_count,
@@ -1677,162 +1383,57 @@ class ReflexionRuntime:
 
         fut.add_done_callback(_on_done)
 
-        if followup and delivery is not None:
-            self._register_post_delivery(turn_state, fut, delivery)
-
     def _choose_correction(self, turn_state: _TurnState, patched: str) -> str:
-        """Pick the standalone correction text: the model's per-contradiction ``corrections``
-        (one line each) when present; ``full`` scope or no corrections falls back to the patch."""
-        if getattr(turn_state.cached_cfg.cfg, "correction_scope", "minimal") == "full":
-            return patched
-        corrections = tuple(getattr(turn_state, "last_corrections", ()) or ())
-        lines = [c.strip() for c in corrections if isinstance(c, str) and c.strip()]
-        if not lines:
-            return patched
-        body = "\n".join(lines)
-        if len(body) > CORRECTION_NOTE_MAX_CHARS:
-            body = body[:CORRECTION_NOTE_MAX_CHARS].rsplit("\n", 1)[0].rstrip() + "…"
-        return body
+        """Select standalone follow-up text (thin delegation shim for unit-test compatibility)."""
+        return choose_correction(
+            turn_state.cached_cfg.cfg,
+            getattr(turn_state, "last_corrections", ()),
+            patched,
+        )
 
     def _correction_text(
-        self, turn_state: _TurnState, corrected_text: str, *, elapsed_ms: int | None = None
+        self,
+        turn_state: _TurnState,
+        corrected_text: str,
+        *,
+        elapsed_ms: int | None = None,
     ) -> str | None:
-        """Gate + format the async_edit follow-up text; ``None`` when suppressed.
-
-        Only a hard ``EVIDENCE_CONTRADICTION`` (never soft ``UNSUPPORTED_FABRICATION``), on a
-        deliverable platform, within ``async_edit_max_age_ms`` (measured from turn start, a
-        staleness guard). ``elapsed_ms`` is the SHOWN time-to-correct — callers that know when
-        the reply was delivered pass the reply→correction gap; when omitted it falls back to
-        time since turn start (used only by the direct-post fallback).
-        """
-        try:
-            cfg = turn_state.cached_cfg.cfg
-            codes = set(getattr(turn_state, "last_reason_codes", ()) or ())
-            if not (codes & HARD_CONTRADICTION_CODES):
-                return None
-            plat = (turn_state.platform or "").strip().lower()
-            if plat in NON_DELIVERABLE_PLATFORMS:
-                return None
-            age_ms = max(0, int((time.monotonic() - turn_state.created_mono) * 1000))
-            if age_ms > int(cfg.async_edit_max_age_ms):
-                return None
-            shown_ms = age_ms if elapsed_ms is None else max(0, int(elapsed_ms))
-            marker = CORRECTION_MARKER + (f" in {shown_ms}ms" if cfg.correction_show_latency else "")
-            body = f"{str(corrected_text).rstrip()}\n\n{marker}"
-            return str(cfg.correction_followup_template).replace("{body}", body)
-        except Exception:
-            return None
-
-    def _resolve_post_delivery(self) -> tuple[Any, str, Any] | None:
-        """Resolve ``(PostTarget, session_key, generation)`` for the calling session, or ``None``.
-
-        Reads the bound session context on THIS thread (a hook's own context) — the same source
-        ``ctx.post_message`` uses. The adapter's one-shot post-delivery slot (used by run_goals)
-        delivers a message AFTER the reply, so a follow-up cannot overtake the reply.
-        """
-        try:
-            import importlib
-
-            # Private seam (same one run_goals uses): load via importlib so the plugin's
-            # public-API validator stays clean; guarded — any failure falls back to direct post.
-            _sc = importlib.import_module("gateway.session_context")
-            _gwpm = importlib.import_module("gateway.plugin_messages")
-            _gwrun = importlib.import_module("gateway.run")
-
-            session_key = _sc.bound_session_key()
-            runner = getattr(_gwrun, "_gateway_runner_ref")()
-            if not session_key or runner is None:
-                return None
-            manager = getattr(self.ctx, "_manager", None)
-            target, _refusal = _gwpm.resolve(
-                runner,
-                session_key=session_key,
-                route=_gwpm.bound_route(),
-                plugin_home=getattr(manager, "home_path", None),
-                plugin_id=self.ctx.plugin_id,
-            )
-            adapter = getattr(target, "adapter", None)
-            if target is None or adapter is None:
-                return None
-            active = getattr(adapter, "_active_sessions", {}).get(session_key)
-            generation = getattr(active, "_hermes_run_generation", None) if active is not None else None
-            return (target, session_key, generation)
-        except Exception:
-            return None
-
-    def _register_post_delivery(self, turn_state: _TurnState, fut: Any, delivery: tuple[Any, str, Any]) -> None:
-        """Deliver the correction from the adapter's post-delivery slot (fires after the reply)."""
-        target, session_key, generation = delivery
-        plugin_id = self.ctx.plugin_id
-        log = logging.getLogger(LOGGER_NAME)
-
-        async def _deliver() -> None:
-            # Fires right after the reply is delivered: measure time-to-correct from HERE, so the
-            # marker reflects the reply→correction gap, not the whole turn's generation time.
-            t_delivered = time.monotonic()
-            try:
-                patched = await asyncio.wait_for(asyncio.wrap_future(fut), timeout=POST_DELIVERY_WAIT_S)
-            except Exception:
-                return
-            if not patched:
-                return
-            # Shown "time to correct" = the reflector model's own latency for the corrected answer
-            # (patch_outcome.iter_ms). Fall back to the reply→correction gap if unavailable.
-            reflector_ms = int(getattr(turn_state, "last_reflector_ms", 0) or 0)
-            shown_ms = reflector_ms if reflector_ms > 0 else max(0, int((time.monotonic() - t_delivered) * 1000))
-            corrected = self._choose_correction(turn_state, patched)
-            text = self._correction_text(turn_state, corrected, elapsed_ms=shown_ms)
-            if not text:
-                return
-            try:
-                import importlib
-
-                _gwpm = importlib.import_module("gateway.plugin_messages")
-                result = await _gwpm.post(target, text, plugin_id=plugin_id)
-                if result.get("ok"):
-                    log.info(
-                        "hermes_reflexion: event=async_edit_followup platform=%s via=post_delivery message_id=%s reflector_ms=%s",
-                        turn_state.platform,
-                        result.get("message_id"),
-                        shown_ms,
-                    )
-                else:
-                    log.warning("hermes_reflexion: event=async_edit_followup_error error=%s", result.get("error"))
-            except Exception as exc:
-                log.warning("hermes_reflexion: event=async_edit_followup_error error_type=%s", type(exc).__name__)
-
-        try:
-            target.adapter.register_post_delivery_callback(session_key, _deliver, generation=generation)
-        except Exception as exc:
-            log.warning("hermes_reflexion: event=async_edit_register_error error_type=%s", type(exc).__name__)
+        """Gate and format the ``async_edit`` follow-up text (``None`` when suppressed)."""
+        text, _suppress_code = format_correction_followup(
+            turn_state,
+            corrected_text,
+            elapsed_ms=elapsed_ms,
+        )
+        return text
 
     def _maybe_post_correction(self, turn_state: _TurnState, corrected_text: str) -> None:
-        """async_edit fallback: post the follow-up directly via ``ctx.post_message``.
-
-        Used only when no post-delivery channel is available; may land before the reply.
-        """
-        corrected = self._choose_correction(turn_state, corrected_text)
-        text = self._correction_text(
-            turn_state, corrected, elapsed_ms=int(getattr(turn_state, "last_reflector_ms", 0) or 0) or None
+        """Direct-post ``async_edit`` follow-up via ``ctx.post_message`` without worker sleep."""
+        telemetry_fn = getattr(self, "_telemetry", None)
+        telemetry_mgr = (
+            telemetry_fn(turn_state.data_dir)
+            if callable(telemetry_fn) and getattr(turn_state, "data_dir", None) is not None
+            else None
         )
-        if not text:
+        cfg = turn_state.cached_cfg.cfg
+        delay_ms = max(0, int(getattr(cfg, "correction_followup_delay_ms", 0) or 0))
+        register_fn = getattr(self, "_register_ticket", None)
+        if delay_ms <= 0 or not callable(register_fn):
+            post_correction_sync(self.ctx, turn_state, corrected_text, telemetry_mgr=telemetry_mgr)
             return
-        post = getattr(self.ctx, "post_message", None)
-        if not callable(post):
-            return
-        try:
-            cfg = turn_state.cached_cfg.cfg
-            delay_ms = int(getattr(cfg, "correction_followup_delay_ms", 0) or 0)
-            if delay_ms > 0:
-                time.sleep(delay_ms / 1000.0)
-            post(text)
-            logging.getLogger(LOGGER_NAME).info(
-                "hermes_reflexion: event=async_edit_followup platform=%s via=direct", turn_state.platform
-            )
-        except Exception as exc:  # never let a follow-up failure affect the turn
-            logging.getLogger(LOGGER_NAME).warning(
-                "hermes_reflexion: event=async_edit_followup_error error_type=%s", type(exc).__name__
-            )
+        dispose_fn = getattr(self, "_dispose_ticket", None)
+        closed_fn = getattr(self, "_is_closed", None)
+        ticket = AsyncFollowupTicket(
+            turn_state=turn_state,
+            on_dispose=dispose_fn if callable(dispose_fn) else None,
+        )
+        register_fn(ticket)
+        dispatch_direct_correction(
+            ctx=self.ctx,
+            ticket=ticket,
+            patched_text=corrected_text,
+            telemetry_mgr=telemetry_mgr,
+            is_closed_fn=closed_fn if callable(closed_fn) else None,
+        )
 
     # ------------------------------------------------------------------
     # Exact 8 Narrow Lifecycle Hook Callbacks (Plan §8.1 — NO **kwargs)
@@ -1931,11 +1532,8 @@ class ReflexionRuntime:
         status: str | None = None,
         error_type: str | None = None,
     ) -> None:
-        """2. Tool observer hook: capture redacted evidence into ``_TurnState.ledger`` (0 config RPCs)."""
+        """2. Tool observer hook: capture redacted evidence into ``_TurnState.ledger`` (0 RPCs)."""
         t0_ns = time.perf_counter_ns()
-        if bool(self._safe_fork_origin()):
-            return
-
         data_dir = self._data_dir()
         scope = _scope_key(data_dir)
         turn_state = self._lookup_turn(
@@ -1945,6 +1543,8 @@ class ReflexionRuntime:
             task_id=task_id,
         )
         if turn_state is None:
+            if bool(self._safe_fork_origin()):
+                return
             cached_cfg = self._cfg_cache.get(self.ctx, data_dir)
             if self._safe_in_delegated_child() and not cached_cfg.cfg.evaluate_subagents:
                 return
@@ -1984,7 +1584,6 @@ class ReflexionRuntime:
                 duration_ms=duration_ms,
             )
             turn_state.plugin_overhead_ms += (time.perf_counter_ns() - t0_ns) / 1_000_000.0
-        return
 
     def on_post_api_request(
         self,
@@ -1995,30 +1594,9 @@ class ReflexionRuntime:
         usage: dict[str, Any] | None = None,
         model: str = "",
     ) -> None:
-        """3. API observer hook: record turn API call & token counts (0 config RPCs)."""
-        if bool(self._safe_fork_origin()):
-            return
-        data_dir = self._data_dir()
-        scope = _scope_key(data_dir)
-        turn_state = self._lookup_turn(
-            scope,
-            turn_id=turn_id,
-            session_id=session_id,
-            task_id=task_id,
-        )
-        if turn_state is None:
-            return
-
-        u_map = usage if isinstance(usage, Mapping) else {}
-        in_tok = _safe_nonneg_int(u_map.get("prompt_tokens") or u_map.get("input_tokens"))
-        out_tok = _safe_nonneg_int(u_map.get("output_tokens") or u_map.get("completion_tokens"))
-        with turn_state.lock:
-            turn_state.api_calls += 1
-            turn_state.input_tokens += in_tok
-            turn_state.output_tokens += out_tok
-            if model and not turn_state.model:
-                turn_state.model = str(model).strip()
-        return
+        """3. API observer hook (0-lock, 0-RPC no-op keeping declared Manifest v2 hook surface intact)."""
+        del session_id, task_id, turn_id, usage, model
+        return None
 
     def on_pre_verify(
         self,
@@ -2037,13 +1615,11 @@ class ReflexionRuntime:
             return None
         if not (bool(coding) or self.registered_hold_stream):
             return None
-        if bool(self._safe_fork_origin()):
-            return None
 
         data_dir = self._data_dir()
         scope = _scope_key(data_dir)
         turn_state = self._lookup_turn_by_session(scope, clean_sess)
-        if turn_state is None:
+        if turn_state is None or bool(self._safe_fork_origin()):
             return None
 
         cfg = turn_state.cached_cfg.cfg
@@ -2082,6 +1658,54 @@ class ReflexionRuntime:
 
         return {"action": "continue", "message": nudge_message}
 
+    def _settle_ephemeral_skip(
+        self,
+        *,
+        scope: str,
+        data_dir: Path,
+        cached_cfg: CachedProfileConfig,
+        turn_id: str,
+        session_id: str,
+        platform: str,
+        model: str,
+        fallback_key: str,
+        fork_origin: str,
+        in_child: bool,
+        raw_response: str,
+        fenced_response: str,
+        t0_ns: int,
+    ) -> str | None:
+        clean_turn = (turn_id or "").strip()
+        eff_plat = (platform or "cli").strip() or "cli"
+        ephemeral = _TurnState(
+            scope_key=scope,
+            data_dir=data_dir,
+            turn_key=(scope, clean_turn or fallback_key),
+            turn_id=clean_turn,
+            session_id=(session_id or "").strip(),
+            task_id="",
+            platform=eff_plat,
+            model=(model or "").strip(),
+            user_text="",
+            constraints=PromptConstraints(),
+            cached_cfg=cached_cfg,
+            fork_origin=fork_origin,
+            in_delegated_child=in_child,
+        )
+        elapsed_ms = (time.perf_counter_ns() - t0_ns) / 1_000_000.0
+        self._settle_turn(
+            ephemeral,
+            outcome=_c.OUTCOME_SKIPPED,
+            reason_codes=(_c.SKIP_INTERNAL_FORK,),
+            total_ms=elapsed_ms,
+            evidence_items=0,
+        )
+        split_cap = self._resolve_split_cap(cached_cfg, eff_plat)
+        split_blocked = (
+            split_cap is not None and max(len(raw_response), len(fenced_response)) > split_cap
+        )
+        return fail_open_return(self.ctx, raw_response, fenced_response, split_blocked=split_blocked)
+
     def on_transform_llm_output(
         self,
         *,
@@ -2094,7 +1718,6 @@ class ReflexionRuntime:
         """5. Primary pre-persistence verification & remediation seam (Plan §4, §5)."""
         t0_ns = time.perf_counter_ns()
         raw_response = response_text if isinstance(response_text, str) else str(response_text or "")
-        # Always fence echoed <reflexion-memory> tags FIRST before any gate (P1-4).
         fenced_response = strip_reflexion_echo_tags(raw_response)
 
         try:
@@ -2103,79 +1726,49 @@ class ReflexionRuntime:
             fork_origin = self._safe_fork_origin()
             in_child = self._safe_in_delegated_child()
 
-            # Detached forks / excluded subagents must never touch parent session _TurnState.
             if bool(fork_origin):
                 cached_cfg = self._cfg_cache.get(self.ctx, data_dir)
                 self._check_stream_mode_drift(data_dir, cached_cfg.cfg)
-                eff_plat = (platform or "cli").strip() or "cli"
-                ephemeral = _TurnState(
-                    scope_key=scope,
+                return self._settle_ephemeral_skip(
+                    scope=scope,
                     data_dir=data_dir,
-                    turn_key=(scope, (turn_id or "").strip() or "fork"),
-                    turn_id=(turn_id or "").strip(),
-                    session_id=(session_id or "").strip(),
-                    task_id="",
-                    platform=eff_plat,
-                    model=(model or "").strip(),
-                    user_text="",
-                    constraints=PromptConstraints(),
                     cached_cfg=cached_cfg,
+                    turn_id=turn_id,
+                    session_id=session_id,
+                    platform=platform,
+                    model=model,
+                    fallback_key="fork",
                     fork_origin=fork_origin,
-                    in_delegated_child=in_child,
+                    in_child=in_child,
+                    raw_response=raw_response,
+                    fenced_response=fenced_response,
+                    t0_ns=t0_ns,
                 )
-                elapsed_ms = (time.perf_counter_ns() - t0_ns) / 1_000_000.0
-                self._settle_turn(
-                    ephemeral,
-                    outcome=OUTCOME_SKIPPED,
-                    reason_codes=(SKIP_INTERNAL_FORK,),
-                    total_ms=elapsed_ms,
-                    evidence_items=0,
-                )
-                split_cap = self._resolve_split_cap(cached_cfg, eff_plat)
-                split_blocked = (
-                    split_cap is not None and max(len(raw_response), len(fenced_response)) > split_cap
-                )
-                return fail_open_return(self.ctx, raw_response, fenced_response, split_blocked=split_blocked)
 
             turn_state = self._lookup_turn(scope, turn_id=turn_id, session_id=session_id)
             if turn_state is None:
                 cached_cfg = self._cfg_cache.get(self.ctx, data_dir)
                 self._check_stream_mode_drift(data_dir, cached_cfg.cfg)
+                if in_child and not cached_cfg.cfg.evaluate_subagents:
+                    return self._settle_ephemeral_skip(
+                        scope=scope,
+                        data_dir=data_dir,
+                        cached_cfg=cached_cfg,
+                        turn_id=turn_id,
+                        session_id=session_id,
+                        platform=platform,
+                        model=model,
+                        fallback_key="subagent",
+                        fork_origin="",
+                        in_child=True,
+                        raw_response=raw_response,
+                        fenced_response=fenced_response,
+                        t0_ns=t0_ns,
+                    )
+
                 eff_plat = (platform or "cli").strip() or "cli"
                 clean_sess = (session_id or "").strip()
                 clean_turn = (turn_id or "").strip()
-                if in_child and not cached_cfg.cfg.evaluate_subagents:
-                    ephemeral_child = _TurnState(
-                        scope_key=scope,
-                        data_dir=data_dir,
-                        turn_key=(scope, clean_turn or "subagent"),
-                        turn_id=clean_turn,
-                        session_id=clean_sess,
-                        task_id="",
-                        platform=eff_plat,
-                        model=(model or "").strip(),
-                        user_text="",
-                        constraints=PromptConstraints(),
-                        cached_cfg=cached_cfg,
-                        fork_origin="",
-                        in_delegated_child=True,
-                    )
-                    elapsed_ms = (time.perf_counter_ns() - t0_ns) / 1_000_000.0
-                    self._settle_turn(
-                        ephemeral_child,
-                        outcome=OUTCOME_SKIPPED,
-                        reason_codes=(SKIP_INTERNAL_FORK,),
-                        total_ms=elapsed_ms,
-                        evidence_items=0,
-                    )
-                    split_cap = self._resolve_split_cap(cached_cfg, eff_plat)
-                    split_blocked = (
-                        split_cap is not None and max(len(raw_response), len(fenced_response)) > split_cap
-                    )
-                    return fail_open_return(
-                        self.ctx, raw_response, fenced_response, split_blocked=split_blocked
-                    )
-
                 turn_key = self._make_turn_key(scope, turn_id=clean_turn, session_id=clean_sess)
                 turn_state = _TurnState(
                     scope_key=scope,
@@ -2220,7 +1813,6 @@ class ReflexionRuntime:
                     self.ctx, raw_response, fenced_response, split_blocked=pre_split_blocked
                 )
 
-            # async_audit / async_edit: retain unsettled _TurnState for on_post_llm_call background handoff.
             if cfg.stream_mode in ("async_audit", "async_edit"):
                 elapsed_ms = (time.perf_counter_ns() - t0_ns) / 1_000_000.0
                 with turn_state.lock:
@@ -2263,16 +1855,13 @@ class ReflexionRuntime:
                 self.ctx, raw_response, fenced_response, split_blocked=pre_split_blocked
             )
         except Exception as exc:
-            # Fail open on any unexpected exception so hold_stream never withholds user replies.
-            try:
+            with contextlib.suppress(Exception):
                 self._telemetry(self._data_dir()).log_warning_once(
                     key=f"transform_fail_open:{type(exc).__name__}",
                     event="transform_fail_open",
                     code="TRANSFORM_EXCEPTION_FAIL_OPEN",
                     error_type=type(exc).__name__,
                 )
-            except Exception:
-                pass
             return None
 
     def on_post_llm_call(
@@ -2286,7 +1875,7 @@ class ReflexionRuntime:
         model: str = "",
         platform: str = "",
     ) -> None:
-        """6. Post-turn hook: dispatch pre-redacted ``async_audit`` jobs or clean up foreground state."""
+        """6. Post-turn hook: dispatch pre-redacted ``async_audit``/``async_edit`` jobs or settle fallback."""
         t0_ns = time.perf_counter_ns()
         if bool(self._safe_fork_origin()):
             return
@@ -2342,6 +1931,9 @@ class ReflexionRuntime:
             constraints = turn_state.constraints
             ledger_snap = turn_state.ledger.snapshot()
             prior_overhead_ms = turn_state.plugin_overhead_ms
+            prior_iter_ms = tuple(turn_state.iter_ms)
+            pre_verify_nudged = turn_state.pre_verify_nudged
+            eff_platform = turn_state.platform or "cli"
 
         turn_state.clear_foreground()
         if already_committed:
@@ -2355,7 +1947,6 @@ class ReflexionRuntime:
         )
         fenced_resp = strip_reflexion_echo_tags(raw_resp or "")
 
-        # Fast synchronous Tier-0 skip before any RPC or thread-pool submission.
         t0_decision = evaluate_tier0(
             fenced_response=fenced_resp,
             constraints=constraints,
@@ -2363,21 +1954,21 @@ class ReflexionRuntime:
             cfg=cfg,
             fork_origin="",
             in_delegated_child=in_child,
-            pre_verify_nudged=turn_state.pre_verify_nudged,
+            pre_verify_nudged=pre_verify_nudged,
+            platform=eff_platform,
         )
         if not t0_decision.eligible:
             total_ms = prior_overhead_ms + (time.perf_counter_ns() - t0_ns) / 1_000_000.0
             self._settle_turn(
                 turn_state,
-                outcome=OUTCOME_SKIPPED,
-                reason_codes=(t0_decision.skip_code or SKIP_ABORTED_OR_EMPTY,),
+                outcome=_c.OUTCOME_SKIPPED,
+                reason_codes=(t0_decision.skip_code or _c.SKIP_ABORTED_OR_EMPTY,),
                 total_ms=total_ms,
                 evidence_items=ledger_snap.tool_call_count,
             )
             return
 
         if cfg.stream_mode in ("async_audit", "async_edit"):
-            # Pre-redact all prompt surfaces while the hook RPC context is active (P1-A, P1-3).
             scrubbed_user = bridge_redact(self.ctx, user_text, force=True)
             scrubbed_resp = bridge_redact(self.ctx, fenced_resp, force=True)
             for item in ledger_snap._items:
@@ -2394,19 +1985,19 @@ class ReflexionRuntime:
                 prior_overhead_ms=prior_overhead_ms + hook_elapsed_ms,
                 reflection_only=not is_edit,
                 followup=is_edit,
+                skip_tier0=True,
             )
             return
 
-        # Foreground fallback when transform_llm_output was bypassed (post-SQLite -> reflection-only).
         self._run_verification_pipeline(
             turn_state=turn_state,
             fenced_response=fenced_resp,
             user_text=user_text,
             constraints=constraints,
             ledger_snap=ledger_snap,
-            prior_iter_ms=tuple(turn_state.iter_ms),
+            prior_iter_ms=prior_iter_ms,
             prior_overhead_ms=prior_overhead_ms,
-            pre_verify_nudged=turn_state.pre_verify_nudged,
+            pre_verify_nudged=pre_verify_nudged,
             fork_origin="",
             in_delegated_child=in_child,
             force_reflection_only=True,
@@ -2414,8 +2005,8 @@ class ReflexionRuntime:
             pre_split_blocked=False,
             t0_ns=t0_ns,
             ctx_for_redact=self.ctx,
+            skip_tier0=True,
         )
-        return
 
     def on_session_end(
         self,
@@ -2440,49 +2031,72 @@ class ReflexionRuntime:
             session_id=session_id,
             task_id=task_id,
         )
-        if turn_state is not None and not turn_state.kpi_committed and not turn_state.async_dispatched:
+        if turn_state is not None and turn_state.needs_settlement():
             self._settle_aborted_turns([turn_state])
-        return
 
     def on_session_finalize(
         self,
         *,
         session_id: str = "",
     ) -> None:
-        """8. Session shutdown flush: drain ``async_audit`` futures up to 5s & log rollup (P1-3, P2-3)."""
+        """8. Session shutdown flush: drain async futures & timers and settle remaining tickets."""
         data_dir = self._data_dir()
         scope = _scope_key(data_dir)
         clean_sess = (session_id or "").strip()
         if clean_sess:
             leftover = self._pop_turn(scope, session_id=clean_sess)
-            if leftover is not None and not leftover.kpi_committed and not leftover.async_dispatched:
+            if leftover is not None and leftover.needs_settlement():
                 self._settle_aborted_turns([leftover])
 
         cached_cfg = self._cfg_cache.get(self.ctx, data_dir)
         cfg = cached_cfg.cfg
-        drain_timeout_s = min(cfg.total_budget_ms, ASYNC_AUDIT_FINALIZE_CAP_MS) / 1000.0
+        hook_cap_s = cached_cfg.hook_timeout_s
+        max_async_s = float(_c.MAX_ASYNC_TOTAL_BUDGET_MS) / 1000.0
+        if hook_cap_s > 0.0:
+            drain_timeout_s = min(max_async_s, max(ASYNC_FINALIZE_MIN_WAIT_S, hook_cap_s * 0.5))
+        else:
+            drain_timeout_s = max_async_s
 
+        deadline = time.monotonic() + max(MIN_DIRECT_WAIT_TIMEOUT_S, drain_timeout_s)
         with self._async_lock:
             pending_futures = list(self._async_futures)
 
         if pending_futures:
-            concurrent.futures.wait(pending_futures, timeout=max(MIN_DIRECT_WAIT_TIMEOUT_S, drain_timeout_s))
+            wait_s = max(MIN_DIRECT_WAIT_TIMEOUT_S, deadline - time.monotonic())
+            concurrent.futures.wait(pending_futures, timeout=wait_s)
 
-        try:
+        with self._async_lock:
+            pending_tickets = list(self._pending_tickets)
+
+        for ticket in pending_tickets:
+            with ticket.lock:
+                should_wait = not ticket.settled and (
+                    ticket.awaiting_direct_timer or ticket.delivery_started
+                )
+            if should_wait:
+                rem_s = max(0.0, deadline - time.monotonic())
+                if rem_s > 0.0:
+                    ticket.settled_event.wait(timeout=rem_s)
+            if not ticket.settled_event.is_set():
+                ticket.finish(delivered_ok=False, code=_c.ASYNC_FOLLOWUP_SEND_FAILED)
+
+        with contextlib.suppress(Exception):
             self._telemetry(data_dir).log_session_finalize_rollup(rolling_window=cfg.rolling_window)
-        except Exception:
-            pass
 
     def close(self) -> None:
-        """Unload callback registered via ``ctx.on_unload`` to release background workers."""
+        """Unload callback registered via ``ctx.on_unload`` to release background workers & timers."""
         with self._async_lock:
             self._closed = True
             executor = self._async_executor
             self._async_executor = None
             self._async_futures.clear()
+            pending_tickets = list(self._pending_tickets)
+            self._pending_tickets.clear()
             self._async_pending_count = 0
+
+        for ticket in pending_tickets:
+            ticket.finish(delivered_ok=False, code=_c.ASYNC_FOLLOWUP_SEND_FAILED)
+
         if executor is not None:
-            try:
+            with contextlib.suppress(Exception):
                 executor.shutdown(wait=False, cancel_futures=True)
-            except Exception:
-                pass

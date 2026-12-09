@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import importlib
 import inspect
@@ -27,6 +28,8 @@ from conftest import teardown_plugin_manager
 from constants import (
     AUX_TASK_REFLECTOR,
     AUX_TASK_VERIFIER,
+    CLI_PATCH_STYLES,
+    CORRECTION_SCOPES,
     DEFAULT_REFLECTOR_REASONING_EFFORT,
     DEFAULT_VERIFIER_REASONING_EFFORT,
     ERR_LLM_BUDGET_EXHAUSTED,
@@ -48,6 +51,7 @@ from constants import (
     OUTCOME_VERIFIER_ERROR,
     OUTCOME_VERIFIER_TIMEOUT,
     PLUGIN_VERSION,
+    STREAM_MODES,
     VERIFIER_MAX_TOKENS,
     VERIFIER_SCHEMA,
 )
@@ -107,32 +111,93 @@ def _require_hermes_runtime(
     return cfg_mod, plugins_mod
 
 
+_ALLOWED_PRIVATE_IMPORT_MODULES: frozenset[str] = frozenset({
+    "gateway.session_context",
+    "gateway.plugin_messages",
+    "gateway.run",
+})
+
+
+def _assert_only_allowed_private_imports(warnings: list[str]) -> None:
+    """Parse every ``; ``-separated ``<file>:<line> <module>`` hit and enforce strict seam isolation."""
+    for warning in warnings:
+        assert warning.startswith("private core imports"), f"unexpected validation warning: {warning!r}"
+        _, sep, remainder = warning.partition("): ")
+        assert sep == "): ", f"malformed private-import warning: {warning!r}"
+        hits_body = remainder.split(". Use ctx.*", 1)[0].strip()
+        hits = [item.strip() for item in hits_body.split("; ") if item.strip()]
+        assert hits, f"empty private-import hit list: {warning!r}"
+        for hit in hits:
+            assert not hit.startswith("and "), f"truncated private-import warning hit: {hit!r}"
+            loc, sp, target_mod = hit.partition(" ")
+            rel_file, colon, line_no = loc.rpartition(":")
+            assert sp == " ", f"malformed private-import entry: {hit!r}"
+            assert colon == ":", f"missing line separator in entry: {hit!r}"
+            assert line_no.isdigit(), f"non-numeric line number in entry: {hit!r}"
+            assert rel_file == "async_delivery.py", (
+                f"private core import leaked outside async_delivery.py: {hit!r}"
+            )
+            assert target_mod in _ALLOWED_PRIVATE_IMPORT_MODULES, (
+                f"disallowed private core import module in {hit!r}"
+            )
+
+
 def test_validate_plugin_dir_pm_declaration_and_install_scan(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Verify official Hermes admission checks, host-isolation readiness, and security scan."""
+    """Verify official Hermes admission checks, schema parity, host-isolation readiness, and security scan."""
     _require_hermes_runtime(tmp_path, monkeypatch)
+    import hermes_yaml as yaml
     from hermes_cli.plugin_validate import validate_plugin_dir
     from hermes_cli.plugins_install_scan import scan_plugin
     from pm.plugin_declarations import read_python_declaration
 
+    from config import ReflexionConfig
+
     report = validate_plugin_dir(PLUGIN_DIR)
     assert report.ok is True, f"validate_plugin_dir failures: {report.failures}"
     assert report.failures == []
-    # Documented exception: async_edit delivers its correction from the adapter's post-delivery
-    # slot (the same seam run_goals uses) via gateway.run / gateway.plugin_messages. It is guarded
-    # (try/except) and falls back to a direct post, so a future core change degrades rather than
-    # breaks. Every other private import stays a hard test failure.
-    _SEAM = ("gateway.run", "gateway.plugin_messages")
-    unexpected = [
-        w for w in report.warnings
-        if not (w.startswith("private core imports") and any(s in w for s in _SEAM))
-    ]
-    assert unexpected == [], f"unexpected warnings: {unexpected}"
+    _assert_only_allowed_private_imports(report.warnings)
+
+    # Verify the private-import parser itself rejects leaks in runtime.py or unapproved gateway modules.
+    with pytest.raises(AssertionError, match=r"outside async_delivery\.py"):
+        _assert_only_allowed_private_imports(
+            [
+                "private core imports (catalog rule 9): "
+                "async_delivery.py:10 gateway.run; runtime.py:42 gateway.run. Use ctx.*"
+            ]
+        )
+    with pytest.raises(AssertionError, match="disallowed private core import"):
+        _assert_only_allowed_private_imports(
+            [
+                "private core imports (catalog rule 9): "
+                "async_delivery.py:10 gateway.platforms.base. Use ctx.*"
+            ]
+        )
+
     assert report.isolation is not None
     assert report.isolation["verdict"] == "host"
     assert report.isolation["host_ready"] is True
     assert report.isolation["reasons"] == []
+
+    # ReflexionConfig <-> plugin.yaml config_schema parity check
+    manifest = yaml.safe_load((PLUGIN_DIR / "plugin.yaml").read_text(encoding="utf-8"))
+    schema = manifest["config_schema"]
+    default_cfg = ReflexionConfig()
+    cfg_fields = dataclasses.fields(ReflexionConfig)
+    assert set(schema.keys()) == {f.name for f in cfg_fields}
+    type_name_by_py: dict[type, str] = {bool: "bool", int: "int", float: "float", str: "str"}
+    for fld in cfg_fields:
+        val = getattr(default_cfg, fld.name)
+        entry = schema[fld.name]
+        assert entry["type"] == type_name_by_py[type(val)], f"type mismatch on {fld.name}"
+        assert entry["default"] == val, f"default mismatch on {fld.name}"
+        assert isinstance(entry.get("description"), str)
+        assert entry["description"].strip()
+    assert tuple(schema["stream_mode"]["choices"]) == STREAM_MODES
+    assert "async_edit" in schema["stream_mode"]["description"]
+    assert tuple(schema["correction_scope"]["choices"]) == CORRECTION_SCOPES
+    assert tuple(schema["cli_stream_patch_style"]["choices"]) == CLI_PATCH_STYLES
 
     decl = read_python_declaration(PLUGIN_DIR)
     assert decl.installs_packages is False
@@ -574,7 +639,8 @@ def test_plugin_host_subprocess_isolation_end_to_end(
         )
 
         host = getattr(mgr, "_plugin_host_instance", None)
-        assert host is not None and host.alive is True
+        assert host is not None
+        assert host.alive is True
 
         # Asymmetric auxiliary reasoning_effort defaults must cross the JSON-RPC subprocess boundary intact
         assert AUX_TASK_VERIFIER in mgr._aux_tasks
@@ -665,7 +731,8 @@ def _load_plugin_init_module() -> Any:
         "hermes_reflexion_compat_entry",
         PLUGIN_DIR / "__init__.py",
     )
-    assert spec is not None and spec.loader is not None
+    assert spec is not None
+    assert spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
@@ -1242,7 +1309,68 @@ def test_v012_reasoning_model_think_recovery_schema_coercion_and_diagnostic_code
         schema_name="reflexion.verifier",
     )
     assert ver_err is None
-    assert recovered_ver is not None and recovered_ver["flagged"] is True
+    assert recovered_ver is not None
+    assert recovered_ver["flagged"] is True
+
+    # 4c. Leading unbalanced quote prose before <think>, reverse/tail conclusion JSON precedence,
+    # and "corrections" normalization on "reflexion.reflect_patch".
+    unbalanced_prose_before_think = (
+        '[see "note] <think>{"flagged": true, "issues": [{"code": "EVIDENCE_CONTRADICTION", '
+        '"confidence": 0.99, "evidence_ref": "c1", "fix_directive": "scratchpad"}]}</think> '
+        '{"flagged": false, "issues": []}'
+    )
+    rec_unbalanced, _, err_unbalanced = _recover_or_classify_structured_output(
+        SimpleNamespace(text=unbalanced_prose_before_think, parsed=None),
+        schema_name="reflexion.verifier",
+    )
+    assert err_unbalanced is None
+    assert rec_unbalanced is not None
+    assert rec_unbalanced["flagged"] is False
+
+    leading_illustrative_then_conclusion = (
+        'Initial draft had {"flagged": true, "issues": [{"code": "EVIDENCE_CONTRADICTION", '
+        '"confidence": 0.99, "evidence_ref": "c1", "fix_directive": "wrong"}]}; '
+        're-checking ledger, final verdict is:\n{"flagged": false, "issues": []}'
+    )
+    rec_tail, _, err_tail = _recover_or_classify_structured_output(
+        SimpleNamespace(text=leading_illustrative_then_conclusion, parsed=None),
+        schema_name="reflexion.verifier",
+    )
+    assert err_tail is None
+    assert rec_tail is not None
+    assert rec_tail["flagged"] is False
+
+    rec_str_corr, _, err_str_corr = _recover_or_classify_structured_output(
+        SimpleNamespace(
+            text='{"reflection_lesson": "L", "patched_response": "P", "corrections": "42 nodes."}',
+            parsed=None,
+        ),
+        schema_name="reflexion.reflect_patch",
+    )
+    assert err_str_corr is None
+    assert rec_str_corr is not None
+    assert rec_str_corr["corrections"] == ["42 nodes."]
+
+    rec_mixed_corr, _, err_mixed_corr = _recover_or_classify_structured_output(
+        SimpleNamespace(
+            text='{"reflection_lesson": "L", "patched_response": "P", "corrections": ["a", 7, "b"]}',
+            parsed=None,
+        ),
+        schema_name="reflexion.reflect_patch",
+    )
+    assert err_mixed_corr is None
+    assert rec_mixed_corr is not None
+    assert rec_mixed_corr["corrections"] == ["a", "b"]
+
+    rec_bad_corr, _, err_bad_corr = _recover_or_classify_structured_output(
+        SimpleNamespace(
+            text='{"reflection_lesson": "L", "patched_response": "P", "corrections": 123}',
+            parsed=None,
+        ),
+        schema_name="reflexion.reflect_patch",
+    )
+    assert rec_bad_corr is None
+    assert err_bad_corr == ERR_LLM_SCHEMA_INVALID
 
     # End-to-end reflect_patch via real make_plugin_llm_for_test where <think>...</think> precedes
     # unfenced JSON whose patched_response contains literal "<think" (and fenced code snippet).
@@ -1305,10 +1433,10 @@ def test_v012_reasoning_model_think_recovery_schema_coercion_and_diagnostic_code
     assert _drive_turn("t-non-object") is None
     assert read_jsonl_tail(data_dir / "telemetry.jsonl", limit=1)[-1]["codes"] == [ERR_LLM_NON_OBJECT_JSON]
 
-    # Plain integer flagged=1 must NOT coerce to bool True -> ERR_LLM_NON_OBJECT_JSON
+    # Plain integer flagged=1 in a JSON object must NOT coerce to bool True -> ERR_LLM_SCHEMA_INVALID
     raw_reply.update(text='<think>done</think>\n{"flagged": 1, "issues": []}', tokens=400, exc=None)
     assert _drive_turn("t-int-flagged") is None
-    assert read_jsonl_tail(data_dir / "telemetry.jsonl", limit=1)[-1]["codes"] == [ERR_LLM_NON_OBJECT_JSON]
+    assert read_jsonl_tail(data_dir / "telemetry.jsonl", limit=1)[-1]["codes"] == [ERR_LLM_SCHEMA_INVALID]
 
     # 6. Nested schema ValidationError ({"flagged": True, "issues": [{"code": 123}]})
     # settles as verifier_error with ERR_LLM_SCHEMA_INVALID.
@@ -1607,9 +1735,10 @@ def test_prepopulated_ambient_plugin_manager_and_cross_test_zero_leak_isolation(
 
         def _should_never_be_called(**kw: Any) -> tuple[str, str, Any]:
             seen_kwargs.append(kw)
+            clean_msg = SimpleNamespace(content='{"flagged": false, "issues": []}')
             resp = SimpleNamespace(
                 model="m",
-                choices=[SimpleNamespace(message=SimpleNamespace(content='{"flagged": false, "issues": []}'))],
+                choices=[SimpleNamespace(message=clean_msg)],
                 usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5, total_tokens=15),
             )
             return ("openrouter", "m", resp)
