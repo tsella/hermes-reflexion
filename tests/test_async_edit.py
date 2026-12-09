@@ -24,7 +24,8 @@ class _FakeCtx:
 
 def _make_turn_state(platform: str = "telegram", cfg: ReflexionConfig | None = None,
                      created_mono: float | None = None) -> _TurnState:
-    cfg = cfg or ReflexionConfig(stream_mode="async_edit", correction_show_latency=True)
+    cfg = cfg or ReflexionConfig(stream_mode="async_edit", correction_show_latency=True,
+                                 correction_followup_delay_ms=0)
     ts = _TurnState(
         scope_key="scope",
         data_dir=Path("/tmp"),
@@ -60,7 +61,8 @@ def test_hard_contradiction_posts_decorated_followup():
     posted = _run(ts, ctx)
     assert len(posted) == 1
     text = posted[0]
-    assert "Slight correction to my previous message" in text
+    assert "Correction to my previous message" in text
+    assert "Slight" not in text
     assert "the value is 42" in text
     assert CORRECTION_MARKER in text
     assert "in " in text and "ms" in text  # latency shown when correction_show_latency=True
@@ -89,7 +91,7 @@ def test_non_deliverable_platform_does_not_post():
 
 def test_stale_correction_skipped_by_max_age():
     ctx = _FakeCtx()
-    cfg = ReflexionConfig(stream_mode="async_edit", async_edit_max_age_ms=1000)
+    cfg = ReflexionConfig(stream_mode="async_edit", async_edit_max_age_ms=1000, correction_followup_delay_ms=0)
     ts = _make_turn_state(cfg=cfg, created_mono=time.monotonic() - 5.0)  # 5s old > 1s cap
     ts.last_reason_codes = (EVIDENCE_CONTRADICTION,)
     assert _run(ts, ctx) == []
@@ -97,7 +99,7 @@ def test_stale_correction_skipped_by_max_age():
 
 def test_latency_hidden_when_flag_off():
     ctx = _FakeCtx()
-    cfg = ReflexionConfig(stream_mode="async_edit", correction_show_latency=False)
+    cfg = ReflexionConfig(stream_mode="async_edit", correction_show_latency=False, correction_followup_delay_ms=0)
     ts = _make_turn_state(cfg=cfg)
     ts.last_reason_codes = (EVIDENCE_CONTRADICTION,)
     posted = _run(ts, ctx)
@@ -111,6 +113,7 @@ def test_custom_template_body_substitution():
     cfg = ReflexionConfig(
         stream_mode="async_edit",
         correction_show_latency=False,
+        correction_followup_delay_ms=0,
         correction_followup_template="CORRECTION >>> {body}",
     )
     ts = _make_turn_state(cfg=cfg)

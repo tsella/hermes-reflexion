@@ -178,7 +178,11 @@ UNSUPPORTED_FABRICATION: Final[str] = "UNSUPPORTED_FABRICATION"
 HARD_CONTRADICTION_CODES: Final[frozenset[str]] = frozenset({EVIDENCE_CONTRADICTION})
 CORRECTION_MARKER: Final[str] = "♻️ corrected"
 DEFAULT_CORRECTION_SHOW_LATENCY: Final[bool] = True
-DEFAULT_CORRECTION_FOLLOWUP_TEMPLATE: Final[str] = "✏️ Slight correction to my previous message:\n\n{body}"
+DEFAULT_CORRECTION_FOLLOWUP_TEMPLATE: Final[str] = "✏️ Correction to my previous message:\n\n{body}"
+# Delay before posting the follow-up so the original reply finishes delivering first (ordering).
+DEFAULT_CORRECTION_FOLLOWUP_DELAY_MS: Final[int] = 2000
+MIN_CORRECTION_FOLLOWUP_DELAY_MS: Final[int] = 0
+MAX_CORRECTION_FOLLOWUP_DELAY_MS: Final[int] = 30000
 DEFAULT_ASYNC_EDIT_MAX_AGE_MS: Final[int] = 45000
 MIN_ASYNC_EDIT_MAX_AGE_MS: Final[int] = 1000
 MAX_ASYNC_EDIT_MAX_AGE_MS: Final[int] = 840000

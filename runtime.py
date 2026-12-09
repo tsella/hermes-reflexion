@@ -1670,9 +1670,14 @@ class ReflexionRuntime:
             post = getattr(self.ctx, "post_message", None)
             if not callable(post):
                 return
-            elapsed_ms = max(0, int((time.monotonic() - turn_state.created_mono) * 1000))
-            if elapsed_ms > int(cfg.async_edit_max_age_ms):
+            pre_ms = max(0, int((time.monotonic() - turn_state.created_mono) * 1000))
+            if pre_ms > int(cfg.async_edit_max_age_ms):
                 return
+            # Ordering: let the original reply finish delivering before posting the correction.
+            delay_ms = int(getattr(cfg, "correction_followup_delay_ms", 0) or 0)
+            if delay_ms > 0:
+                time.sleep(delay_ms / 1000.0)
+            elapsed_ms = max(0, int((time.monotonic() - turn_state.created_mono) * 1000))
             marker = CORRECTION_MARKER + (f" in {elapsed_ms}ms" if cfg.correction_show_latency else "")
             body = f"{str(corrected_text).rstrip()}\n\n{marker}"
             text = str(cfg.correction_followup_template).replace("{body}", body)

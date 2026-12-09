@@ -18,10 +18,13 @@ try:
         CONFIG_CACHE_TTL_SECONDS,
         DEFAULT_CLI_PATCH_STYLE,
         DEFAULT_ASYNC_EDIT_MAX_AGE_MS,
+        DEFAULT_CORRECTION_FOLLOWUP_DELAY_MS,
         DEFAULT_CORRECTION_FOLLOWUP_TEMPLATE,
         DEFAULT_CORRECTION_SHOW_LATENCY,
         MAX_ASYNC_EDIT_MAX_AGE_MS,
+        MAX_CORRECTION_FOLLOWUP_DELAY_MS,
         MIN_ASYNC_EDIT_MAX_AGE_MS,
+        MIN_CORRECTION_FOLLOWUP_DELAY_MS,
         DEFAULT_CROSS_SESSION_MEMORY,
         DEFAULT_ENABLE_IN_TURN_PRE_VERIFY,
         DEFAULT_ENABLE_LLM_VERIFIER,
@@ -66,10 +69,13 @@ except ImportError:
         CONFIG_CACHE_TTL_SECONDS,
         DEFAULT_CLI_PATCH_STYLE,
         DEFAULT_ASYNC_EDIT_MAX_AGE_MS,
+        DEFAULT_CORRECTION_FOLLOWUP_DELAY_MS,
         DEFAULT_CORRECTION_FOLLOWUP_TEMPLATE,
         DEFAULT_CORRECTION_SHOW_LATENCY,
         MAX_ASYNC_EDIT_MAX_AGE_MS,
+        MAX_CORRECTION_FOLLOWUP_DELAY_MS,
         MIN_ASYNC_EDIT_MAX_AGE_MS,
+        MIN_CORRECTION_FOLLOWUP_DELAY_MS,
         DEFAULT_CROSS_SESSION_MEMORY,
         DEFAULT_ENABLE_IN_TURN_PRE_VERIFY,
         DEFAULT_ENABLE_LLM_VERIFIER,
@@ -230,6 +236,7 @@ class ReflexionConfig:
     evaluate_subagents: bool = DEFAULT_EVALUATE_SUBAGENTS
     correction_show_latency: bool = DEFAULT_CORRECTION_SHOW_LATENCY
     correction_followup_template: str = DEFAULT_CORRECTION_FOLLOWUP_TEMPLATE
+    correction_followup_delay_ms: int = DEFAULT_CORRECTION_FOLLOWUP_DELAY_MS
     async_edit_max_age_ms: int = DEFAULT_ASYNC_EDIT_MAX_AGE_MS
 
     def __post_init__(self) -> None:
@@ -381,6 +388,16 @@ class ReflexionConfig:
         )
         object.__setattr__(
             self,
+            "correction_followup_delay_ms",
+            _as_int(
+                self.correction_followup_delay_ms,
+                DEFAULT_CORRECTION_FOLLOWUP_DELAY_MS,
+                minimum=MIN_CORRECTION_FOLLOWUP_DELAY_MS,
+                maximum=MAX_CORRECTION_FOLLOWUP_DELAY_MS,
+            ),
+        )
+        object.__setattr__(
+            self,
             "async_edit_max_age_ms",
             _as_int(
                 self.async_edit_max_age_ms,
@@ -400,6 +417,9 @@ class ReflexionConfig:
             ),
             correction_followup_template=_read_ctx_setting(
                 ctx, "correction_followup_template", DEFAULT_CORRECTION_FOLLOWUP_TEMPLATE
+            ),
+            correction_followup_delay_ms=_read_ctx_setting(
+                ctx, "correction_followup_delay_ms", DEFAULT_CORRECTION_FOLLOWUP_DELAY_MS
             ),
             async_edit_max_age_ms=_read_ctx_setting(
                 ctx, "async_edit_max_age_ms", DEFAULT_ASYNC_EDIT_MAX_AGE_MS
