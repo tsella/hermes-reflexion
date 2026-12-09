@@ -506,6 +506,9 @@ class EpisodicMemoryStore:
         ttl_seconds = max(1, int(ttl_hours)) * 3600.0
         now = time.time()
         cutoff = now - ttl_seconds
+        lock_file = self.path.with_name(f".{self.path.name}.lock")
+        if not self.path.exists() and not lock_file.exists():
+            return ""
 
         with path_lock(self.path):
             if not self.path.exists():
@@ -574,6 +577,14 @@ class EpisodicMemoryStore:
         ttl_seconds = max(1, int(ttl_hours)) * 3600.0
         now = time.time()
         cutoff = now - ttl_seconds
+        lock_file = self.path.with_name(f".{self.path.name}.lock")
+        if not self.path.exists() and not lock_file.exists():
+            return {
+                "active_buckets": 0,
+                "active_lessons": 0,
+                "expired_lessons": 0,
+                "by_reason_code": {},
+            }
 
         with path_lock(self.path):
             if not self.path.exists():

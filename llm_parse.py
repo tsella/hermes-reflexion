@@ -49,6 +49,7 @@ _THINK_CLOSE_TAG_RE_BY_NAME: Final[dict[str, re.Pattern[str]]] = {
     "think": re.compile(r"</think\s*>", re.IGNORECASE),
     "thinking": re.compile(r"</thinking\s*>", re.IGNORECASE),
 }
+_THINK_ANY_CLOSE_TAG_RE: Final[re.Pattern[str]] = re.compile(r"</think(?:ing)?\s*>", re.IGNORECASE)
 _JSON_STRING_PREDECESSORS: Final[frozenset[str]] = frozenset({"{", "[", ",", ":"})
 _JSON_STRING_SUCCESSORS: Final[frozenset[str]] = frozenset({":", ",", "}", "]"})
 
@@ -293,7 +294,9 @@ def _strip_think_outside_json_strings(raw_text: str) -> tuple[str, bool]:
                     has_unclosed_think = True
                     break
                 tag_key = open_match.group(1).lower()
-                close_match = _THINK_CLOSE_TAG_RE_BY_NAME[tag_key].search(raw_text, open_match.end())
+                close_match = _THINK_CLOSE_TAG_RE_BY_NAME[tag_key].search(
+                    raw_text, open_match.end()
+                ) or _THINK_ANY_CLOSE_TAG_RE.search(raw_text, open_match.end())
                 if close_match is None:
                     has_unclosed_think = True
                     break
@@ -302,6 +305,16 @@ def _strip_think_outside_json_strings(raw_text: str) -> tuple[str, bool]:
                 brace_depth = 0
                 prev_sig = ""
                 i = close_match.end()
+                continue
+
+            close_only = _THINK_ANY_CLOSE_TAG_RE.match(raw_text, i)
+            if close_only is not None:
+                tail = raw_text[close_only.end() :]
+                if "{" in tail or "[" in tail:
+                    out.clear()
+                    brace_depth = 0
+                    prev_sig = ""
+                i = close_only.end()
                 continue
 
         if ch == "{":

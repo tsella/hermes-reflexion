@@ -1001,3 +1001,203 @@ def test_async_reflector_10s_budget_not_starved_by_4500ms_verifier_or_foreground
     ev = read_jsonl_tail(data_dir / "telemetry.jsonl", limit=1)[-1]
     assert ev["outcome"] == OUTCOME_PATCHED
     assert ASYNC_FOLLOWUP_DIRECT in ev["codes"]
+
+
+def test_persistent_session_uninvoked_post_delivery_watchdog_and_inflight_grace(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Persistent sessions settle uninvoked post-delivery via watchdog while protecting slow sends."""
+    import threading
+
+    import async_delivery as ad_mod
+    import runtime as runtime_mod
+
+    monkeypatch.setattr(ad_mod, "POST_DELIVERY_WAIT_S", 0.10)
+    monkeypatch.setattr(runtime_mod, "POST_DELIVERY_WAIT_S", 0.10)
+    monkeypatch.setattr(ad_mod, "POST_DELIVERY_INFLIGHT_GRACE_S", 0.35)
+    monkeypatch.setattr(runtime_mod, "POST_DELIVERY_INFLIGHT_GRACE_S", 0.35)
+
+    # 1. Persistent session (NO on_session_finalize, NO close): uninvoked _deliver settles via watchdog.
+    data_dir = tmp_path / "data_watchdog"
+    adapter = _RealisticAdapter()
+    session_key = "tg:persistent-drop"
+    adapter._active_sessions[session_key] = types.SimpleNamespace(_hermes_run_generation=1)
+    sent_followups = _install_fake_gateway_seams(
+        monkeypatch,
+        adapter=adapter,
+        session_key=session_key,
+        turn_event=types.SimpleNamespace(_hermes_run_generation=1),
+    )
+    ctx = _MockRuntimeCtx(
+        data_dir,
+        {"stream_mode": "async_edit", "correction_followup_delay_ms": 0, "kpi_log_interval_turns": 0},
+        _hard_contradiction_llm,
+    )
+    rt = ReflexionRuntime(ctx)
+    try:
+        _drive_async_edit_turn(rt, turn_id="t-watchdog-persistent", platform="telegram")
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            events = read_jsonl_tail(data_dir / "telemetry.jsonl", limit=5)
+            if events:
+                break
+            time.sleep(0.02)
+        events = read_jsonl_tail(data_dir / "telemetry.jsonl", limit=5)
+        assert len(events) == 1
+        assert events[0]["outcome"] == OUTCOME_REFLECTED_ONLY
+        assert ASYNC_FOLLOWUP_SEND_FAILED in events[0]["codes"]
+        assert sent_followups == []
+        assert rt._pending_tickets == {}
+
+        # 2. Slow in-flight _deliver at POST_DELIVERY_WAIT_S receives grace and settles OUTCOME_PATCHED.
+        slow_key = "tg:slow-post"
+        adapter._active_sessions[slow_key] = types.SimpleNamespace(_hermes_run_generation=2)
+        fake_sc = sys.modules["gateway.session_context"]
+        fake_sc.bound_session_key = lambda: slow_key  # type: ignore[attr-defined]
+        fake_sc._SESSION_TURN_EVENT.set(types.SimpleNamespace(_hermes_run_generation=2))  # type: ignore[attr-defined]
+        fake_gwpm = sys.modules["gateway.plugin_messages"]
+        orig_post = fake_gwpm.post  # type: ignore[attr-defined]
+
+        async def _slow_post(target: Any, text: str, *, plugin_id: str) -> dict[str, Any]:
+            await asyncio.sleep(0.16)  # > 0.10s POST_DELIVERY_WAIT_S, < 0.10 + 0.35s grace
+            return await orig_post(target, text, plugin_id=plugin_id)
+
+        fake_gwpm.post = _slow_post  # type: ignore[attr-defined]
+        _drive_async_edit_turn(rt, turn_id="t-slow-inflight", platform="telegram")
+        wait_patch = time.monotonic() + 2.0
+        while len(ctx.seen_llm_calls) < 4 and time.monotonic() < wait_patch:
+            time.sleep(0.01)
+        cb_slow = adapter.pop_post_delivery_callback(slow_key, generation=2)
+        assert cb_slow is not None
+        asyncio.run(cb_slow())
+
+        events_after_slow = read_jsonl_tail(data_dir / "telemetry.jsonl", limit=5)
+        assert len(events_after_slow) == 2
+        assert events_after_slow[-1]["outcome"] == OUTCOME_PATCHED
+        assert ASYNC_FOLLOWUP_POST_DELIVERY in events_after_slow[-1]["codes"]
+        assert len(sent_followups) == 1
+
+        # 3. Cancelled _deliver task (asyncio.CancelledError) settles ticket immediately without hanging.
+        cancel_key = "tg:cancelled"
+        adapter._active_sessions[cancel_key] = types.SimpleNamespace(_hermes_run_generation=3)
+        fake_sc.bound_session_key = lambda: cancel_key  # type: ignore[attr-defined]
+        fake_sc._SESSION_TURN_EVENT.set(types.SimpleNamespace(_hermes_run_generation=3))  # type: ignore[attr-defined]
+
+        block_llm = threading.Event()
+        orig_llm_fn = ctx.llm.complete_structured
+
+        def _gated_llm(**kw: Any) -> dict[str, Any]:
+            block_llm.wait(timeout=2.0)
+            return orig_llm_fn(**kw)
+
+        ctx.llm = types.SimpleNamespace(complete_structured=_gated_llm)
+        _drive_async_edit_turn(rt, turn_id="t-cancelled-deliver", platform="telegram")
+        cb_cancel = adapter.pop_post_delivery_callback(cancel_key, generation=3)
+        assert cb_cancel is not None
+
+        async def _cancel_runner() -> None:
+            task = asyncio.create_task(cb_cancel())
+            await asyncio.sleep(0.02)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        asyncio.run(_cancel_runner())
+        block_llm.set()
+        rt.on_session_finalize(session_id="sess-1")
+
+        events_final = read_jsonl_tail(data_dir / "telemetry.jsonl", limit=10)
+        assert len(events_final) == 3
+        assert events_final[-1]["outcome"] == OUTCOME_REFLECTED_ONLY
+        assert ASYNC_FOLLOWUP_SEND_FAILED in events_final[-1]["codes"]
+        assert verify_kpi_partition(TelemetryManager(data_dir).read_snapshot()["kpis"]) is True
+    finally:
+        rt.close()
+
+
+def test_close_cancels_timers_and_queued_futures_without_post_after_unload_and_finalize_scopes_sessions(
+    tmp_path: Path,
+) -> None:
+    """Verify close() settles queued/in-flight turns & timers with 0 post-unload sends and session scope."""
+    import threading
+
+    # 1. Multi-session isolation: on_session_finalize(session_id="sess-A") MUST NOT cancel "sess-B" timer!
+    data_dir_iso = tmp_path / "data_session_iso"
+    ctx_iso = _MockRuntimeCtx(
+        data_dir_iso,
+        {"stream_mode": "async_edit", "correction_followup_delay_ms": 140, "kpi_log_interval_turns": 0},
+        _hard_contradiction_llm,
+    )
+    rt_iso = ReflexionRuntime(ctx_iso)
+    try:
+        _drive_async_edit_turn(rt_iso, turn_id="t-sess-b", session_id="sess-B", platform="telegram")
+        deadline = time.monotonic() + 2.0
+        while not rt_iso._pending_tickets and time.monotonic() < deadline:
+            time.sleep(0.01)
+        # Finalizing unrelated sess-A leaves sess-B's 140ms direct timer intact to deliver!
+        rt_iso.on_session_finalize(session_id="sess-A")
+        rt_iso.on_session_finalize(session_id="sess-B")
+        assert len(ctx_iso.posted) == 1
+        ev_b = read_jsonl_tail(data_dir_iso / "telemetry.jsonl", limit=5)
+        assert len(ev_b) == 1
+        assert ev_b[0]["outcome"] == OUTCOME_PATCHED
+    finally:
+        rt_iso.close()
+
+    # 2. Long pending direct Timer (20s) cancelled immediately by close() -> settles reflected_only, 0 posts.
+    data_dir_timer = tmp_path / "data_timer_close"
+    ctx_timer = _MockRuntimeCtx(
+        data_dir_timer,
+        {"stream_mode": "async_edit", "correction_followup_delay_ms": 20000, "kpi_log_interval_turns": 0},
+        _hard_contradiction_llm,
+    )
+    rt_timer = ReflexionRuntime(ctx_timer)
+    _drive_async_edit_turn(rt_timer, turn_id="t-20s-timer", platform="telegram")
+    deadline = time.monotonic() + 2.0
+    while len(ctx_timer.seen_llm_calls) < 2 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    time.sleep(0.03)
+    t_close = time.monotonic()
+    rt_timer.close()
+    assert (time.monotonic() - t_close) < 1.0
+    assert ctx_timer.posted == []
+    snap_timer = TelemetryManager(data_dir_timer).read_snapshot()
+    assert verify_kpi_partition(snap_timer["kpis"]) is True
+    assert snap_timer["kpis"]["turns_seen"] == 1
+    assert snap_timer["kpis"]["reflected_only"] == 1
+
+    # 3. 4 concurrent turns submitted (> ASYNC_AUDIT_MAX_WORKERS=2) with delay_ms=0 + close() mid-flight:
+    #    - queued turns cancelled via cancel_futures=True still settle kpi_committed=True
+    #    - in-flight turns waking after close() NEVER invoke ctx.post_message after unload!
+    data_dir_burst = tmp_path / "data_burst_close"
+    entered_workers = threading.Semaphore(0)
+    release_workers = threading.Event()
+
+    def _blocking_llm(**kw: Any) -> dict[str, Any]:
+        entered_workers.release()
+        release_workers.wait(timeout=2.0)
+        return _hard_contradiction_llm(**kw)
+
+    ctx_burst = _MockRuntimeCtx(
+        data_dir_burst,
+        {"stream_mode": "async_edit", "correction_followup_delay_ms": 0, "kpi_log_interval_turns": 0},
+        _blocking_llm,
+    )
+    rt_burst = ReflexionRuntime(ctx_burst)
+    for idx in range(4):
+        _drive_async_edit_turn(rt_burst, turn_id=f"t-burst-{idx}", session_id=f"s-{idx}", platform="telegram")
+
+    # Wait until both worker threads enter _blocking_llm (leaving 2 futures queued in executor).
+    assert entered_workers.acquire(timeout=2.0)
+    assert entered_workers.acquire(timeout=2.0)
+    rt_burst.close()
+    release_workers.set()
+    time.sleep(0.10)
+
+    # Zero post-unload sends, and all 4 turns settled cleanly in closed KPI partition!
+    assert ctx_burst.posted == []
+    snap_burst = TelemetryManager(data_dir_burst).read_snapshot()
+    assert verify_kpi_partition(snap_burst["kpis"]) is True
+    assert snap_burst["kpis"]["turns_seen"] == 4
+

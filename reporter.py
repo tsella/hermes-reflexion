@@ -791,6 +791,16 @@ def run_report_command(
             2,
         )
     eff_window = min(MAX_ROLLING_WINDOW, raw_window)
+    out_path: Path | None = None
+    if ns.export is not None:
+        out_path, err = _resolve_export_path(
+            ns.export,
+            default_data_dir=data_dir,
+            restrict_to_data_dir=restrict_export_to_data_dir,
+        )
+        if err or out_path is None:
+            return ReportCommandResult(f"Export rejected: {err}", 2)
+
     bundle = build_report_bundle(
         data_dir=data_dir,
         window=eff_window,
@@ -810,14 +820,7 @@ def run_report_command(
     else:
         rendered = render_text_report(bundle, section=ns.section)
 
-    if ns.export is not None:
-        out_path, err = _resolve_export_path(
-            ns.export,
-            default_data_dir=data_dir,
-            restrict_to_data_dir=restrict_export_to_data_dir,
-        )
-        if err or out_path is None:
-            return ReportCommandResult(f"Export rejected: {err}", 2)
+    if out_path is not None:
         try:
             _write_export_file(
                 out_path,

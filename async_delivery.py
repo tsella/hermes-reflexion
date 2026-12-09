@@ -27,6 +27,7 @@ except ImportError:
     import constants as _c  # type: ignore[no-redef]
 
 __all__ = [
+    "POST_DELIVERY_INFLIGHT_GRACE_S",
     "POST_DELIVERY_WAIT_S",
     "AsyncFollowupTicket",
     "PostDeliveryHandle",
@@ -40,6 +41,7 @@ __all__ = [
 ]
 
 POST_DELIVERY_WAIT_S: Final[float] = 25.0
+POST_DELIVERY_INFLIGHT_GRACE_S: Final[float] = 5.0
 _GATEWAY_REGISTER_TIMEOUT_S: Final[float] = 1.0
 _PLATFORM_CLEAN_RE: Final[re.Pattern[str]] = re.compile(r"[^a-z0-9_.-]")
 _SENTENCE_END_RE: Final[re.Pattern[str]] = re.compile(r"[.!?][\"')\]}]?(?=[ \t])")
@@ -200,6 +202,7 @@ class AsyncFollowupTicket:
     delivery_abandoned: bool = False
     awaiting_direct_timer: bool = False
     settled: bool = False
+    settled_code: str = ""
     timers: list[threading.Timer] = field(default_factory=list, repr=False)
 
     def add_timer(self, timer: threading.Timer) -> bool:
@@ -209,9 +212,22 @@ class AsyncFollowupTicket:
             self.timers.append(timer)
             return True
 
+    def attach_settlement(self, settle_fn: Callable[[bool, str], None]) -> bool:
+        """Bind deferred KPI settlement atomically; invoke immediately as failed if already closed."""
+        with self.lock:
+            already_settled = self.settled
+            closed_code = self.settled_code or _c.ASYNC_FOLLOWUP_SEND_FAILED
+            if not already_settled:
+                self.settle_fn = settle_fn
+        if already_settled:
+            settle_fn(False, closed_code)
+            return False
+        return True
+
     def mark_already_settled(self) -> None:
         with self.lock:
             self.settled = True
+            self.settle_fn = None
             timers = list(self.timers)
             self.timers.clear()
         for timer in timers:
@@ -227,8 +243,10 @@ class AsyncFollowupTicket:
             if self.settled:
                 return False
             self.settled = True
+            self.settled_code = code
             self.awaiting_direct_timer = False
             settle_cb = self.settle_fn
+            self.settle_fn = None
             timers = list(self.timers)
             self.timers.clear()
         for timer in timers:
@@ -298,6 +316,7 @@ def register_post_delivery(
     ticket: AsyncFollowupTicket,
     *,
     telemetry_mgr: Any = None,
+    is_closed_fn: Callable[[], bool] | None = None,
 ) -> bool:
     """Safely register a post-delivery callback without clobbering Hermes core generation slots."""
     target = handle.target
@@ -323,6 +342,11 @@ def register_post_delivery(
                 asyncio.wrap_future(ticket.patch_ready),
                 timeout=POST_DELIVERY_WAIT_S,
             )
+        except asyncio.CancelledError:
+            with ticket.lock:
+                ticket.delivery_abandoned = True
+            ticket.finish(delivered_ok=False, code=_c.ASYNC_FOLLOWUP_SEND_FAILED)
+            raise
         except Exception:
             with ticket.lock:
                 ticket.delivery_abandoned = True
@@ -330,6 +354,9 @@ def register_post_delivery(
             return
 
         if not patched or ticket.settled_event.is_set():
+            return
+        if is_closed_fn is not None and is_closed_fn():
+            await _finish_off_loop(False, _c.ASYNC_FOLLOWUP_SEND_FAILED)
             return
 
         ts = ticket.turn_state
@@ -349,6 +376,10 @@ def register_post_delivery(
             await _finish_off_loop(False, suppress_code or _c.ASYNC_FOLLOWUP_EMPTY)
             return
 
+        if ticket.settled_event.is_set() or (is_closed_fn is not None and is_closed_fn()):
+            await _finish_off_loop(False, _c.ASYNC_FOLLOWUP_SEND_FAILED)
+            return
+
         try:
             _gwpm = importlib.import_module("gateway.plugin_messages")
             result = await _gwpm.post(target, text, plugin_id=plugin_id)
@@ -366,6 +397,11 @@ def register_post_delivery(
                     via="post_delivery",
                 )
                 await _finish_off_loop(False, _c.ASYNC_FOLLOWUP_SEND_FAILED)
+        except asyncio.CancelledError:
+            with ticket.lock:
+                ticket.delivery_abandoned = True
+            ticket.finish(delivered_ok=False, code=_c.ASYNC_FOLLOWUP_SEND_FAILED)
+            raise
         except Exception as exc:
             _emit_delivery_failure(
                 telemetry_mgr,
@@ -487,6 +523,10 @@ def dispatch_direct_correction(
     is_closed_fn: Callable[[], bool] | None = None,
 ) -> None:
     """Deliver ``patched_text`` via ``ctx.post_message``, offloading ``delay_ms > 0`` to ``Timer``."""
+    if ticket.settled_event.is_set() or (is_closed_fn is not None and is_closed_fn()):
+        ticket.finish(delivered_ok=False, code=_c.ASYNC_FOLLOWUP_SEND_FAILED)
+        return
+
     ts = ticket.turn_state
     cfg = ts.cached_cfg.cfg
     corrected = choose_correction(

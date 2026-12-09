@@ -775,16 +775,6 @@ class TelemetryManager:
             ),
         }
 
-    def log_startup(self, *, version: str, stream_mode: str, hold_stream: bool) -> None:
-        """Emit a single low-volume ``INFO`` plugin startup milestone."""
-        log = logging.getLogger(LOGGER_NAME)
-        log.info(
-            "event=plugin_startup version=%s stream_mode=%s hold_stream=%s",
-            _sanitize_static_token(version, max_len=24),
-            _sanitize_static_token(stream_mode, max_len=24),
-            "true" if hold_stream else "false",
-        )
-
     def log_session_finalize_rollup(
         self,
         *,
@@ -836,6 +826,13 @@ class TelemetryManager:
 
     def read_snapshot(self) -> dict[str, Any]:
         """Read ``kpi_snapshot.json`` safely under ``path_lock``, self-healing if missing/corrupt."""
+        lock_file = self.snapshot_path.with_name(f".{self.snapshot_path.name}.lock")
+        if (
+            not self.snapshot_path.exists()
+            and not lock_file.exists()
+            and not self._has_telemetry_history()
+        ):
+            return self._empty_snapshot()
         with path_lock(self.snapshot_path):
             if self.snapshot_path.is_file():
                 valid = self._parse_valid_snapshot(read_json_safe(self.snapshot_path, None))

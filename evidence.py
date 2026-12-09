@@ -326,6 +326,10 @@ def escape_prompt_xml_tags(text: str) -> str:
         for ch in inner:
             if _is_invisible_tag_char(ch):
                 continue
+            if ch.isspace():
+                if probe_chars and probe_chars[-1] != " ":
+                    probe_chars.append(" ")
+                continue
             probe_chars.append(ch)
             if len(probe_chars) >= 48:
                 break

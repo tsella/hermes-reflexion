@@ -30,89 +30,59 @@ from pathlib import Path
 from typing import Any, Final
 
 try:
+    from . import async_delivery as _ad
+    from . import config as _cfg_mod
     from . import constants as _c
-    from .async_delivery import (
-        POST_DELIVERY_WAIT_S,
-        AsyncFollowupTicket,
-        choose_correction,
-        dispatch_direct_correction,
-        format_correction_followup,
-        is_host_isolated_context,
-        post_correction_sync,
-        register_post_delivery,
-        resolve_post_delivery,
-    )
-    from .config import CachedProfileConfig, ProfileConfigCache, ReflexionConfig, _as_bool
-    from .episodic_memory import EpisodicMemoryStore
-    from .evidence import (
-        EvidenceLedger,
-        PromptConstraints,
-        bridge_redact,
-        normalize_user_message,
-    )
-    from .llm_parse import (
-        _extract_llm_total_tokens,
-        _normalize_structured_payload,
-        _recover_or_classify_structured_output,
-        call_with_supported_kwargs,
-    )
-    from .reflector import build_pre_verify_nudge, run_reflector_and_gate
-    from .telemetry import TelemetryManager, TurnSettlement, hash_turn_ref
-    from .verifier import (
-        evaluate_tier0,
-        evaluate_tier1,
-        fail_open_return,
-        run_tier2_verifier,
-        strip_reflexion_echo_tags,
-    )
+    from . import episodic_memory as _em
+    from . import evidence as _ev
+    from . import llm_parse as _lp
+    from . import reflector as _ref
+    from . import telemetry as _tel
+    from . import verifier as _ver
 except ImportError:
+    import async_delivery as _ad  # type: ignore[no-redef]
+    import config as _cfg_mod  # type: ignore[no-redef]
     import constants as _c  # type: ignore[no-redef]
-    from async_delivery import (  # type: ignore[no-redef]
-        POST_DELIVERY_WAIT_S,
-        AsyncFollowupTicket,
-        choose_correction,
-        dispatch_direct_correction,
-        format_correction_followup,
-        is_host_isolated_context,
-        post_correction_sync,
-        register_post_delivery,
-        resolve_post_delivery,
-    )
-    from config import (  # type: ignore[no-redef]
-        CachedProfileConfig,
-        ProfileConfigCache,
-        ReflexionConfig,
-        _as_bool,
-    )
-    from episodic_memory import EpisodicMemoryStore  # type: ignore[no-redef]
-    from evidence import (  # type: ignore[no-redef]
-        EvidenceLedger,
-        PromptConstraints,
-        bridge_redact,
-        normalize_user_message,
-    )
-    from llm_parse import (  # type: ignore[no-redef]
-        _extract_llm_total_tokens,
-        _normalize_structured_payload,
-        _recover_or_classify_structured_output,
-        call_with_supported_kwargs,
-    )
-    from reflector import (  # type: ignore[no-redef]
-        build_pre_verify_nudge,
-        run_reflector_and_gate,
-    )
-    from telemetry import (  # type: ignore[no-redef]
-        TelemetryManager,
-        TurnSettlement,
-        hash_turn_ref,
-    )
-    from verifier import (  # type: ignore[no-redef]
-        evaluate_tier0,
-        evaluate_tier1,
-        fail_open_return,
-        run_tier2_verifier,
-        strip_reflexion_echo_tags,
-    )
+    import episodic_memory as _em  # type: ignore[no-redef]
+    import evidence as _ev  # type: ignore[no-redef]
+    import llm_parse as _lp  # type: ignore[no-redef]
+    import reflector as _ref  # type: ignore[no-redef]
+    import telemetry as _tel  # type: ignore[no-redef]
+    import verifier as _ver  # type: ignore[no-redef]
+
+POST_DELIVERY_INFLIGHT_GRACE_S = _ad.POST_DELIVERY_INFLIGHT_GRACE_S
+POST_DELIVERY_WAIT_S = _ad.POST_DELIVERY_WAIT_S
+AsyncFollowupTicket = _ad.AsyncFollowupTicket
+choose_correction = _ad.choose_correction
+dispatch_direct_correction = _ad.dispatch_direct_correction
+format_correction_followup = _ad.format_correction_followup
+is_host_isolated_context = _ad.is_host_isolated_context
+post_correction_sync = _ad.post_correction_sync
+register_post_delivery = _ad.register_post_delivery
+resolve_post_delivery = _ad.resolve_post_delivery
+CachedProfileConfig = _cfg_mod.CachedProfileConfig
+ProfileConfigCache = _cfg_mod.ProfileConfigCache
+ReflexionConfig = _cfg_mod.ReflexionConfig
+_as_bool = _cfg_mod._as_bool
+EpisodicMemoryStore = _em.EpisodicMemoryStore
+EvidenceLedger = _ev.EvidenceLedger
+PromptConstraints = _ev.PromptConstraints
+bridge_redact = _ev.bridge_redact
+normalize_user_message = _ev.normalize_user_message
+_extract_llm_total_tokens = _lp._extract_llm_total_tokens
+_normalize_structured_payload = _lp._normalize_structured_payload
+_recover_or_classify_structured_output = _lp._recover_or_classify_structured_output
+call_with_supported_kwargs = _lp.call_with_supported_kwargs
+build_pre_verify_nudge = _ref.build_pre_verify_nudge
+run_reflector_and_gate = _ref.run_reflector_and_gate
+TelemetryManager = _tel.TelemetryManager
+TurnSettlement = _tel.TurnSettlement
+hash_turn_ref = _tel.hash_turn_ref
+evaluate_tier0 = _ver.evaluate_tier0
+evaluate_tier1 = _ver.evaluate_tier1
+fail_open_return = _ver.fail_open_return
+run_tier2_verifier = _ver.run_tier2_verifier
+strip_reflexion_echo_tags = _ver.strip_reflexion_echo_tags
 
 # Allowlisted public Hermes helper in plugin_api.json (gateway.session_context:get_session_env)
 try:
@@ -135,6 +105,7 @@ AUX_TASK_REFLECTOR: str = _c.AUX_TASK_REFLECTOR
 ASYNC_AUDIT_MAX_WORKERS: Final[int] = 2
 ASYNC_AUDIT_MAX_PENDING: Final[int] = 32
 ASYNC_FINALIZE_MIN_WAIT_S: Final[float] = 5.0
+CLOSE_DRAIN_TIMEOUT_S: Final[float] = 0.5
 MAX_CACHED_TELEMETRY_SCOPES: Final[int] = 64
 MIN_DIRECT_WAIT_TIMEOUT_S: Final[float] = 0.05
 CIRCUIT_OPEN_CODE: Final[str] = "LLM_TIMEOUT_CIRCUIT_OPEN"
@@ -232,7 +203,7 @@ class ReflexionRuntime:
         # Bounded async_audit / async_edit worker pool & deferred follow-up tickets (P1-3).
         self._async_lock = threading.Lock()
         self._async_executor: concurrent.futures.ThreadPoolExecutor | None = None
-        self._async_futures: set[concurrent.futures.Future[Any]] = set()
+        self._async_futures: dict[concurrent.futures.Future[Any], _TurnState] = {}
         self._pending_tickets: dict[AsyncFollowupTicket, None] = {}
         self._async_pending_count: int = 0
         self._closed: bool = False
@@ -263,10 +234,12 @@ class ReflexionRuntime:
 
     def emit_startup_log(self, cfg: ReflexionConfig) -> None:
         """Emit the single low-volume ``INFO`` startup milestone without touching disk."""
+        raw_mode = getattr(cfg, "stream_mode", "")
+        safe_mode = raw_mode if raw_mode in _c.STREAM_MODES else "unknown"
         logging.getLogger(_c.LOGGER_NAME).info(
             "event=plugin_startup version=%s stream_mode=%s hold_stream=%s",
             _c.PLUGIN_VERSION,
-            cfg.stream_mode,
+            safe_mode,
             "true" if self.registered_hold_stream else "false",
         )
 
@@ -1169,7 +1142,8 @@ class ReflexionRuntime:
                     aux_stage_timeouts=aux_timeouts,
                 )
 
-            defer_patch_ticket.settle_fn = _deferred_settle
+            if not defer_patch_ticket.attach_settlement(_deferred_settle):
+                return None
             return patch_outcome.patched_text
 
         self._settle_turn(
@@ -1269,6 +1243,7 @@ class ReflexionRuntime:
                     delivery_handle,
                     ticket,
                     telemetry_mgr=telemetry_mgr,
+                    is_closed_fn=self._is_closed,
                 )
             has_delivery_channel = bool(
                 registered_post_delivery
@@ -1306,13 +1281,31 @@ class ReflexionRuntime:
                     if not patched:
                         ticket.mark_already_settled()
                     elif registered_post_delivery:
-                        watchdog = threading.Timer(
-                            POST_DELIVERY_WAIT_S,
-                            lambda: ticket.finish(
+                        def _on_post_delivery_watchdog() -> None:
+                            assert ticket is not None
+                            with ticket.lock:
+                                if ticket.settled:
+                                    return
+                                in_flight = ticket.delivery_started and not ticket.delivery_abandoned
+                            if in_flight:
+                                grace_timer = threading.Timer(
+                                    POST_DELIVERY_INFLIGHT_GRACE_S,
+                                    lambda: ticket.finish(
+                                        delivered_ok=False,
+                                        code=_c.ASYNC_FOLLOWUP_SEND_FAILED,
+                                    ),
+                                )
+                                grace_timer.daemon = True
+                                if ticket.add_timer(grace_timer):
+                                    with contextlib.suppress(Exception):
+                                        grace_timer.start()
+                                    return
+                            ticket.finish(
                                 delivered_ok=False,
                                 code=_c.ASYNC_FOLLOWUP_SEND_FAILED,
-                            ),
-                        )
+                            )
+
+                        watchdog = threading.Timer(POST_DELIVERY_WAIT_S, _on_post_delivery_watchdog)
                         watchdog.daemon = True
                         if ticket.add_timer(watchdog):
                             with contextlib.suppress(Exception):
@@ -1374,12 +1367,22 @@ class ReflexionRuntime:
             return
 
         with self._async_lock:
-            self._async_futures.add(fut)
+            self._async_futures[fut] = turn_state
 
         def _on_done(done_fut: concurrent.futures.Future[Any]) -> None:
             with self._async_lock:
-                self._async_futures.discard(done_fut)
+                self._async_futures.pop(done_fut, None)
                 self._async_pending_count = max(0, self._async_pending_count - 1)
+            if done_fut.cancelled():
+                if ticket is not None:
+                    ticket.mark_already_settled()
+                self._settle_turn(
+                    turn_state,
+                    outcome=_c.OUTCOME_SKIPPED,
+                    reason_codes=(_c.SKIP_ABORTED_OR_EMPTY,),
+                    total_ms=prior_overhead_ms,
+                    evidence_items=scrubbed_ledger.tool_call_count,
+                )
 
         fut.add_done_callback(_on_done)
 
@@ -1408,6 +1411,9 @@ class ReflexionRuntime:
 
     def _maybe_post_correction(self, turn_state: _TurnState, corrected_text: str) -> None:
         """Direct-post ``async_edit`` follow-up via ``ctx.post_message`` without worker sleep."""
+        closed_fn = getattr(self, "_is_closed", None)
+        if callable(closed_fn) and closed_fn():
+            return
         telemetry_fn = getattr(self, "_telemetry", None)
         telemetry_mgr = (
             telemetry_fn(turn_state.data_dir)
@@ -1421,7 +1427,6 @@ class ReflexionRuntime:
             post_correction_sync(self.ctx, turn_state, corrected_text, telemetry_mgr=telemetry_mgr)
             return
         dispose_fn = getattr(self, "_dispose_ticket", None)
-        closed_fn = getattr(self, "_is_closed", None)
         ticket = AsyncFollowupTicket(
             turn_state=turn_state,
             on_dispose=dispose_fn if callable(dispose_fn) else None,
@@ -2058,15 +2063,23 @@ class ReflexionRuntime:
             drain_timeout_s = max_async_s
 
         deadline = time.monotonic() + max(MIN_DIRECT_WAIT_TIMEOUT_S, drain_timeout_s)
-        with self._async_lock:
-            pending_futures = list(self._async_futures)
 
-        if pending_futures:
+        def _matches_session(ts: _TurnState) -> bool:
+            return not clean_sess or not ts.session_id or ts.session_id == clean_sess
+
+        with self._async_lock:
+            matched_futures = {
+                fut: ts for fut, ts in self._async_futures.items() if _matches_session(ts)
+            }
+
+        if matched_futures:
             wait_s = max(MIN_DIRECT_WAIT_TIMEOUT_S, deadline - time.monotonic())
-            concurrent.futures.wait(pending_futures, timeout=wait_s)
+            concurrent.futures.wait(list(matched_futures), timeout=wait_s)
 
         with self._async_lock:
-            pending_tickets = list(self._pending_tickets)
+            pending_tickets = [
+                tk for tk in self._pending_tickets if _matches_session(tk.turn_state)
+            ]
 
         for ticket in pending_tickets:
             with ticket.lock:
@@ -2080,6 +2093,18 @@ class ReflexionRuntime:
             if not ticket.settled_event.is_set():
                 ticket.finish(delivered_ok=False, code=_c.ASYNC_FOLLOWUP_SEND_FAILED)
 
+        for ts in matched_futures.values():
+            with ts.lock:
+                uncommitted = not ts.kpi_committed
+                created_mono = ts.created_mono
+            if uncommitted:
+                self._settle_turn(
+                    ts,
+                    outcome=_c.OUTCOME_VERIFIER_TIMEOUT,
+                    reason_codes=(_c.ERR_LLM_DEADLINE_TIMEOUT,),
+                    total_ms=max(0.0, (time.monotonic() - created_mono) * 1000.0),
+                )
+
         with contextlib.suppress(Exception):
             self._telemetry(data_dir).log_session_finalize_rollup(rolling_window=cfg.rolling_window)
 
@@ -2089,14 +2114,36 @@ class ReflexionRuntime:
             self._closed = True
             executor = self._async_executor
             self._async_executor = None
+            pending_futures = dict(self._async_futures)
             self._async_futures.clear()
             pending_tickets = list(self._pending_tickets)
             self._pending_tickets.clear()
             self._async_pending_count = 0
 
-        for ticket in pending_tickets:
-            ticket.finish(delivered_ok=False, code=_c.ASYNC_FOLLOWUP_SEND_FAILED)
-
         if executor is not None:
             with contextlib.suppress(Exception):
                 executor.shutdown(wait=False, cancel_futures=True)
+
+        running_futures = [fut for fut in pending_futures if not fut.done()]
+        if running_futures:
+            with contextlib.suppress(Exception):
+                concurrent.futures.wait(running_futures, timeout=CLOSE_DRAIN_TIMEOUT_S)
+
+        with self._async_lock:
+            late_tickets = list(self._pending_tickets)
+            self._pending_tickets.clear()
+
+        for ticket in (*pending_tickets, *late_tickets):
+            ticket.finish(delivered_ok=False, code=_c.ASYNC_FOLLOWUP_SEND_FAILED)
+
+        for ts in pending_futures.values():
+            with ts.lock:
+                uncommitted = not ts.kpi_committed
+                overhead_ms = ts.plugin_overhead_ms
+            if uncommitted:
+                self._settle_turn(
+                    ts,
+                    outcome=_c.OUTCOME_SKIPPED,
+                    reason_codes=(_c.SKIP_ABORTED_OR_EMPTY,),
+                    total_ms=overhead_ms,
+                )

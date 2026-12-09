@@ -315,7 +315,7 @@ def append_jsonl_rotating(
 
 
 def _read_jsonl_all_unlocked(path: Path) -> list[dict[str, Any]]:
-    if not path.is_file():
+    if path.is_symlink() or not path.is_file():
         return []
     rows: list[dict[str, Any]] = []
     try:
@@ -336,7 +336,7 @@ def _read_jsonl_all_unlocked(path: Path) -> list[dict[str, Any]]:
 
 
 def _read_jsonl_tail_unlocked(path: Path, limit: int) -> list[dict[str, Any]]:
-    if limit <= 0 or not path.is_file():
+    if limit <= 0 or path.is_symlink() or not path.is_file():
         return []
     matched_rev: list[dict[str, Any]] = []
     try:
@@ -382,6 +382,9 @@ def read_jsonl_tail(
 
     target = Path(path)
     rotated = target.with_name(f"{target.name}.1")
+    lock_file = target.with_name(f".{target.name}.lock")
+    if not target.exists() and (not include_rotated or not rotated.exists()) and not lock_file.exists():
+        return []
 
     with path_lock(target):
         if limit is None:

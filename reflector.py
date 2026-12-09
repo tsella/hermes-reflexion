@@ -277,7 +277,7 @@ def verify_candidate_patch(
             split_blocked=False,
         )
 
-    orig_len = len(orig)
+    orig_len = len(visible_orig)
     json_only = bool(getattr(constraints, "json_only", False))
     if orig_len > 0:
         cand_len = len(candidate_text)
@@ -289,12 +289,6 @@ def verify_candidate_patch(
                 split_blocked=False,
             )
         if original_hard_flag_count <= 0:
-            if length_ratio < PATCH_MIN_LENGTH_RATIO:
-                return GateCheckResult(
-                    accepted=False,
-                    rejection_code=GATE_LENGTH_DRIFT,
-                    split_blocked=False,
-                )
             if cli_append_note_mode:
                 max_allowed = max(
                     int(orig_len * PATCH_MAX_LENGTH_RATIO),
@@ -478,7 +472,7 @@ def _build_reflector_input(
     cli_append_note_mode: bool = False,
 ) -> str:
     evidence_digest = ledger.render_for_prompt(MAX_TOTAL_EVIDENCE_PROMPT_CHARS)
-    visible_resp = strip_think_blocks(fenced_response or "")
+    visible_resp = strip_reflexion_echo_tags(strip_think_blocks(fenced_response or ""))
     bounded_user = escape_prompt_xml_tags(
         elide_head_tail(user_text or "", MAX_USER_PROMPT_REFLECT_CHARS, head_ratio=2 / 3)
     )
@@ -502,7 +496,7 @@ def _build_reflector_input(
             retry_details.append(f"previous_candidate_chars={prior_candidate_len}")
         if split_cap is not None:
             retry_details.append(f"max_allowed_chars={split_cap}")
-        orig_len = len(fenced_response)
+        orig_len = len(visible_resp)
         if prior_rejection_code in (GATE_LENGTH_DRIFT, SPLIT_EDIT_GUARD) and orig_len > 0:
             if cli_append_note_mode:
                 note_max = _compute_note_max_chars(orig_len, len(visible_resp.rstrip()), split_cap)
@@ -798,6 +792,7 @@ def run_reflector_and_gate(
     )
     json_only = bool(getattr(constraints, "json_only", False))
     effective_append_note = bool(cli_append_note_mode and not json_only)
+    visible_orig_len = len(strip_reflexion_echo_tags(strip_think_blocks(fenced_response)))
 
     iter_timings: list[float] = []
     total_tokens = 0
@@ -830,14 +825,14 @@ def run_reflector_and_gate(
         scrubbed_input = bridge_redact(ctx, raw_input, force=True)
         instructions = _build_reflect_patch_instructions(
             constraints=constraints,
-            original_len=len(fenced_response),
+            original_len=visible_orig_len,
             original_hard_flag_count=original_hard_flag_count,
             split_cap=split_cap,
             cli_append_note_mode=effective_append_note,
             prior_rejection_code=prior_code,
         )
         patch_max_tokens = _compute_patch_max_tokens(
-            original_len=len(fenced_response),
+            original_len=visible_orig_len,
             split_cap=split_cap,
             cli_append_note_mode=effective_append_note,
         )

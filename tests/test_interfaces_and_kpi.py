@@ -813,6 +813,12 @@ def test_crash_truncated_jsonl_newline_self_healing_and_lock_refcount_eviction(t
     tail_rows = read_jsonl_tail(jsonl_path, limit=2, include_rotated=False)
     assert [r["seq"] for r in tail_rows] == [1, 2]
 
+    # Symlinked JSONL paths must never be read through by read_jsonl_tail.
+    sym_jsonl = tmp_path / "sym_telemetry.jsonl"
+    sym_jsonl.symlink_to(jsonl_path)
+    assert read_jsonl_tail(sym_jsonl, limit=None, include_rotated=False) == []
+    assert read_jsonl_tail(sym_jsonl, limit=2, include_rotated=False) == []
+
     # Active waiter refcount (> 0) must protect an unacquired lock from cache pruning at >= 1024 entries.
     key_hot = str((tmp_path / ".hot.lock").resolve(strict=False))
     lock_first = storage_mod._thread_lock_for(key_hot)
@@ -1074,6 +1080,13 @@ def test_sandbox_exports_bare_dir_empty_args_window_bounds_and_cli_exit_codes(
     captured = capsys.readouterr()
     assert "Export rejected:" in captured.err
     assert not (outside_dir / "sub" / "leak.md").exists()
+
+    # Pure read-only report on an empty directory creates ZERO .*.lock files or side effects.
+    empty_read_dir = tmp_path / "empty_read_only_dir"
+    empty_read_dir.mkdir()
+    assert reporter_main(["summary", f"--data-dir={empty_read_dir}"]) == 0
+    capsys.readouterr()
+    assert list(empty_read_dir.iterdir()) == []
 
     assert reporter_main(["summary", "--window=0"]) == 2
     assert "Invalid arguments:" in capsys.readouterr().err
