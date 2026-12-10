@@ -1,0 +1,2969 @@
+diff --git a/agent/codex_runtime.py b/agent/codex_runtime.py
+index ba3640fec3..9bc33b3eb0 100644
+--- a/agent/codex_runtime.py
++++ b/agent/codex_runtime.py
+@@ -777,2 +777,3 @@ def _transform_codex_reply(agent, turn, turn_id: Any) -> dict[str, Any]:
+     user never saw) are typed hidden for every history load."""
++    from session_rules.turns import strip_correction_marker
+     held = getattr(agent, "_hold_stream", False)
+@@ -784,4 +785,13 @@ def _transform_codex_reply(agent, turn, turn_id: Any) -> dict[str, Any]:
+     final_row = next((m for m in reversed(rows) if m.get("content") == turn.final_text), None)
+-    if transformed and final_row is not None:
+-        final_row["content"] = final
++    _tid = str(turn_id or getattr(agent, "_current_turn_id", "") or "")
++    if final_row is not None:
++        if transformed:
++            final_row["content"] = strip_correction_marker(final)
++        elif isinstance(final_row.get("content"), str):
++            final_row["content"] = strip_correction_marker(final_row["content"])
++        if _tid and not final_row.get("tool_calls"):
++            final_row["display_metadata"] = {
++                **(final_row.get("display_metadata") if isinstance(final_row.get("display_metadata"), dict) else {}),
++                "turn_id": _tid,
++            }
+     for message in rows if held else ():
+@@ -798,2 +808,3 @@ def run_codex_app_server_turn(agent, *, user_message: str, original_user_message
+     Returns the chat_completions result shape. The user message is ALREADY in ``messages`` — never append it again."""
++    from session_rules.turns import strip_correction_marker
+     # Defense in depth for compression.checkpoint_required: agent init refuses the combination, but
+@@ -818,2 +829,3 @@ def run_codex_app_server_turn(agent, *, user_message: str, original_user_message
+             final_response=f"Codex app-server turn failed: {exc}. Fall back to default runtime with `/model --runtime auto`.",
++            turn_id=str(turn_id or ""),
+         )
+@@ -832,3 +844,3 @@ def run_codex_app_server_turn(agent, *, user_message: str, original_user_message
+         agent, turn, messages, original_user_message=original_user_message, should_review_memory=should_review_memory,
+-        final_response=reply["final_response"],
++        final_response=strip_correction_marker(reply["final_response"]),
+     )
+@@ -837,3 +849,4 @@ def run_codex_app_server_turn(agent, *, user_message: str, original_user_message
+         # We flushed the projected rows ourselves (agent_persisted); the gateway must skip its own DB write.
+-        agent_persisted=True, codex_thread_id=turn.thread_id, codex_turn_id=turn.turn_id, **reply, **usage_result,
++        agent_persisted=True, codex_thread_id=turn.thread_id, codex_turn_id=turn.turn_id,
++        turn_id=str(turn_id or ""), **reply, **usage_result,
+     )
+@@ -845,2 +858,3 @@ def _turn_result(interrupt: tuple[bool, Any], messages: list[dict[str, Any]], *,
+     user_interrupted, interrupt_message = interrupt
++    turn_id = str(extra.pop("turn_id", "") or "")
+     return {
+@@ -849,3 +863,3 @@ def _turn_result(interrupt: tuple[bool, Any], messages: list[dict[str, Any]], *,
+         **({"interrupt_message": interrupt_message} if interrupt_message else {}),
+-        "error": error, **extra,
++        "error": error, "turn_id": turn_id, **extra,
+     }
+diff --git a/agent/session_persistence.py b/agent/session_persistence.py
+index 2c8bd69ba0..123d7a19dc 100644
+--- a/agent/session_persistence.py
++++ b/agent/session_persistence.py
+@@ -15,3 +15,3 @@ from agent.context_compressor import (
+ )
+-from session_rules.turns import user_originated_turn_view, sanitize_context
++from session_rules.turns import user_originated_turn_view, sanitize_context, strip_correction_marker
+ from agent.lazy_forward import forward as _forward, forward_static as _forward_static
+@@ -185,2 +185,14 @@ def _db_flush_row(agent, msg: dict, is_current_turn_user: bool) -> dict[str, Any
+     api_content = msg.get("api_content") if isinstance(msg.get("api_content"), str) else None
++    if role == "assistant":
++        if isinstance(content, str):
++            content = strip_correction_marker(content)
++            if msg.get("content") != content:
++                msg["content"] = content
++        if isinstance(api_content, str):
++            api_content = strip_correction_marker(api_content)
++            if msg.get("api_content") != api_content:
++                if api_content:
++                    msg["api_content"] = api_content
++                else:
++                    msg.pop("api_content", None)
+     timestamp = msg.get("timestamp")
+@@ -199,2 +211,14 @@ def _db_flush_row(agent, msg: dict, is_current_turn_user: bool) -> dict[str, Any
+         api_content = content
++    display_metadata = msg.get("display_metadata")
++    if (
++        role == "assistant"
++        and not msg.get("tool_calls")
++        and (tid := str(getattr(agent, "_current_turn_id", "") or ""))
++    ):
++        if not isinstance(display_metadata, dict) or "turn_id" not in display_metadata:
++            display_metadata = {
++                **(display_metadata if isinstance(display_metadata, dict) else {}),
++                "turn_id": tid,
++            }
++            msg["display_metadata"] = display_metadata
+     # Key order is the divert-JSONL wire order (divert_session_transcript_jsonl).
+@@ -209,3 +233,3 @@ def _db_flush_row(agent, msg: dict, is_current_turn_user: bool) -> dict[str, Any
+         "timestamp": timestamp, "api_content": api_content,
+-        "display_kind": _summary_display_kind(msg), "display_metadata": msg.get("display_metadata"),
++        "display_kind": _summary_display_kind(msg), "display_metadata": display_metadata,
+         # Load-bearing for restart drain-window recovery dedup.
+diff --git a/agent/turn_final_response.py b/agent/turn_final_response.py
+index e7dc097c64..93280b3ed3 100644
+--- a/agent/turn_final_response.py
++++ b/agent/turn_final_response.py
+@@ -23,3 +23,3 @@ from agent.turn_stop_gates import apply_stop_gates
+ from agent.turn_truncation import partial_result, repetition_copy
+-from session_rules.turns import _MERGED_PRIOR_CONTEXT_HEADER, classify_summary_content
++from session_rules.turns import _MERGED_PRIOR_CONTEXT_HEADER, classify_summary_content, strip_correction_marker
+ 
+@@ -431,12 +431,21 @@ def finish_text_response(
+     _transformed = False
++    _turn_id = str(getattr(agent, "_current_turn_id", "") or "")
+     if not getattr(agent, "_interrupt_requested", False):
+         final_response, _transformed, _ = apply_llm_output_transform(
+-            agent, final_response, turn_id=getattr(agent, "_current_turn_id", "") or "", logger=logger,
++            agent, final_response, turn_id=_turn_id, logger=logger,
+         )
++    _stored_final = strip_correction_marker(final_response)
+     if _transformed:
+         if _promoted:
+-            final_msg["api_content"] = final_response
++            final_msg["api_content"] = _stored_final
+         else:
+-            final_msg["content"] = final_response
+-    publish_held_final_row(agent, final_msg, final_response, _joined)
++            final_msg["content"] = _stored_final
++    elif isinstance(final_msg.get("content"), str):
++        final_msg["content"] = strip_correction_marker(final_msg["content"])
++    publish_held_final_row(agent, final_msg, _stored_final, _joined)
++    if _turn_id and not final_msg.get("tool_calls"):
++        final_msg["display_metadata"] = {
++            **(final_msg.get("display_metadata") if isinstance(final_msg.get("display_metadata"), dict) else {}),
++            "turn_id": _turn_id,
++        }
+ 
+diff --git a/agent/turn_finalizer.py b/agent/turn_finalizer.py
+index c1aaf0a6b6..869d69aed9 100644
+--- a/agent/turn_finalizer.py
++++ b/agent/turn_finalizer.py
+@@ -19,3 +19,3 @@ from agent.turn_failure_copy import exit_reason_failure, stamp_failure
+ from agent.context_compressor import _DB_PERSISTED_MARKER
+-from session_rules.turns import flatten_message_text
++from session_rules.turns import flatten_message_text, strip_correction_marker
+ from agent.message_metadata import append_message, stamp_message_timestamp
+@@ -240,3 +240,3 @@ def _recover_final_from_stream(agent, final_response, interrupted, failed) -> tu
+ 
+-def _close_transcript_tail(agent, messages, final_response, interrupted, _recovered_from_stream) -> None:
++def _close_transcript_tail(agent, messages, final_response, interrupted, _recovered_from_stream, *, turn_id="") -> None:
+     """Shape the transcript tail before the durable snapshot (scaffolding already dropped
+@@ -253,17 +253,12 @@ def _close_transcript_tail(agent, messages, final_response, interrupted, _recove
+     if final_response and not interrupted:
+-        # Some recovery/fallback paths return a real final_response without adding a closing assistant
+-        # message to the transcript (e.g. the partial-stream and prior-turn-content recovery ``break`` sites
+-        # in ``conversation_loop``). If persisted as-is, the durable session can end at a tool/user message
+-        # even though the caller — and the gateway platform — already saw a completed assistant response.
+-        # The next turn then replays a user-only backlog and the model re-answers every "unanswered"
+-        # message. Close the durable turn at the source, at the single chokepoint every recovery ``break``
+-        # flows through, so the invariant "delivered final_response ⇒ assistant row in transcript" holds
+-        # regardless of which path produced it. (#43849 / #44100) Compare content (not just role) so a
+-        # verification candidate that matches the final response is not duplicated at budget exhaustion.
+-        # (#65919 §7)
++        _stored_final = strip_correction_marker(final_response)
++        _tid = str(turn_id or getattr(agent, "_current_turn_id", "") or "")
+         _tail = messages[-1] if messages else None
+         if not isinstance(_tail, dict) or _tail.get("role") != "assistant":
+-            append_message(messages, {"role": "assistant", "content": final_response})
++            _new_row: dict[str, Any] = {"role": "assistant", "content": _stored_final}
++            if _tid:
++                _new_row["display_metadata"] = {"turn_id": _tid}
++            append_message(messages, _new_row)
+         elif (
+-            _tail.get("content") != final_response
++            _tail.get("content") != _stored_final
+             and _assistant_row_missing_visible_text(_tail)
+@@ -273,3 +268,8 @@ def _close_transcript_tail(agent, messages, final_response, interrupted, _recove
+             # blank row's content rather than append a second row.
+-            _tail["content"] = final_response
++            _tail["content"] = _stored_final
++            if _tid and not _tail.get("tool_calls"):
++                _tail["display_metadata"] = {
++                    **(_tail.get("display_metadata") if isinstance(_tail.get("display_metadata"), dict) else {}),
++                    "turn_id": _tid,
++                }
+             stamp_message_timestamp(_tail)
+@@ -277,2 +277,9 @@ def _close_transcript_tail(agent, messages, final_response, interrupted, _recove
+             agent._db_flush_scan_prefix = None
++        elif _tid and not _tail.get("tool_calls"):
++            _meta = _tail.get("display_metadata")
++            if not isinstance(_meta, dict) or "turn_id" not in _meta:
++                _tail["display_metadata"] = {
++                    **(_meta if isinstance(_meta, dict) else {}),
++                    "turn_id": _tid,
++                }
+ 
+@@ -287,3 +294,3 @@ def _close_transcript_tail(agent, messages, final_response, interrupted, _recove
+ 
+-def _store_rewrite_on_tail(agent, messages, raw, final) -> None:
++def _store_rewrite_on_tail(agent, messages, raw, final, *, turn_id="") -> None:
+     """A recovery exit whose text is already the unflushed tail row (the iteration-budget summary, a
+@@ -296,7 +303,15 @@ def _store_rewrite_on_tail(agent, messages, raw, final) -> None:
+         return
++    _stored_final = strip_correction_marker(final)
++    _stored_raw = strip_correction_marker(raw)
+     if tail.get("display_kind") == "hidden" and getattr(agent, "_hold_stream", False) is True:
+         del tail["display_kind"]
+-        if final != raw:
+-            tail.setdefault("api_content", raw)
+-    tail["content"] = final
++        if _stored_final != _stored_raw:
++            tail.setdefault("api_content", _stored_raw)
++    tail["content"] = _stored_final
++    _tid = str(turn_id or getattr(agent, "_current_turn_id", "") or "")
++    if _tid and not tail.get("tool_calls"):
++        tail["display_metadata"] = {
++            **(tail.get("display_metadata") if isinstance(tail.get("display_metadata"), dict) else {}),
++            "turn_id": _tid,
++        }
+ 
+@@ -762,4 +777,4 @@ def finalize_turn(
+             final_response, _, _ = apply_llm_output_transform(agent, final_response, turn_id=turn_id, logger=logger)
+-            _store_rewrite_on_tail(agent, messages, _raw, final_response)
+-        _close_transcript_tail(agent, messages, final_response, interrupted, _recovered_from_stream)
++            _store_rewrite_on_tail(agent, messages, _raw, final_response, turn_id=turn_id)
++        _close_transcript_tail(agent, messages, final_response, interrupted, _recovered_from_stream, turn_id=turn_id)
+         if not interrupted and not failed and not vetoed:
+@@ -856,2 +871,3 @@ def finalize_turn(
+         "session_id": agent.session_id,
++        "turn_id": str(turn_id or ""),
+     }
+@@ -902,3 +918,3 @@ def finalize_turn(
+     _mirror_turn_to_memory(
+-        agent, original_user_message=original_user_message, final_response=final_response,
++        agent, original_user_message=original_user_message, final_response=strip_correction_marker(final_response),
+         interrupted=interrupted, messages=messages, review_memory=_should_review_memory,
+diff --git a/gateway/platforms/base.py b/gateway/platforms/base.py
+index c4be2eb09a..4271fca9b3 100644
+--- a/gateway/platforms/base.py
++++ b/gateway/platforms/base.py
+@@ -4177,2 +4177,45 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
+         record_delivery(result)
++        delivery_meta = getattr(event, "_turn_delivery_meta", None)
++        _raw_res = getattr(result, "raw_response", None)
++        if (
++            self.gateway_runner is not None
++            and isinstance(delivery_meta, dict)
++            and delivery_meta.get("turn_id")
++            and (
++                getattr(result, "success", False)
++                or (isinstance(_raw_res, dict) and bool(_raw_res.get("partial_overflow")))
++            )
++        ):
++            from gateway.plugin_messages import (
++                DeliveredTurnReply,
++                extract_send_result_segment_ids,
++                record_delivered_turn_reply,
++            )
++            seg_ids, non_edit_reason = extract_send_result_segment_ids(
++                result,
++                delivery_adapter=delivery_adapter,
++                chat_id=str(event.source.chat_id),
++                text_content=text_content,
++            )
++            if is_ephemeral_response and not non_edit_reason:
++                non_edit_reason = "ephemeral_reply"
++            plat_val = (
++                event.source.platform.value
++                if hasattr(event.source.platform, "value")
++                else str(event.source.platform)
++            )
++            record_delivered_turn_reply(
++                self.gateway_runner,
++                str(delivery_meta["turn_id"]),
++                DeliveredTurnReply(
++                    session_key=str(delivery_meta.get("session_key") or session_key or ""),
++                    platform=plat_val,
++                    chat_id=str(event.source.chat_id),
++                    segment_ids=seg_ids,
++                    metadata=dict(metadata) if isinstance(metadata, dict) else None,
++                    reasoning_prefix=str(delivery_meta.get("reasoning_prefix") or ""),
++                    inline_footer=str(delivery_meta.get("inline_footer") or ""),
++                    non_editable_reason=non_edit_reason,
++                ),
++            )
+         if ephemeral_ttl and ephemeral_ttl > 0 and result.success and result.message_id:
+@@ -4396,2 +4439,28 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
+                         is_ephemeral_response, _ephemeral_ttl, _record_delivery)
++                elif (
++                    self.gateway_runner is not None
++                    and (_tts_caption_delivered or extracted.images or extracted.media_files or extracted.local_files)
++                    and isinstance((_delivery_meta := getattr(event, "_turn_delivery_meta", None)), dict)
++                    and _delivery_meta.get("turn_id")
++                ):
++                    from gateway.plugin_messages import DeliveredTurnReply, record_delivered_turn_reply
++                    _plat_val = (
++                        event.source.platform.value
++                        if hasattr(event.source.platform, "value")
++                        else str(event.source.platform)
++                    )
++                    record_delivered_turn_reply(
++                        self.gateway_runner,
++                        str(_delivery_meta["turn_id"]),
++                        DeliveredTurnReply(
++                            session_key=str(_delivery_meta.get("session_key") or session_key or ""),
++                            platform=_plat_val,
++                            chat_id=str(event.source.chat_id),
++                            segment_ids=(),
++                            metadata=dict(_final_thread_metadata) if isinstance(_final_thread_metadata, dict) else None,
++                            reasoning_prefix=str(_delivery_meta.get("reasoning_prefix") or ""),
++                            inline_footer=str(_delivery_meta.get("inline_footer") or ""),
++                            non_editable_reason="tts_caption" if _tts_caption_delivered else "media_only",
++                        ),
++                    )
+                 await self._deliver_attachments(
+diff --git a/gateway/plugin_messages.py b/gateway/plugin_messages.py
+index 032fb37fd9..abb60cde6f 100644
+--- a/gateway/plugin_messages.py
++++ b/gateway/plugin_messages.py
+@@ -15,7 +15,10 @@ from __future__ import annotations
+ 
++import asyncio
+ import logging
++import time
+ import uuid
++from collections.abc import Mapping
+ from contextlib import contextmanager
+ from contextvars import ContextVar
+-from dataclasses import dataclass
++from dataclasses import dataclass, replace
+ from typing import Any, Iterator, Optional
+@@ -38,2 +41,93 @@ class PostTarget:
+ 
++_MAX_DELIVERED_TURN_REPLIES = 32
++_EDIT_REPLY_DELIVERY_WAIT_S = 15.0
++_EDIT_REPLY_DELIVERY_POLL_S = 0.05
++
++
++@dataclass(frozen=True)
++class DeliveredTurnReply:
++    """Ordered segment IDs and display wrappers for one delivered assistant turn."""
++    session_key: str
++    platform: str
++    chat_id: str
++    segment_ids: tuple[str, ...]
++    metadata: Optional[dict[str, Any]] = None
++    reasoning_prefix: str = ""
++    inline_footer: str = ""
++    non_editable_reason: Optional[str] = None
++
++
++def _dedup_ordered_ids(items: Any) -> tuple[str, ...]:
++    out: list[str] = []
++    for item in items or ():
++        if item is None:
++            continue
++        s = str(item).strip()
++        if s and s != "__no_edit__" and s not in out:
++            out.append(s)
++    return tuple(out)
++
++
++def extract_send_result_segment_ids(
++    result: Any, *, delivery_adapter: Any = None, chat_id: str = "", text_content: str = "",
++) -> tuple[tuple[str, ...], Optional[str]]:
++    """Extract ordered message IDs from a non-streamed ``SendResult`` across platform adapters."""
++    if result is None:
++        return (), "send_failed"
++    raw = getattr(result, "raw_response", None)
++    if not getattr(result, "success", False):
++        if isinstance(raw, dict) and raw.get("partial_overflow"):
++            return (), "partial_overflow"
++        return (), "send_failed"
++    if isinstance(raw, dict) and raw.get("sent_as_file"):
++        return (), "sent_as_file"
++    if isinstance(raw, dict) and isinstance(raw.get("message_ids"), (list, tuple)) and raw["message_ids"]:
++        ids = _dedup_ordered_ids(raw["message_ids"])
++        return (ids, None) if ids else ((), "untracked_segments")
++    cont = getattr(result, "continuation_message_ids", None) or ()
++    if cont:
++        # WhatsApp send() stores chunks 1..K-1 in continuation_message_ids and chunk K in message_id.
++        ids = _dedup_ordered_ids([*cont, getattr(result, "message_id", None)])
++        return (ids, None) if ids else ((), "untracked_segments")
++    if delivery_adapter is not None and text_content:
++        try:
++            limit = int(delivery_adapter.max_message_length_for_chat(chat_id))
++            measure = delivery_adapter.message_len_fn_for_chat(chat_id)
++        except Exception:
++            limit = int(getattr(delivery_adapter, "MAX_MESSAGE_LENGTH", 4096) or 4096)
++            measure = getattr(delivery_adapter, "message_len_fn", len)
++        if not callable(measure):
++            measure = len
++        fmt = getattr(delivery_adapter, "format_message", None)
++        measured_candidates: list[str] = [text_content]
++        if callable(fmt):
++            try:
++                formatted = fmt(text_content)
++                if isinstance(formatted, str):
++                    measured_candidates.append(formatted)
++            except Exception:
++                pass
++        if isinstance(limit, int) and limit > 0 and any(measure(c) > limit for c in measured_candidates):
++            # Multi-chunk send that retained only the last chunk's ID (e.g. Slack): refuse partial tracking.
++            return (), "untracked_segments"
++    ids = _dedup_ordered_ids([getattr(result, "message_id", None)])
++    return (ids, None) if ids else ((), "untracked_segments")
++
++
++def record_delivered_turn_reply(runner: Any, turn_id: str, record: DeliveredTurnReply) -> None:
++    """Record *record* under ``(record.session_key, turn_id)`` (bounded FIFO of 32 turns)."""
++    clean_tid = str(turn_id or "").strip()
++    if runner is None or not clean_tid or not record.session_key:
++        return
++    session_state_fn = getattr(runner, "_session_state", None)
++    if not callable(session_state_fn):
++        return
++    replies = session_state_fn(record.session_key).conversation.delivered_turn_replies
++    replies.pop(clean_tid, None)
++    replies[clean_tid] = record
++    while len(replies) > _MAX_DELIVERED_TURN_REPLIES:
++        oldest = next(iter(replies))
++        replies.pop(oldest, None)
++
++
+ def _err(code: str, detail: str = "") -> dict:
+@@ -174 +268,375 @@ async def edit(target: PostTarget, message_id: Optional[str], text: str, *, plug
+     return result
++
++
++def _edit_reply_err(code: str, *, edited: bool = False, partial: bool = False) -> dict[str, Any]:
++    return {"ok": False, "edited": edited, "all_edited": False, "partial": partial, "error": code}
++
++
++def _is_partial_overflow(sent: Any) -> bool:
++    raw = getattr(sent, "raw_response", None)
++    return isinstance(raw, dict) and bool(raw.get("partial_overflow"))
++
++
++def _extract_edit_step_ids(seg_id: str, sent: Any) -> tuple[str, ...]:
++    raw = getattr(sent, "raw_response", None)
++    raw_ids = (
++        raw.get("message_ids")
++        if isinstance(raw, dict) and isinstance(raw.get("message_ids"), (list, tuple))
++        else ()
++    )
++    return _dedup_ordered_ids([
++        seg_id,
++        *raw_ids,
++        *(getattr(sent, "continuation_message_ids", None) or ()),
++        getattr(sent, "message_id", None) or seg_id,
++    ]) or (seg_id,)
++
++
++def _running_other_turn(state: Any, turn_id: str) -> bool:
++    """Return True if *state* is actively running or setting up a different turn than *turn_id*."""
++    turn_slot = getattr(state, "turn", None)
++    if turn_slot is None:
++        return False
++    agent = getattr(turn_slot, "agent", None)
++    if agent is not None:
++        try:
++            from gateway.run import _AGENT_PENDING_SENTINEL
++            if agent is _AGENT_PENDING_SENTINEL:
++                return True
++        except Exception:
++            pass
++    agent_tid = str(getattr(agent, "_current_turn_id", "") or "").strip()
++    if agent_tid and agent_tid != turn_id:
++        return True
++    running_ev_fn = getattr(turn_slot, "running_event", None)
++    ev = running_ev_fn() if callable(running_ev_fn) else getattr(turn_slot, "event", None)
++    meta = getattr(ev, "_turn_delivery_meta", None)
++    ev_tid = str(meta.get("turn_id") or "").strip() if isinstance(meta, dict) else ""
++    return bool(ev_tid and ev_tid != turn_id)
++
++
++def _compose_edited_reply_text(platform: str, raw_text: str, record: DeliveredTurnReply) -> str:
++    """Sanitize for egress, strip MEDIA:/directives/image tags, close code fences, and restore wrappers."""
++    from gateway.stream_consumer import GatewayStreamConsumer
++    from gateway.stream_consumer_fences import ensure_closed_code_fences
++
++    text = str(raw_text or "")
++    try:
++        from gateway.run import _sanitize_gateway_final_response
++        text = _sanitize_gateway_final_response(platform, text)
++    except Exception:
++        from agent.redact_phone_policy import redact_for_chat_egress
++        text = redact_for_chat_egress(text)
++    cleaned = ensure_closed_code_fences(GatewayStreamConsumer._clean_for_display(text)).strip()
++    if not cleaned:
++        return ""
++    if record.reasoning_prefix:
++        prefix = record.reasoning_prefix
++        if not cleaned.startswith(prefix.strip()):
++            sep = "" if prefix.endswith("\n") else "\n\n"
++            cleaned = f"{prefix}{sep}{cleaned}"
++    if record.inline_footer:
++        footer = record.inline_footer.strip()
++        if footer and not cleaned.endswith(footer):
++            cleaned = f"{cleaned}\n\n{footer}"
++    return cleaned
++
++
++def _split_for_formatted_edit(adapter: Any, chat_id: str, text: str) -> list[str]:
++    """Split *text* into fence-balanced chunks where both raw and ``format_message`` fit *adapter*'s limit."""
++    from gateway.platforms.helpers import split_text_fence_aware
++
++    try:
++        limit = int(adapter.max_message_length_for_chat(chat_id))
++        measure = adapter.message_len_fn_for_chat(chat_id)
++    except (AttributeError, TypeError, ValueError):
++        limit = int(getattr(adapter, "MAX_MESSAGE_LENGTH", 4096) or 4096)
++        measure = getattr(adapter, "message_len_fn", len)
++    if not callable(measure):
++        measure = len
++    if not isinstance(limit, int) or limit <= 0:
++        limit = 4096
++    fmt = getattr(adapter, "format_message", None)
++
++    def _max_measured(chunk: str) -> int:
++        val = int(measure(chunk))
++        if callable(fmt):
++            try:
++                formatted = fmt(chunk)
++                if isinstance(formatted, str):
++                    val = max(val, int(measure(formatted)))
++            except Exception:
++                pass
++        return val
++
++    if _max_measured(text) <= limit:
++        return [text]
++
++    budget = limit
++    min_budget = max(8, min(64, limit // 4))
++    chunks = [text]
++    for _ in range(8):
++        chunks = split_text_fence_aware(
++            text, budget, measure, prefer_paragraphs=False, balance_fences=True,
++        )
++        worst = max((_max_measured(c) for c in chunks), default=0)
++        if worst <= limit or budget <= min_budget:
++            break
++        step = max(2, min(16, budget // 6))
++        budget = max(min_budget, int(budget * limit / max(worst, limit + 1)) - step)
++    return chunks
++
++
++async def edit_reply(
++    runner: Any,
++    target: PostTarget,
++    turn_id: str,
++    text: str,
++    *,
++    session_key: str = "",
++    plugin_id: str = "",
++    wait_for_delivery: bool = True,
++) -> dict[str, Any]:
++    """Edit all delivered reply segments for *turn_id* in the session bound to *target*.
++    Zero-PII logging: never emits chat_id, message_id, session_key, turn_id, or raw adapter error strings."""
++    clean_tid = str(turn_id or "").strip()
++    sk = str(session_key or "").strip()
++    if runner is None or target is None or not sk:
++        return _edit_reply_err("no_conversation")
++    if not clean_tid:
++        return _edit_reply_err("turn_not_found")
++    if target.live is not None:
++        return _edit_reply_err("edit_unsupported")
++
++    peek_fn = getattr(runner, "_peek_session_state", None)
++    state = peek_fn(sk) if callable(peek_fn) else None
++    record: Optional[DeliveredTurnReply] = (
++        state.conversation.delivered_turn_replies.get(clean_tid)
++        if state is not None
++        else None
++    )
++    if record is None and wait_for_delivery and target.adapter is not None and callable(peek_fn):
++        active_map = getattr(target.adapter, "_active_sessions", None)
++        if isinstance(active_map, Mapping):
++            try:
++                from gateway.platforms.base_session_command import guard_under_commands
++            except Exception:
++                guard_under_commands = None  # type: ignore[assignment]
++            session_tasks = getattr(target.adapter, "_session_tasks", None)
++            cur_task = asyncio.current_task()
++            is_owner_task = (
++                isinstance(session_tasks, Mapping)
++                and cur_task is not None
++                and session_tasks.get(sk) is cur_task
++            )
++            if not is_owner_task:
++                wait_deadline = time.monotonic() + _EDIT_REPLY_DELIVERY_WAIT_S
++                while record is None and time.monotonic() < wait_deadline:
++                    raw_ev = active_map.get(sk)
++                    active_ev = (
++                        guard_under_commands(raw_ev)
++                        if callable(guard_under_commands)
++                        else raw_ev
++                    )
++                    if active_ev is None:
++                        break
++                    is_set_fn = getattr(active_ev, "is_set", None)
++                    if callable(is_set_fn) and bool(is_set_fn()):
++                        break
++                    if state is not None and _running_other_turn(state, clean_tid):
++                        break
++                    await asyncio.sleep(_EDIT_REPLY_DELIVERY_POLL_S)
++                    state = peek_fn(sk)
++                    record = (
++                        state.conversation.delivered_turn_replies.get(clean_tid)
++                        if state is not None
++                        else None
++                    )
++                if record is None:
++                    state = peek_fn(sk)
++                    record = (
++                        state.conversation.delivered_turn_replies.get(clean_tid)
++                        if state is not None
++                        else None
++                    )
++    if (
++        record is None
++        or str(record.chat_id) != str(target.chat_id)
++        or str(record.platform) != str(target.platform)
++    ):
++        return _edit_reply_err("turn_not_found")
++
++    adapter = target.adapter
++    if (
++        adapter is None
++        or record.non_editable_reason
++        or not record.segment_ids
++        or not _supports_edit(adapter)
++    ):
++        return _edit_reply_err("edit_unsupported")
++
++    composed = _compose_edited_reply_text(target.platform, text, record)
++    if not composed:
++        return _edit_reply_err("empty_content")
++
++    from gateway.run_turn_final_reconcile import _accepts_metadata
++
++    chat_id = str(target.chat_id)
++    effective_meta = record.metadata if record.metadata is not None else target.metadata
++    meta_kw = (
++        {"metadata": effective_meta}
++        if (effective_meta and _accepts_metadata(adapter.edit_message))
++        else {}
++    )
++
++    try:
++        if len(record.segment_ids) == 1 and getattr(adapter, "SPLITS_OVERSIZED_FINAL_EDIT", False) is True:
++            seg0 = record.segment_ids[0]
++            try:
++                sent = await adapter.edit_message(chat_id, seg0, composed, finalize=True, **meta_kw)
++            except Exception:
++                sent = None
++            if sent is not None and _is_partial_overflow(sent):
++                landed_tuple = _extract_edit_step_ids(seg0, sent)
++                state.conversation.delivered_turn_replies[clean_tid] = replace(record, segment_ids=landed_tuple)
++                logger.warning(
++                    "plugin_message plugin=%s op=edit_reply platform=%s error=partial_edit_failed",
++                    plugin_id, target.platform,
++                )
++                return _edit_reply_err("partial_edit_failed", edited=True, partial=True)
++            if sent is None or not getattr(sent, "success", False):
++                logger.debug(
++                    "plugin_message plugin=%s op=edit_reply platform=%s ok=False error=edit_refused",
++                    plugin_id, target.platform,
++                )
++                return _edit_reply_err("edit_refused")
++            new_tuple = _extract_edit_step_ids(seg0, sent)
++            state.conversation.delivered_turn_replies[clean_tid] = replace(record, segment_ids=new_tuple)
++            logger.debug(
++                "plugin_message plugin=%s op=edit_reply platform=%s ok=True segments=%d",
++                plugin_id, target.platform, len(new_tuple),
++            )
++            return {
++                "ok": True,
++                "edited": True,
++                "all_edited": True,
++                "partial": False,
++                "segment_ids": list(new_tuple),
++            }
++
++        chunks = _split_for_formatted_edit(adapter, chat_id, composed)
++        old_ids = list(record.segment_ids)
++        m_old = len(old_ids)
++        n_new = len(chunks)
++        collected_ids: list[str] = []
++
++        for idx in range(min(m_old, n_new)):
++            seg_id = old_ids[idx]
++            try:
++                sent = await adapter.edit_message(chat_id, seg_id, chunks[idx], finalize=True, **meta_kw)
++            except Exception:
++                sent = None
++            if sent is not None and _is_partial_overflow(sent):
++                for mid in _extract_edit_step_ids(seg_id, sent):
++                    if mid not in collected_ids:
++                        collected_ids.append(mid)
++                live_tuple = _dedup_ordered_ids([*collected_ids, *old_ids[idx + 1:]])
++                state.conversation.delivered_turn_replies[clean_tid] = replace(record, segment_ids=live_tuple)
++                logger.warning(
++                    "plugin_message plugin=%s op=edit_reply platform=%s error=partial_edit_failed",
++                    plugin_id, target.platform,
++                )
++                return _edit_reply_err("partial_edit_failed", edited=True, partial=True)
++            if sent is None or not getattr(sent, "success", False):
++                if idx == 0:
++                    logger.debug(
++                        "plugin_message plugin=%s op=edit_reply platform=%s ok=False error=edit_refused",
++                        plugin_id, target.platform,
++                    )
++                    return _edit_reply_err("edit_refused")
++                live_tuple = _dedup_ordered_ids([*collected_ids, *old_ids[idx:]])
++                state.conversation.delivered_turn_replies[clean_tid] = replace(record, segment_ids=live_tuple)
++                logger.warning(
++                    "plugin_message plugin=%s op=edit_reply platform=%s error=partial_edit_failed",
++                    plugin_id, target.platform,
++                )
++                return _edit_reply_err("partial_edit_failed", edited=True, partial=True)
++            for mid in _extract_edit_step_ids(seg_id, sent):
++                if mid not in collected_ids:
++                    collected_ids.append(mid)
++
++        if n_new > m_old:
++            send_meta = {**(effective_meta or {}), "_interim_send": True}
++            for idx in range(m_old, n_new):
++                try:
++                    sent = await adapter.send(chat_id, chunks[idx], metadata=send_meta)
++                except Exception:
++                    sent = None
++                if sent is not None and getattr(sent, "success", False):
++                    cont_ids, _reason = extract_send_result_segment_ids(
++                        sent, delivery_adapter=adapter, chat_id=chat_id, text_content=chunks[idx],
++                    )
++                    for mid in cont_ids:
++                        if mid not in collected_ids:
++                            collected_ids.append(mid)
++                if sent is None or not getattr(sent, "success", False) or _is_partial_overflow(sent):
++                    state.conversation.delivered_turn_replies[clean_tid] = replace(
++                        record, segment_ids=tuple(collected_ids)
++                    )
++                    logger.warning(
++                        "plugin_message plugin=%s op=edit_reply platform=%s error=partial_edit_failed",
++                        plugin_id, target.platform,
++                    )
++                    return _edit_reply_err("partial_edit_failed", edited=True, partial=True)
++
++        if n_new < m_old:
++            delete_fn = getattr(adapter, "delete_message", None)
++            surplus_slice = old_ids[n_new:]
++            for s_idx, surplus_id in enumerate(surplus_slice):
++                deleted = False
++                if callable(delete_fn):
++                    try:
++                        deleted = bool(await delete_fn(chat_id, surplus_id))
++                    except Exception:
++                        deleted = False
++                if not deleted:
++                    try:
++                        overwritten = await adapter.edit_message(
++                            chat_id, surplus_id, "♻️", finalize=True, **meta_kw,
++                        )
++                    except Exception:
++                        overwritten = None
++                    if (
++                        overwritten is None
++                        or not getattr(overwritten, "success", False)
++                        or _is_partial_overflow(overwritten)
++                    ):
++                        live_tuple = _dedup_ordered_ids([*collected_ids, *surplus_slice[s_idx:]])
++                        state.conversation.delivered_turn_replies[clean_tid] = replace(
++                            record, segment_ids=live_tuple
++                        )
++                        logger.warning(
++                            "plugin_message plugin=%s op=edit_reply platform=%s error=partial_edit_failed",
++                            plugin_id, target.platform,
++                        )
++                        return _edit_reply_err("partial_edit_failed", edited=True, partial=True)
++
++        new_tuple = tuple(collected_ids)
++        state.conversation.delivered_turn_replies[clean_tid] = replace(record, segment_ids=new_tuple)
++        logger.debug(
++            "plugin_message plugin=%s op=edit_reply platform=%s ok=True segments=%d",
++            plugin_id, target.platform, len(new_tuple),
++        )
++        return {
++            "ok": True,
++            "edited": True,
++            "all_edited": True,
++            "partial": False,
++            "segment_ids": list(new_tuple),
++        }
++    except Exception:
++        logger.warning(
++            "plugin_message plugin=%s op=edit_reply platform=%s error=edit_failed",
++            plugin_id, target.platform,
++        )
++        return _edit_reply_err("edit_failed")
+diff --git a/gateway/run_notifications.py b/gateway/run_notifications.py
+index 223050428d..f5dfee80f9 100644
+--- a/gateway/run_notifications.py
++++ b/gateway/run_notifications.py
+@@ -318,2 +318,3 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
+         session_key: Optional[str] = None, inbound_message_id: Optional[str] = None,
++        turn_id: str = "",
+     ) -> bool:
+@@ -331,3 +332,28 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
+         DECLINE returns True: that destination is not approved and must not be re-sent."""
++        from gateway.plugin_messages import (
++            DeliveredTurnReply,
++            _dedup_ordered_ids,
++            extract_send_result_segment_ids,
++            record_delivered_turn_reply,
++        )
+         from gateway.run import _strip_response_attachments_for_direct_send
++
++        _plat_val = source.platform.value if hasattr(source.platform, "value") else str(source.platform)
++        _clean_tid = str(turn_id or "").strip()
++
++        def _record_queued(seg_ids: tuple[str, ...], non_editable: Optional[str] = None) -> None:
++            if _clean_tid and session_key:
++                record_delivered_turn_reply(
++                    self,
++                    _clean_tid,
++                    DeliveredTurnReply(
++                        session_key=str(session_key),
++                        platform=_plat_val,
++                        chat_id=str(source.chat_id),
++                        segment_ids=seg_ids,
++                        metadata=dict(metadata) if isinstance(metadata, dict) else None,
++                        non_editable_reason=non_editable,
++                    ),
++                )
++
+         if text_already_delivered and session_key and getattr(stream_consumer, "delivery_uncertain", False) is True:
+@@ -339,2 +365,10 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
+                 session_key, response, adapter)
++        if text_already_delivered:
++            _uncertain = getattr(stream_consumer, "delivery_uncertain", False) is True
++            _raw_segs = getattr(stream_consumer, "delivered_segment_ids", ())
++            _segs = () if _uncertain or not isinstance(_raw_segs, (tuple, list)) else tuple(_raw_segs)
++            _record_queued(
++                _segs,
++                "delivery_uncertain" if _uncertain else ("untracked_segments" if not _segs else None),
++            )
+         if not text_already_delivered:
+@@ -362,2 +396,11 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
+                             _reconciled = True
++                            _raw = getattr(_edit_res, "raw_response", None)
++                            _raw_ids = _raw.get("message_ids") if isinstance(_raw, dict) and isinstance(_raw.get("message_ids"), (list, tuple)) else ()
++                            _rec_segs = _dedup_ordered_ids([
++                                _sc_msg_id,
++                                *_raw_ids,
++                                *(getattr(_edit_res, "continuation_message_ids", None) or ()),
++                                getattr(_edit_res, "message_id", None),
++                            ])
++                            _record_queued(_rec_segs, None if _rec_segs else "untracked_segments")
+                             logger.info(
+@@ -386,2 +429,5 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
+                     if not getattr(_sent, "success", False):
++                        _sent_raw = getattr(_sent, "raw_response", None)
++                        if isinstance(_sent_raw, dict) and _sent_raw.get("partial_overflow"):
++                            _record_queued((), "partial_overflow")
+                         # The text never landed. Report it undelivered and skip the attachments too:
+@@ -390,2 +436,9 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
+                         return False
++                    _sent_segs, _non_edit = extract_send_result_segment_ids(
++                        _sent,
++                        delivery_adapter=adapter,
++                        chat_id=str(source.chat_id),
++                        text_content=text_content,
++                    )
++                    _record_queued(_sent_segs, _non_edit)
+         # Failed turns deliver their (normalized failure) text but must not upload attachments as if
+diff --git a/gateway/run_turn.py b/gateway/run_turn.py
+index a52ae1feec..ccead9e4ef 100644
+--- a/gateway/run_turn.py
++++ b/gateway/run_turn.py
+@@ -1575,2 +1575,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
+             try:
++                _q_turn_id = str(
++                    (_delivery_result.get("turn_id") if isinstance(_delivery_result, dict) else None)
++                    or (result.get("turn_id") if isinstance(result, dict) else None)
++                    or ""
++                )
+                 _text_delivered = await self._deliver_queued_first_response(
+@@ -1583,2 +1588,3 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
+                     session_key=session_key, inbound_message_id=turn_ctx.inbound_message_id,
++                    turn_id=_q_turn_id,
+                 )
+@@ -1860,2 +1866,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
+             response["already_sent"], response["delivery_uncertain"] = True, getattr(_sc, "delivery_uncertain", False) is True
++            _seg_ids = getattr(_sc, "delivered_segment_ids", ())
++            response["_delivered_segment_ids"] = (
++                ()
++                if response["delivery_uncertain"] or not isinstance(_seg_ids, (tuple, list))
++                else tuple(_seg_ids)
++            )
+         elif not _transformed and _stale_finalized and _sc is not None:
+@@ -1883,5 +1895,13 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
+             # Transformed after streaming: edit the streamed message instead of sending a duplicate.
+-            if _sc.message_id:
++            if (
++                _sc.message_id
++                and _sc.message_id != "__no_edit__"
++                and getattr(_sc, "_turn_split_delivery", False) is not True
++            ):
++                _raw_final = response["final_response"]
++                _clean_fn = getattr(_sc, "_clean_for_display", None)
++                _cleaned = _clean_fn(_raw_final) if callable(_clean_fn) else _raw_final
++                _edit_content = _cleaned if isinstance(_cleaned, str) else _raw_final
+                 await edit_streamed_message(
+-                    _sc, source, response, response["final_response"], sk=_sk,
++                    _sc, source, response, _edit_content, sk=_sk,
+                     ok=("Edited streamed message %s for session %s to include plugin-transformed content.", _sc.message_id, _sk),
+diff --git a/gateway/run_turn_final_reconcile.py b/gateway/run_turn_final_reconcile.py
+index a65c164892..6bd0d1616e 100644
+--- a/gateway/run_turn_final_reconcile.py
++++ b/gateway/run_turn_final_reconcile.py
+@@ -133,2 +133,3 @@ async def edit_streamed_message(consumer: Any, source: Any, response: dict, cont
+     ``already_sent`` stays unset so the normal final send delivers the content."""
++    orig_msg_id = str(getattr(consumer, "message_id", "") or "")
+     try:
+@@ -145,2 +146,12 @@ async def edit_streamed_message(consumer: Any, source: Any, response: dict, cont
+         return
++    from gateway.plugin_messages import _dedup_ordered_ids
++
++    raw = getattr(result, "raw_response", None)
++    raw_ids = raw.get("message_ids") if isinstance(raw, dict) and isinstance(raw.get("message_ids"), (list, tuple)) else ()
++    response["_delivered_segment_ids"] = _dedup_ordered_ids([
++        orig_msg_id,
++        *raw_ids,
++        *(getattr(result, "continuation_message_ids", None) or ()),
++        getattr(result, "message_id", None),
++    ])
+     response["already_sent"] = True
+diff --git a/gateway/run_turn_persistence.py b/gateway/run_turn_persistence.py
+index 77f75e552e..337553a8bf 100644
+--- a/gateway/run_turn_persistence.py
++++ b/gateway/run_turn_persistence.py
+@@ -219,2 +219,4 @@ class GatewayTurnPersistenceMixin:
+         block = self._hmwa_reasoning_block(agent_result, response, source, _intentional_silence)
++        if block and isinstance(agent_result, dict):
++            agent_result["_reasoning_prefix"] = f"{block}\n\n"
+         return f"{block}\n\n{response}" if block else response
+@@ -636,2 +638,3 @@ class GatewayTurnPersistenceMixin:
+                 new_messages = agent_messages[history_len:] if len(agent_messages) > history_len else []
++                _tid = str(agent_result.get("turn_id") or "")
+                 if not new_messages:
+@@ -640,4 +643,7 @@ class GatewayTurnPersistenceMixin:
+                     if response:
++                        _asst_row: dict[str, Any] = {"role": "assistant", "content": str(response), "timestamp": ts}
++                        if _tid:
++                            _asst_row["display_metadata"] = {"turn_id": _tid}
+                         await store.append_to_transcript(
+-                            sid, {"role": "assistant", "content": response, "timestamp": ts},
++                            sid, _asst_row,
+                             skip_db=agent_persisted,
+@@ -648,3 +654,11 @@ class GatewayTurnPersistenceMixin:
+                     _user_msg_id_attached = False
+-                    for msg in new_messages:
++                    _final_asst_idx = next(
++                        (
++                            idx for idx in range(len(new_messages) - 1, -1, -1)
++                            if new_messages[idx].get("role") == "assistant"
++                            and not new_messages[idx].get("tool_calls")
++                        ),
++                        None,
++                    )
++                    for idx, msg in enumerate(new_messages):
+                         if msg.get("role") == "system":
+@@ -660,2 +674,9 @@ class GatewayTurnPersistenceMixin:
+                             _user_msg_id_attached = True
++                        if idx == _final_asst_idx and _tid:
++                            _meta = entry.get("display_metadata")
++                            if not isinstance(_meta, dict) or "turn_id" not in _meta:
++                                entry["display_metadata"] = {
++                                    **(_meta if isinstance(_meta, dict) else {}),
++                                    "turn_id": _tid,
++                                }
+                         await store.append_to_transcript(sid, entry, skip_db=agent_persisted)
+@@ -830,2 +851,32 @@ class GatewayTurnPersistenceMixin:
+             # /loop and /goal hooks that read the return value.
++            _tid = str(agent_result.get("turn_id") or "").strip()
++            if response and not _intentional_silence and session_key and _tid:
++                from gateway.plugin_messages import DeliveredTurnReply, record_delivered_turn_reply
++                _existing = (
++                    self._peek_session_state(session_key).conversation.delivered_turn_replies.get(_tid)
++                    if callable(getattr(self, "_peek_session_state", None)) and self._peek_session_state(session_key)
++                    else None
++                )
++                if _existing is None or "_delivered_segment_ids" in agent_result:
++                    _seg_ids = tuple(agent_result.get("_delivered_segment_ids") or ())
++                    _non_edit = (
++                        "delivery_uncertain"
++                        if agent_result.get("delivery_uncertain")
++                        else ("untracked_segments" if not _seg_ids else None)
++                    )
++                    _plat_val = source.platform.value if hasattr(source.platform, "value") else str(source.platform)
++                    record_delivered_turn_reply(
++                        self,
++                        _tid,
++                        DeliveredTurnReply(
++                            session_key=str(session_key),
++                            platform=_plat_val,
++                            chat_id=str(source.chat_id),
++                            segment_ids=_seg_ids,
++                            metadata=self._event_thread_metadata(event, source),
++                            reasoning_prefix=str(agent_result.get("_reasoning_prefix") or ""),
++                            inline_footer="",
++                            non_editable_reason=_non_edit,
++                        ),
++                    )
+             with suppress(Exception):
+@@ -834,2 +885,12 @@ class GatewayTurnPersistenceMixin:
+ 
++        if response and not _intentional_silence:
++            from gateway.runtime_footer import FooteredReply
++            _inline_footer = response.runtime_footer if isinstance(response, FooteredReply) else ""
++            with suppress(Exception):
++                event._turn_delivery_meta = {
++                    "turn_id": str(agent_result.get("turn_id") or ""),
++                    "session_key": str(session_key or ""),
++                    "reasoning_prefix": str(agent_result.get("_reasoning_prefix") or ""),
++                    "inline_footer": str(_inline_footer or ""),
++                }
+         return response
+diff --git a/gateway/run_turn_runner.py b/gateway/run_turn_runner.py
+index b4f8e64395..956785eeca 100644
+--- a/gateway/run_turn_runner.py
++++ b/gateway/run_turn_runner.py
+@@ -1616,2 +1616,3 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
+             "history_offset": history_offset, "compacted_in_place": compacted_in_place, "session_id": effective_session_id,
++            "turn_id": str(result.get("turn_id") or ""),
+             # Same rule as the direct API path (``_finish_turn_result``): the returned `messages` replaced the
+diff --git a/gateway/session_state.py b/gateway/session_state.py
+index 424bef292f..24d5c989cf 100644
+--- a/gateway/session_state.py
++++ b/gateway/session_state.py
+@@ -79,2 +79,3 @@ class ConversationState:
+     vc_last: Optional[str] = None  # last voice-channel context delivered
++    delivered_turn_replies: dict[str, Any] = field(default_factory=dict)  # turn_id -> DeliveredTurnReply (bounded 32)
+ 
+diff --git a/gateway/session_transcript.py b/gateway/session_transcript.py
+index b9f3294b9c..9743288331 100644
+--- a/gateway/session_transcript.py
++++ b/gateway/session_transcript.py
+@@ -12,2 +12,3 @@ import time
+ from agent.turn_context import extract_api_content_sidecar
++from session_rules.turns import strip_correction_marker
+ from typing import TYPE_CHECKING, Any, Dict, List, Optional
+@@ -71,2 +72,9 @@ def transcript_append_kwargs(session_id: str, message: dict[str, Any], *, fallba
+     timestamp = message.get("timestamp")
++    content = message.get("content")
++    api_content = extract_api_content_sidecar(message)
++    if is_assistant:
++        content = strip_correction_marker(content)
++        api_content = strip_correction_marker(api_content)
++        if api_content == content:
++            api_content = None
+     kwargs = {
+@@ -74,3 +82,3 @@ def transcript_append_kwargs(session_id: str, message: dict[str, Any], *, fallba
+         "role": message.get("role", "unknown"),
+-        "content": message.get("content"),
++        "content": content,
+         "tool_name": message.get("tool_name"),
+@@ -84,3 +92,3 @@ def transcript_append_kwargs(session_id: str, message: dict[str, Any], *, fallba
+         # persistence path or the next replay diverges.
+-        "api_content": extract_api_content_sidecar(message),
++        "api_content": api_content,
+         # Presentation typing ("internal_notification" for self-injected async-delegation/background
+diff --git a/gateway/stream_consumer.py b/gateway/stream_consumer.py
+index 3cb88b1a69..58a2aa9a2b 100644
+--- a/gateway/stream_consumer.py
++++ b/gateway/stream_consumer.py
+@@ -169,2 +169,3 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
+         self._last_segment_delivery: Optional[tuple[str, Optional[float], str, set[str]]] = None
++        self._last_segment_ordered_ids: list[str] = []
+         self._superseded_reply_ids: set[str] = set()
+@@ -215,2 +216,4 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
+         self._segment_preview_message_ids: set[str] = set()
++        self._segment_message_ids: list[str] = []
++        self._segment_ids_uncertain: bool = False
+         # The preview send timed out after the request left: it may be on screen, but unlike an
+@@ -293,2 +296,19 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
+ 
++    @property
++    def delivered_segment_ids(self) -> tuple[str, ...]:
++        """Ordered platform message IDs delivered for the turn-final segment, or ``()`` when untracked."""
++        if (
++            self._segment_ids_uncertain
++            or self._use_native_streaming
++            or getattr(self, "_delivery_ambiguous", False)
++            or getattr(self, "_delivery_uncertain", False)
++            or getattr(self, "_preview_uncertain", False)
++        ):
++            return ()
++        if self._segment_message_ids:
++            return tuple(self._segment_message_ids)
++        if self._message_id and self._message_id != "__no_edit__":
++            return (str(self._message_id),)
++        return ()
++
+     async def _notify_before_finalize(self) -> None:
+@@ -485,2 +505,3 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
+             self._last_segment_delivery = None
++            self._last_segment_ordered_ids = []
+             if self._message_id and self._message_id != "__no_edit__":
+@@ -490,2 +511,3 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
+                 )
++                self._last_segment_ordered_ids = list(self._segment_message_ids)
+         # Also clears the final flags: what we delivered was an interim preamble.  Safe:
+@@ -758,2 +780,5 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
+         if len(prior_ids) == 1 and self._display_payload(prior_text) == self._display_payload(final_raw):
++            self._segment_message_ids = list(self._last_segment_ordered_ids) or (
++                [str(message_id)] if message_id and message_id != "__no_edit__" else []
++            )
+             self._accumulated = self._stream_ledger = ""
+@@ -767,2 +792,3 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
+         self._segment_preview_message_ids = {message_id}
++        self._segment_message_ids = [str(message_id)] if message_id and message_id != "__no_edit__" else []
+         # Every replacement path, including fresh-final, owns only this segment.
+diff --git a/gateway/stream_consumer_ceiling.py b/gateway/stream_consumer_ceiling.py
+index 80c82ec5f7..99e4fdc074 100644
+--- a/gateway/stream_consumer_ceiling.py
++++ b/gateway/stream_consumer_ceiling.py
+@@ -170,2 +170,4 @@ class StreamCeilingMixin:
+         self._preview_message_ids -= set(stale)
++        self._segment_message_ids.clear()
++        self._segment_ids_uncertain = True
+         self._accumulated, self._message_id, self._last_sent_text = "", None, ""
+diff --git a/gateway/stream_consumer_fallback.py b/gateway/stream_consumer_fallback.py
+index c467365aca..88a7be589b 100644
+--- a/gateway/stream_consumer_fallback.py
++++ b/gateway/stream_consumer_fallback.py
+@@ -43,2 +43,3 @@ class StreamFallbackMixin:
+                 self._last_sent_text = text
++                self._segment_ids_uncertain = True
+                 return "__no_edit__"
+@@ -51,2 +52,3 @@ class StreamFallbackMixin:
+             self._last_sent_text = text
++            self._segment_ids_uncertain = True
+             return "__no_edit__"
+@@ -59,2 +61,3 @@ class StreamFallbackMixin:
+         self._track_preview_ids_from_result(result)
++        self._record_segment_ids_from_send(result)
+         self._already_sent = True
+@@ -74,2 +77,7 @@ class StreamFallbackMixin:
+         self._track_preview_ids_from_result(result)
++        self._record_segment_ids_from_send(result)
++        if self._message_id == "__no_edit__" or raw.get("delivery_uncertain"):
++            self._segment_ids_uncertain = True
++        else:
++            self._append_segment_id(self._message_id)
+         self._last_sent_text = prefix
+@@ -141,2 +149,3 @@ class StreamFallbackMixin:
+                     self._preview_message_ids.discard(message_id)
++                    self._remove_segment_ids([message_id])
+                     return True
+@@ -271,2 +280,3 @@ class StreamFallbackMixin:
+                 self._ceiling_note_unknown()
++                self._segment_ids_uncertain = True
+                 sent_any_chunk = True
+@@ -291,2 +301,3 @@ class StreamFallbackMixin:
+             self._ceiling_observe(result)
++            self._record_segment_ids_from_send(result)
+             sent_any_chunk = True
+@@ -303,2 +314,3 @@ class StreamFallbackMixin:
+                                         skip_sentinel=False, retry_on_false=True)
++            self._remove_segment_ids([stale_message_id])
+ 
+@@ -448,3 +460,7 @@ class StreamFallbackMixin:
+                                     retry_on_false=True)
++        self._remove_segment_ids(
++            set(stale_ids) - ({str(new_message_id)} if new_message_id else set())
++        )
+         self._segment_preview_message_ids = set()
++        self._record_segment_ids_from_send(result)
+         self._message_id = new_message_id or "__no_edit__"
+@@ -603,2 +619,4 @@ class StreamFallbackMixin:
+         self._preview_message_ids = set()
++        self._segment_message_ids.clear()
++        self._segment_ids_uncertain = False
+         self._message_id = None
+diff --git a/gateway/stream_consumer_transport.py b/gateway/stream_consumer_transport.py
+index 5fbc2560ae..573043b630 100644
+--- a/gateway/stream_consumer_transport.py
++++ b/gateway/stream_consumer_transport.py
+@@ -263,2 +263,50 @@ class StreamTransportMixin:
+ 
++    def _append_segment_id(self, message_id: Any) -> None:
++        """Append *message_id* in exact chronological send/edit order (order-preserving dedup)."""
++        if not message_id:
++            return
++        mid = str(message_id)
++        if mid == "__no_edit__":
++            self._segment_ids_uncertain = True
++            return
++        if mid not in self._segment_message_ids:
++            self._segment_message_ids.append(mid)
++
++    def _remove_segment_ids(self, stale_ids: Any) -> None:
++        """Remove deleted preview message IDs from the ordered segment list."""
++        drop = {str(x) for x in (stale_ids or ()) if x}
++        if drop:
++            self._segment_message_ids = [mid for mid in self._segment_message_ids if mid not in drop]
++
++    def _record_segment_ids_from_send(self, result: Any) -> None:
++        """Record ordered segment IDs from a ``send()`` result."""
++        raw = getattr(result, "raw_response", None)
++        if isinstance(raw, dict) and isinstance(raw.get("message_ids"), (list, tuple)) and raw["message_ids"]:
++            for mid in raw["message_ids"]:
++                self._append_segment_id(mid)
++            return
++        cont = getattr(result, "continuation_message_ids", None) or ()
++        if cont:
++            for mid in cont:
++                self._append_segment_id(mid)
++            self._append_segment_id(getattr(result, "message_id", None))
++            return
++        mid = getattr(result, "message_id", None)
++        if mid:
++            self._append_segment_id(mid)
++        else:
++            self._segment_ids_uncertain = True
++
++    def _record_segment_ids_from_edit(self, head_message_id: Optional[str], result: Any) -> None:
++        """Record ordered segment IDs from an ``edit_message()`` result (head ID first)."""
++        self._append_segment_id(head_message_id)
++        raw = getattr(result, "raw_response", None)
++        if isinstance(raw, dict) and isinstance(raw.get("message_ids"), (list, tuple)) and raw["message_ids"]:
++            for mid in raw["message_ids"]:
++                self._append_segment_id(mid)
++        for mid in (getattr(result, "continuation_message_ids", None) or ()):
++            self._append_segment_id(mid)
++        if getattr(result, "message_id", None):
++            self._append_segment_id(result.message_id)
++
+     def _track_preview_ids_from_result(self, result: Any) -> None:
+@@ -330,3 +378,10 @@ class StreamTransportMixin:
+             await self._delete_previews(stale_ids, skip=new_message_id, label="Fresh-final")
++            self._remove_segment_ids(
++                set(stale_ids) - ({str(new_message_id)} if new_message_id else set())
++            )
+             self._preview_message_ids = set()
++        if result is None:
++            self._segment_ids_uncertain = True
++        else:
++            self._record_segment_ids_from_send(result)
+         self._adopt_message_id(new_message_id)
+@@ -526,2 +581,3 @@ class StreamTransportMixin:
+             self._track_preview_ids_from_result(result)
++            self._record_segment_ids_from_send(result)
+         else:
+@@ -531,2 +587,3 @@ class StreamTransportMixin:
+             self._message_id = "__no_edit__"
++            self._segment_ids_uncertain = True
+         self._notify_new_message()
+@@ -553,2 +610,3 @@ class StreamTransportMixin:
+             return True
++        prev_mid = self._message_id
+         result = await self._edit_message(message_id=self._message_id, content=text,
+@@ -566,2 +624,3 @@ class StreamTransportMixin:
+         self._track_preview_ids_from_result(result)
++        self._record_segment_ids_from_edit(prev_mid, result)
+         # Oversized edit split across continuations: message_id is now the LAST
+@@ -605,2 +664,3 @@ class StreamTransportMixin:
+         self._message_id = "__no_edit__"
++        self._segment_ids_uncertain = True
+         return True
+@@ -650,4 +710,10 @@ class StreamTransportMixin:
+             # visible prefix so got_done sends the missing tail.
++            prev_mid = self._message_id
++            self._record_segment_ids_from_edit(prev_mid, result)
+             self._message_id = str(raw_response.get("last_message_id") or result.message_id
+                                    or self._message_id)
++            if self._message_id == "__no_edit__":
++                self._segment_ids_uncertain = True
++            else:
++                self._append_segment_id(self._message_id)
+             delivered_prefix = raw_response.get("delivered_prefix")
+@@ -657,2 +723,3 @@ class StreamTransportMixin:
+                 self._delivery_uncertain = self._preview_uncertain = True
++                self._segment_ids_uncertain = True
+             if isinstance(delivered_prefix, str) and delivered_prefix:
+diff --git a/hermes_cli/plugin_messages.py b/hermes_cli/plugin_messages.py
+index b00e17adbf..9760bf476e 100644
+--- a/hermes_cli/plugin_messages.py
++++ b/hermes_cli/plugin_messages.py
+@@ -12,3 +12,5 @@ import asyncio
+ import concurrent.futures
++import contextlib
+ import logging
++from collections.abc import Mapping
+ from typing import Any, Optional
+@@ -195 +197,382 @@ def post(ctx: Any, text: str) -> PluginMessage:
+     return handle
++
++
++def _edit_reply_err(code: str) -> dict[str, Any]:
++    return {"ok": False, "edited": False, "all_edited": False, "partial": False, "error": code}
++
++
++def _resolve_session_key_from_sid(
++    runner: Any, session_id: str, plugin_home: Any,
++) -> str:
++    """Resolve *session_id* (or its compression lineage tip) to an active gateway ``session_key``."""
++    clean_sid = str(session_id or "").strip()
++    if runner is None or not clean_sid:
++        return ""
++    session_store = getattr(runner, "session_store", None)
++    lookup_by_sid = getattr(session_store, "lookup_by_session_id", None)
++    if not callable(lookup_by_sid):
++        return ""
++    try:
++        entry = lookup_by_sid(clean_sid)
++        if entry is not None:
++            return str(getattr(entry, "session_key", "") or "").strip()
++        if plugin_home is not None:
++            from persistence_assembly import open_persistence, profile_scope
++            with open_persistence(profile_scope(home=plugin_home)) as store:
++                tip_fn = getattr(getattr(store, "lineage", None), "tip", None)
++                tip_sid = str(tip_fn(clean_sid) or "").strip() if callable(tip_fn) else ""
++            if tip_sid and tip_sid != clean_sid:
++                tip_entry = lookup_by_sid(tip_sid)
++                if tip_entry is not None:
++                    return str(getattr(tip_entry, "session_key", "") or "").strip()
++    except Exception:
++        return ""
++    return ""
++
++
++def _bound_sid_conflicts_with_arg(bound_sid: str, arg_sid: str, plugin_home: Any) -> bool:
++    """Return True if an active turn's *bound_sid* conflicts with explicit *arg_sid*."""
++    if not bound_sid or not arg_sid or bound_sid == arg_sid:
++        return False
++    if plugin_home is None:
++        return True
++    try:
++        from persistence_assembly import open_persistence, profile_scope
++        with open_persistence(profile_scope(home=plugin_home)) as store:
++            return not _same_compression_lineage(store, bound_sid, arg_sid)
++    except Exception:
++        return True
++
++
++async def _edit_reply_for(
++    ctx: Any, turn_id: str, text: str, session_key: str, route: Any, *, session_id: str = "",
++) -> dict[str, Any]:
++    plugin_id = str(getattr(ctx, "plugin_id", "") or "unknown")
++    runner, _loop = _gateway_loop()
++    if runner is None:
++        return _edit_reply_err("gateway_unavailable")
++    plugin_home = getattr(getattr(ctx, "_manager", None), "home_path", None)
++    sk = session_key
++    if not sk and session_id:
++        sk = await asyncio.to_thread(_resolve_session_key_from_sid, runner, session_id, plugin_home)
++    if not sk:
++        return _edit_reply_err("no_conversation")
++    from gateway import plugin_messages
++    target, refusal = await asyncio.to_thread(
++        plugin_messages.resolve,
++        runner,
++        session_key=sk,
++        route=route,
++        plugin_home=plugin_home,
++        plugin_id=plugin_id,
++    )
++    if target is None:
++        err_code = str((refusal or {}).get("error") or "no_conversation")
++        return _edit_reply_err(err_code)
++    return await plugin_messages.edit_reply(
++        runner,
++        target,
++        str(turn_id or ""),
++        str(text or ""),
++        session_key=sk,
++        plugin_id=plugin_id,
++    )
++
++
++async def aedit_reply(
++    ctx: Any, turn_id: str, text: str, *, session_key: str = "", session_id: str = "",
++) -> dict[str, Any]:
++    """``edit_reply`` for async code already running on the gateway event loop."""
++    from gateway.plugin_messages import bound_route
++    from gateway.session_context import bound_session_env, bound_session_key
++
++    bound_sk = str(bound_session_key() or "").strip()
++    arg_sk = str(session_key or "").strip()
++    if bound_sk and arg_sk and arg_sk != bound_sk:
++        return _edit_reply_err("no_conversation")
++    bound_sid = str(bound_session_env("HERMES_SESSION_ID") or "").strip()
++    arg_sid = str(session_id or "").strip()
++    plugin_home = getattr(getattr(ctx, "_manager", None), "home_path", None)
++    if bound_sid and arg_sid and bound_sid != arg_sid:
++        conflict = await asyncio.to_thread(_bound_sid_conflicts_with_arg, bound_sid, arg_sid, plugin_home)
++        if conflict:
++            return _edit_reply_err("no_conversation")
++    sk = bound_sk or arg_sk
++    return await _edit_reply_for(ctx, turn_id, text, sk, bound_route(), session_id=arg_sid)
++
++
++def edit_reply(
++    ctx: Any, turn_id: str, text: str, *, session_key: str = "", session_id: str = "",
++) -> dict[str, Any]:
++    """Edit the calling session's delivered assistant reply for *turn_id* from a worker thread or RPC."""
++    if _on_gateway_loop():
++        return _edit_reply_err("on_event_loop")
++    from gateway.plugin_messages import bound_route
++    from gateway.session_context import bound_session_env, bound_session_key
++
++    bound_sk = str(bound_session_key() or "").strip()
++    arg_sk = str(session_key or "").strip()
++    if bound_sk and arg_sk and arg_sk != bound_sk:
++        return _edit_reply_err("no_conversation")
++    bound_sid = str(bound_session_env("HERMES_SESSION_ID") or "").strip()
++    arg_sid = str(session_id or "").strip()
++    plugin_home = getattr(getattr(ctx, "_manager", None), "home_path", None)
++    if _bound_sid_conflicts_with_arg(bound_sid, arg_sid, plugin_home):
++        return _edit_reply_err("no_conversation")
++    sk = bound_sk or arg_sk
++    if not sk and not arg_sid:
++        return _edit_reply_err("no_conversation")
++    _runner, loop = _gateway_loop()
++    if loop is None:
++        return _edit_reply_err("gateway_unavailable")
++    route = bound_route()
++    future = asyncio.run_coroutine_threadsafe(
++        _edit_reply_for(ctx, turn_id, text, sk, route, session_id=arg_sid),
++        loop,
++    )
++    try:
++        return future.result(_TIMEOUT_S)
++    except concurrent.futures.TimeoutError:
++        return _edit_reply_err("timeout")
++    except Exception:
++        logger.warning(
++            "plugin_message plugin=%s op=edit_reply error=handoff_failed",
++            getattr(ctx, "plugin_id", "unknown"),
++        )
++        return _edit_reply_err("edit_failed")
++
++
++def _update_msg_err(code: str) -> dict[str, Any]:
++    return {"ok": False, "updated": False, "already_corrected": False, "error": code}
++
++
++def _same_compression_lineage(store: Any, sid_a: str, sid_b: str) -> bool:
++    if not sid_a or not sid_b:
++        return False
++    if sid_a == sid_b:
++        return True
++    lineage = getattr(store, "lineage", None)
++    tip_fn = getattr(lineage, "tip", None)
++    if not callable(tip_fn):
++        return False
++    try:
++        tip_a = str(tip_fn(sid_a) or sid_a)
++        tip_b = str(tip_fn(sid_b) or sid_b)
++        return tip_a == tip_b or tip_a == sid_b or tip_b == sid_a
++    except Exception:
++        return False
++
++
++def _sync_agent_session_messages(
++    agent: Any, turn_id: str, clean_text: str, res: Mapping[str, Any],
++) -> None:
++    if agent is None:
++        return
++    messages = getattr(agent, "_session_messages", None)
++    if not isinstance(messages, list):
++        return
++    snap = res.get("db_row_snapshot")
++    for msg in reversed(messages):
++        if not isinstance(msg, dict) or msg.get("role") != "assistant" or msg.get("tool_calls"):
++            continue
++        meta = msg.get("display_metadata")
++        if not isinstance(meta, dict) or meta.get("turn_id") != turn_id:
++            continue
++        msg["content"] = clean_text
++        msg.pop("api_content", None)
++        msg.pop("codex_message_items", None)
++        msg.pop("anthropic_content_blocks", None)
++        msg.pop("bedrock_content_blocks", None)
++        msg["display_metadata"] = {**meta, "reflexion_corrected": True}
++        if "_db_row_snapshot" in msg and isinstance(snap, str) and snap:
++            msg["_db_row_snapshot"] = snap
++        break
++
++
++def update_assistant_message(
++    ctx: Any, turn_id: str, text: str, *, session_key: str = "", session_id: str = "",
++) -> dict[str, Any]:
++    """Rewrite the calling session's persisted final assistant row for *turn_id* (marker-stripped)."""
++    from gateway.config import Platform
++    from gateway.session_context import bound_session_env, bound_session_key
++    from session_rules.turns import strip_correction_marker
++
++    plugin_id = str(getattr(ctx, "plugin_id", "") or "unknown")
++    clean_turn_id = str(turn_id or "").strip()
++    clean_text = strip_correction_marker(text).strip() if isinstance(text, str) else ""
++    if not clean_turn_id or not clean_text:
++        return _update_msg_err("invalid_input")
++
++    bound_sk = str(bound_session_key() or "").strip()
++    arg_sk = str(session_key or "").strip()
++    if bound_sk and arg_sk and arg_sk != bound_sk:
++        return _update_msg_err("no_conversation")
++    sk = bound_sk or arg_sk
++
++    bound_sid = str(bound_session_env("HERMES_SESSION_ID") or "").strip()
++    arg_sid = str(session_id or "").strip()
++    if bound_sid and arg_sid and arg_sid != bound_sid:
++        # Allowed only if proven to be in the same compression lineage below.
++        lineage_check_needed = True
++    else:
++        lineage_check_needed = False
++
++    manager = getattr(ctx, "_manager", None)
++    plugin_home = getattr(manager, "home_path", None)
++    runner, _loop = _gateway_loop()
++    if runner is None:
++        try:
++            from gateway.run import _gateway_runner_ref
++            candidate = _gateway_runner_ref()
++            if (
++                candidate is not None
++                and getattr(candidate, "session_store", None) is not None
++                and (sk or arg_sid)
++            ):
++                runner = candidate
++        except ImportError:
++            runner = None
++    if not sk and arg_sid and runner is not None:
++        sk = _resolve_session_key_from_sid(runner, arg_sid, plugin_home)
++
++    with contextlib.ExitStack() as stack:
++        try:
++            if runner is not None and sk:
++                session_store = getattr(runner, "session_store", None)
++                if session_store is None:
++                    return _update_msg_err("no_conversation")
++                entry = session_store.lookup_by_session_key(sk)
++                if entry is None:
++                    return _update_msg_err("no_conversation")
++                if getattr(entry, "origin", None) is not None:
++                    from gateway.session_identity import replace_source
++                    source = replace_source(runner._restored_source(entry))
++                    if source.platform == Platform.LOCAL:
++                        if runner._plugin_local_session(
++                            source, sk, plugin_home=plugin_home, plugin_id=plugin_id,
++                        ) is None:
++                            return _update_msg_err("no_conversation")
++                    elif not runner._plugin_messaging_session_owned(
++                        sk, plugin_home=plugin_home, plugin_id=plugin_id,
++                    ):
++                        return _update_msg_err("no_conversation")
++                elif not runner._plugin_messaging_session_owned(
++                    sk, plugin_home=plugin_home, plugin_id=plugin_id,
++                ):
++                    return _update_msg_err("no_conversation")
++
++                store = None
++                persist_for_key = getattr(session_store, "_persistence_for_key", None)
++                if callable(persist_for_key):
++                    store = persist_for_key(sk)
++                if store is None:
++                    store = getattr(session_store, "persistence", None) or getattr(runner, "persistence", None)
++                if plugin_home is not None:
++                    from pathlib import Path
++                    store_dir = getattr(getattr(store, "scope", None), "profile_dir", None)
++                    if store is None or (
++                        store_dir is not None
++                        and Path(store_dir).resolve() != Path(plugin_home).resolve()
++                    ):
++                        from persistence_assembly import open_persistence, profile_scope
++                        store = stack.enter_context(open_persistence(profile_scope(home=plugin_home)))
++                if store is None:
++                    return _update_msg_err("store_unavailable")
++
++                entry_sid = str(getattr(entry, "session_id", "") or "").strip()
++                if not entry_sid:
++                    return _update_msg_err("no_conversation")
++                if arg_sid and not _same_compression_lineage(store, arg_sid, entry_sid):
++                    return _update_msg_err("no_conversation")
++                if lineage_check_needed and not _same_compression_lineage(store, bound_sid, arg_sid):
++                    return _update_msg_err("no_conversation")
++
++                target_sid = arg_sid or entry_sid
++                res = store.messages.update_assistant_message(target_sid, clean_turn_id, clean_text)
++                if res.get("updated"):
++                    cache = getattr(runner, "_agent_cache", None)
++                    cache_lock = getattr(runner, "_agent_cache_lock", None)
++                    if isinstance(cache, dict):
++                        with (cache_lock if cache_lock is not None else contextlib.nullcontext()):
++                            cached_entry = cache.get(sk)
++                            cached_agent = (
++                                cached_entry[0]
++                                if isinstance(cached_entry, tuple) and cached_entry
++                                else cached_entry
++                            )
++                            _sync_agent_session_messages(cached_agent, clean_turn_id, clean_text, res)
++                return {
++                    "ok": True,
++                    "updated": bool(res.get("updated")),
++                    "already_corrected": bool(res.get("already_corrected")),
++                    "row_id": res.get("row_id"),
++                }
++
++            # Classic CLI / non-gateway fallback
++            cli_agent = getattr(getattr(manager, "_cli_ref", None), "agent", None)
++            cli_sid = str(getattr(cli_agent, "session_id", "") or "").strip()
++            if sk and not cli_sid and not bound_sid and not arg_sid:
++                return _update_msg_err("gateway_unavailable")
++
++            store = None
++            if cli_agent is not None:
++                try:
++                    from agent.agent_init_session import agent_interface
++                    store = agent_interface(cli_agent)
++                except Exception:
++                    store = None
++            if store is None and plugin_home is not None:
++                from persistence_assembly import open_persistence, profile_scope
++                store = stack.enter_context(open_persistence(profile_scope(home=plugin_home)))
++            if store is None:
++                cli_db = getattr(cli_agent, "_session_db", None)
++                if cli_db is not None and callable(getattr(cli_db, "update_assistant_message", None)):
++                    anchor_sid = cli_sid or bound_sid
++                    if not anchor_sid or (arg_sid and arg_sid != anchor_sid):
++                        return _update_msg_err("no_conversation")
++                    res = cli_db.update_assistant_message(anchor_sid, clean_turn_id, clean_text)
++                    if res.get("updated"):
++                        _sync_agent_session_messages(cli_agent, clean_turn_id, clean_text, res)
++                    return {
++                        "ok": True,
++                        "updated": bool(res.get("updated")),
++                        "already_corrected": bool(res.get("already_corrected")),
++                        "row_id": res.get("row_id"),
++                    }
++                return _update_msg_err("store_unavailable")
++
++            anchor_sid = cli_sid or bound_sid
++            if anchor_sid:
++                if cli_sid and bound_sid and not _same_compression_lineage(store, cli_sid, bound_sid):
++                    return _update_msg_err("no_conversation")
++                if arg_sid and not _same_compression_lineage(store, arg_sid, anchor_sid):
++                    return _update_msg_err("no_conversation")
++                target_sid = arg_sid or anchor_sid
++            elif arg_sid and plugin_home is not None:
++                # Host-isolated RPC without contextvars: scoped strictly to plugin_home's own store.
++                if store.sessions.get(arg_sid) is None:
++                    return _update_msg_err("no_conversation")
++                target_sid = arg_sid
++            else:
++                return _update_msg_err("no_conversation")
++
++            if store.sessions.get(target_sid) is None and (
++                not anchor_sid or store.sessions.get(anchor_sid) is None
++            ):
++                return _update_msg_err("no_conversation")
++
++            res = store.messages.update_assistant_message(target_sid, clean_turn_id, clean_text)
++            if cli_agent is not None and res.get("updated"):
++                _sync_agent_session_messages(cli_agent, clean_turn_id, clean_text, res)
++            return {
++                "ok": True,
++                "updated": bool(res.get("updated")),
++                "already_corrected": bool(res.get("already_corrected")),
++                "row_id": res.get("row_id"),
++            }
++        except Exception:
++            logger.warning(
++                "plugin_message plugin=%s op=update_assistant_message error=store_error",
++                plugin_id,
++            )
++            return _update_msg_err("store_error")
+diff --git a/hermes_cli/plugins_context.py b/hermes_cli/plugins_context.py
+index 5c68264073..d64d293df6 100644
+--- a/hermes_cli/plugins_context.py
++++ b/hermes_cli/plugins_context.py
+@@ -505,2 +505,20 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
+ 
++    def edit_reply(
++        self, turn_id: str, text: str, *, session_key: str = "", session_id: str = "",
++    ) -> dict[str, Any]:
++        """Edit the delivered assistant reply for *turn_id* in the calling session across all segments.
++        Plain serializable dict return (host-isolation safe); never raises or posts a duplicate message."""
++        from hermes_cli.plugin_messages import edit_reply
++        return edit_reply(self, turn_id, text, session_key=session_key, session_id=session_id)
++
++    def update_assistant_message(
++        self, turn_id: str, text: str, *, session_key: str = "", session_id: str = "",
++    ) -> dict[str, Any]:
++        """Rewrite the persisted final assistant row for *turn_id* in the calling session's store
++        (stripping any display-only correction marker). Plain serializable dict return; never raises."""
++        from hermes_cli.plugin_messages import update_assistant_message
++        return update_assistant_message(
++            self, turn_id, text, session_key=session_key, session_id=session_id,
++        )
++
+     def ask_choice(self, question: str, choices: list) -> Optional[str]:
+diff --git a/hermes_state.py b/hermes_state.py
+index aed8cea8d9..dcbeb9c055 100644
+--- a/hermes_state.py
++++ b/hermes_state.py
+@@ -475,2 +475,6 @@ class _SessionDB:
+ 
++    @_held
++    def update_assistant_message(self, session_id: "str", turn_id: "str", content: "str") -> "dict[str, Any]":
++        return self._store.messages.update_assistant_message(session_id, turn_id, content)
++
+     @_held
+diff --git a/persistence/conversation/messages.py b/persistence/conversation/messages.py
+index 3678481938..5241da7efd 100644
+--- a/persistence/conversation/messages.py
++++ b/persistence/conversation/messages.py
+@@ -1229,2 +1229,6 @@ class MessageRepository(Protocol):
+ 
++    def update_assistant_message(self, session_id: SessionId, turn_id: str, content: str) -> dict[str, Any]:
++        """Atomically rewrite the newest active final ``assistant`` text row matching ``display_metadata.turn_id == turn_id`` on ``session_id`` (following compression lineage to its live tip), stripping any display-only correction marker, clearing ``api_content`` and ``codex_message_items``, stamping ``reflexion_corrected: True`` for durable idempotency, and reconciling ``display_order``/``display_identity``."""
++        ...
++
+     def deactivate_message(self, session_id: SessionId, message_id: MessageId) -> bool:
+diff --git a/persistence/sqlite/conversation/_store/messages.py b/persistence/sqlite/conversation/_store/messages.py
+index 89d464b992..f9168a306b 100644
+--- a/persistence/sqlite/conversation/_store/messages.py
++++ b/persistence/sqlite/conversation/_store/messages.py
+@@ -11,5 +11,6 @@ from session_rules.turns import (
+     _DB_PERSISTED_MARKER as _DB_PERSISTED_MARKER_KEY, MODEL_ONLY_DISPLAY_METADATA_KEY, split_user_originated_turn,
+-    sanitize_context, MESSAGE_UID, TOOL_CALL_UIDS, index_tool_call_uids, message_uid_or_none, resolve_tool_call_uid,
+-    mint_uid, coalesce_tool_call_id, COMPRESSED_SUMMARY_METADATA_KEY, INFLIGHT_TASK_RESTATEMENT, _INFLIGHT_TASK_REPLAY_HEADER,
+-    restates_inflight_request, sidecar_steer_text, STEER_DISPLAY_KIND,
++    sanitize_context, strip_correction_marker, MESSAGE_UID, TOOL_CALL_UIDS, index_tool_call_uids, message_uid_or_none,
++    resolve_tool_call_uid, mint_uid, coalesce_tool_call_id, COMPRESSED_SUMMARY_METADATA_KEY,
++    INFLIGHT_TASK_RESTATEMENT, _INFLIGHT_TASK_REPLAY_HEADER, restates_inflight_request, sidecar_steer_text,
++    STEER_DISPLAY_KIND,
+ )
+@@ -757,2 +758,4 @@ def _loaded_view_content(role: str, content: Any) -> Any:
+     stripped on load, so a reloaded session's messages must be compared to rows through the same lens."""
++    if role == "assistant" and isinstance(content, str):
++        content = strip_correction_marker(content)
+     if role in {"user", "assistant"} and isinstance(content, str):
+@@ -1018,2 +1021,102 @@ def set_user_message_content(holder: StoreHolder, session_id: str, row_id: int,
+ 
++def update_assistant_message(
++    holder: StoreHolder, session_id: str, turn_id: str, content: str,
++) -> dict[str, Any]:
++    """Atomically rewrite the newest active final assistant text row for *turn_id* in *session_id*
++    (following any compression rotation to its live tip, and updating the closed parent copy when rotated).
++    Enforces durable idempotency via ``display_metadata.reflexion_corrected`` and reconciles display order."""
++    empty_res: dict[str, Any] = {
++        "updated": False,
++        "already_corrected": False,
++        "row_id": None,
++        "db_row_snapshot": None,
++    }
++    if (
++        not isinstance(session_id, str)
++        or not session_id.strip()
++        or not isinstance(turn_id, str)
++        or not turn_id.strip()
++        or not isinstance(content, str)
++        or getattr(holder, "read_only", False)
++    ):
++        return empty_res
++    clean = strip_correction_marker(content).strip()
++    if not clean:
++        return empty_res
++
++    from persistence.sqlite.conversation._store.compression import _compression_tip_on
++    from persistence.sqlite.conversation._store.transcript_repair import transcript_row_snapshot
++
++    clean_sid = session_id.strip()
++    clean_tid = turn_id.strip()
++
++    def _select_target(conn, sid: str, *, allow_compacted: bool = False):
++        vis_clause = "(active = 1 OR compacted = 1)" if allow_compacted else "active = 1"
++        return conn.execute(
++            f"SELECT id, display_metadata FROM messages "
++            f"WHERE session_id = ? AND role = 'assistant' AND {vis_clause} "
++            "AND (tool_calls IS NULL OR tool_calls = '' OR tool_calls = '[]') "
++            "AND COALESCE(display_kind, '') NOT IN ('hidden', 'failed_turn') "
++            "AND CASE WHEN json_valid(display_metadata) "
++            "THEN json_extract(display_metadata, '$.turn_id') END = ? "
++            "ORDER BY id DESC LIMIT 1",
++            (sid, clean_tid),
++        ).fetchone()
++
++    def _do(conn) -> dict[str, Any]:
++        tip_id = _compression_tip_on(holder, conn, clean_sid) or clean_sid
++        target_sids = [tip_id] if tip_id == clean_sid else [tip_id, clean_sid]
++
++        primary_sid = tip_id
++        primary_row = _select_target(conn, tip_id, allow_compacted=False)
++        if primary_row is None and tip_id != clean_sid:
++            primary_sid = clean_sid
++            primary_row = _select_target(conn, clean_sid, allow_compacted=False)
++        if primary_row is None:
++            return empty_res
++
++        meta = _decode_display_metadata(primary_row["display_metadata"]) or {}
++        if meta.get("reflexion_corrected") is True:
++            return {
++                "updated": False,
++                "already_corrected": True,
++                "row_id": int(primary_row["id"]),
++                "db_row_snapshot": None,
++            }
++
++        encoded = _encode_content(clean)
++        patch_json = json.dumps({"reflexion_corrected": True})
++        for sid in target_sids:
++            row = (
++                primary_row
++                if sid == primary_sid
++                else _select_target(conn, sid, allow_compacted=(sid != tip_id))
++            )
++            if row is None:
++                continue
++            conn.execute(
++                "UPDATE messages SET content = ?, api_content = NULL, codex_message_items = NULL, "
++                "display_metadata = json_patch(CASE WHEN json_valid(display_metadata) "
++                "THEN display_metadata ELSE '{}' END, ?) "
++                "WHERE id = ? AND session_id = ? AND role = 'assistant'",
++                (encoded, patch_json, int(row["id"]), sid),
++            )
++            _reconcile_display_orders(holder, conn, sid)
++
++        updated_row = conn.execute(
++            "SELECT * FROM messages WHERE id = ? AND session_id = ?",
++            (int(primary_row["id"]), primary_sid),
++        ).fetchone()
++        snap = transcript_row_snapshot(updated_row) if updated_row is not None else None
++        return {
++            "updated": True,
++            "already_corrected": False,
++            "row_id": int(primary_row["id"]),
++            "db_row_snapshot": snap,
++            "tip_session_id": tip_id,
++        }
++
++    return holder._execute_write(_do, patience_s=holder._TRANSCRIPT_WRITE_PATIENCE_S)
++
++
+ def deactivate_message(holder: StoreHolder, session_id: str, row_id: int) -> int:
+@@ -1289,2 +1392,7 @@ def _row_to_message_dict(holder: StoreHolder, row, *, warn_context: str, summary
+     msg["content"] = _decode_content(msg["content"])
++    if msg.get("role") == "assistant":
++        if isinstance(msg.get("content"), str):
++            msg["content"] = strip_correction_marker(msg["content"])
++        if isinstance(msg.get("api_content"), str):
++            msg["api_content"] = strip_correction_marker(msg["api_content"])
+     if truncated:
+@@ -1608,2 +1716,8 @@ def _rows_to_conversation(holder: StoreHolder, rows, *, session_id: str, include
+         msg.update((col, row[col]) for col in ("api_content", "display_kind") if row[col])
++        if row["role"] == "assistant" and isinstance(msg.get("api_content"), str):
++            cleaned_api = strip_correction_marker(msg["api_content"])
++            if cleaned_api == content or not cleaned_api:
++                msg.pop("api_content", None)
++            else:
++                msg["api_content"] = cleaned_api
+         if row["display_metadata"] and (decoded := _decode_display_metadata(row["display_metadata"])) is not None:
+diff --git a/persistence/sqlite/conversation/messages.py b/persistence/sqlite/conversation/messages.py
+index 817fb80d47..814be21434 100644
+--- a/persistence/sqlite/conversation/messages.py
++++ b/persistence/sqlite/conversation/messages.py
+@@ -44,2 +44,3 @@ from ._store.messages import (
+     set_latest_matching_message_display_kind, set_message_reaction, set_user_message_content, take_unseen_reactions,
++    update_assistant_message,
+ )
+@@ -453,2 +454,7 @@ class SQLiteMessageRepository:
+ 
++    def update_assistant_message(self, session_id: SessionId, turn_id: str, content: str) -> dict[str, Any]:
++        holder = self._store.holder()
++        with _refusals(holder, session_id):
++            return update_assistant_message(holder, session_id, turn_id, content)
++
+     def deactivate_message(self, session_id: SessionId, message_id: MessageId) -> bool:
+diff --git a/session_rules/turns.py b/session_rules/turns.py
+index e72ab8a127..882bc1fe34 100644
+--- a/session_rules/turns.py
++++ b/session_rules/turns.py
+@@ -37,2 +37,24 @@ def sanitize_context(text: str) -> str:
+ 
++_TRAILING_CORRECTION_MARKER_RE = re.compile(
++    r"(?:\r?\n){1,2}♻\ufe0f?\s*(?:corrected(?:\s+in\s+\d+\s*ms)?|\*\(corrected(?:\s+in\s+\d+\s*ms)?\)\*)[ \t]*\Z"
++)
++_STANDALONE_CORRECTION_MARKER_RE = re.compile(
++    r"\A[ \t]*♻\ufe0f?\s*(?:corrected(?:\s+in\s+\d+\s*ms)?|\*\(corrected(?:\s+in\s+\d+\s*ms)?\)\*)[ \t]*\Z"
++)
++
++
++def strip_correction_marker(content: Any) -> Any:
++    """Strip trailing or standalone display-only correction markers from string content."""
++    if not isinstance(content, str) or "♻" not in content:
++        return content
++    text = content
++    while True:
++        if _STANDALONE_CORRECTION_MARKER_RE.match(text):
++            return ""
++        updated = _TRAILING_CORRECTION_MARKER_RE.sub("", text)
++        if updated == text:
++            return text
++        text = updated
++
++
+ _NON_TEXT_PART_TYPES = {"image", "image_url", "input_image", "audio", "input_audio"}
+diff --git a/tests/gateway/test_plugin_edit_reply.py b/tests/gateway/test_plugin_edit_reply.py
+new file mode 100644
+index 0000000000..ebfd1fc9d6
+--- /dev/null
++++ b/tests/gateway/test_plugin_edit_reply.py
+@@ -0,0 +1,1057 @@
++"""Tests for ``PluginContext.edit_reply``, ``PluginContext.update_assistant_message``,
++ordered ``GatewayStreamConsumer.delivered_segment_ids``, and ``strip_correction_marker``."""
++
++from __future__ import annotations
++
++import asyncio
++import contextvars
++import logging
++import threading
++from types import SimpleNamespace
++from unittest.mock import MagicMock, patch
++
++import pytest
++
++from agent.session_persistence import _db_flush_row
++from gateway import plugin_messages as gw_plugin_messages
++from gateway.config import GatewayConfig, Platform
++from gateway.platforms.base import BasePlatformAdapter, PlatformConfig, SendResult
++from gateway.plugin_messages import (
++    DeliveredTurnReply,
++    PostTarget,
++    extract_send_result_segment_ids,
++    record_delivered_turn_reply,
++)
++from gateway.run import GatewayRunner
++from gateway.run_turn_final_reconcile import edit_streamed_message
++from gateway.session import SessionSource, SessionStore
++from gateway.session_context import scoped_current_session_id, scoped_session_key
++from gateway.session_transcript import transcript_append_kwargs
++from gateway.stream_consumer import GatewayStreamConsumer, StreamConsumerConfig
++from hermes_cli.plugin_isolation import HOST_UNSUPPORTED_CTX_METHODS
++from hermes_cli.plugins import PluginContext, PluginManager, PluginManifest
++from persistence.conversation.messages import (
++    ConversationRequest,
++    HeldMessage,
++    NewMessage,
++    TranscriptRead,
++    TranscriptView,
++)
++from persistence.conversation.sessions import NewSession
++from persistence.sqlite.conversation._store.compression import publish_compression_child
++from persistence_assembly import open_persistence, open_persistence_reader, profile_scope
++from session_rules.turns import strip_correction_marker
++
++
++class _BaseTestAdapter(BasePlatformAdapter):
++    def __init__(self, *, max_len: int = 4096):
++        super().__init__(PlatformConfig(enabled=True, token="tok"), Platform.TELEGRAM)
++        self.MAX_MESSAGE_LENGTH = max_len
++        self.calls: list[tuple] = []
++
++    async def connect(self, *, is_reconnect: bool = False) -> bool:
++        return True
++
++    async def disconnect(self) -> None:
++        return None
++
++    async def send(self, chat_id, content, reply_to=None, metadata=None):
++        self.calls.append(("send", str(chat_id), content, dict(metadata or {})))
++        return SendResult(success=True, message_id=f"m{len(self.calls)}")
++
++    async def get_chat_info(self, chat_id):
++        return {"id": chat_id, "type": "dm"}
++
++
++class _EditableAdapter(_BaseTestAdapter):
++    def __init__(self, *, max_len: int = 4096, can_delete: bool = True, fail_on_edit_idx: int | None = None):
++        super().__init__(max_len=max_len)
++        self._can_delete = can_delete
++        self._fail_on_edit_idx = fail_on_edit_idx
++        self._edit_count = 0
++
++    async def edit_message(self, chat_id, message_id, content, *, finalize=False, metadata=None):
++        idx = self._edit_count
++        self._edit_count += 1
++        self.calls.append(("edit", str(chat_id), str(message_id), content, bool(finalize), metadata))
++        if self._fail_on_edit_idx is not None and idx == self._fail_on_edit_idx:
++            return SendResult(success=False, error="platform rejected edit for +15559876543")
++        return SendResult(success=True, message_id=str(message_id))
++
++    async def delete_message(self, chat_id, message_id) -> bool:
++        self.calls.append(("delete", str(chat_id), str(message_id)))
++        return self._can_delete
++
++
++class _NonEditableAdapter(_BaseTestAdapter):
++    SUPPORTS_MESSAGE_EDITING = False
++
++
++class _MarkupInflatingAdapter(_EditableAdapter):
++    def format_message(self, content: str) -> str:
++        # Simulate MarkdownV2 escaping doubling length of punctuation-heavy text.
++        return content.replace(".", "\\.").replace("-", "\\-").replace("!", "!!")
++
++
++class _AutoSplittingEditAdapter(_EditableAdapter):
++    SPLITS_OVERSIZED_FINAL_EDIT = True
++
++    async def edit_message(self, chat_id, message_id, content, *, finalize=False, metadata=None):
++        self.calls.append(("edit", str(chat_id), str(message_id), content, bool(finalize), metadata))
++        if len(content) > self.MAX_MESSAGE_LENGTH:
++            return SendResult(
++                success=True,
++                message_id="m_tail",
++                continuation_message_ids=("m_mid", "m_tail"),
++            )
++        return SendResult(success=True, message_id=str(message_id))
++
++
++def _make_gateway_fixture(tmp_path, adapter, *, chat_id: str = "42", home_subdir: str = "home"):
++    home_dir = tmp_path / home_subdir
++    home_dir.mkdir(parents=True, exist_ok=True)
++    with open_persistence(profile_scope(home=home_dir)):
++        pass
++    store = SessionStore(sessions_dir=home_dir / "sessions", config=GatewayConfig())
++    store._routing_home = home_dir
++    entry = store.get_or_create_session(
++        SessionSource(
++            platform=Platform.TELEGRAM,
++            chat_id=chat_id,
++            chat_type="dm",
++            user_id=chat_id,
++            user_name="tester",
++        )
++    )
++    runner = object.__new__(GatewayRunner)
++    runner.session_store = store
++    runner.adapters = {Platform.TELEGRAM: adapter}
++    runner._profile_adapters = {}
++    runner._gateway_loop = asyncio.get_running_loop()
++    runner._running = True
++    runner._is_user_authorized = MagicMock(return_value=True)
++    runner._agent_cache = {}
++    runner._agent_cache_lock = threading.RLock()
++    manager = PluginManager(str(home_dir), owner_home=home_dir)
++    ctx = PluginContext(PluginManifest(name="reflexion", key="reflexion", source="user"), manager)
++    return runner, ctx, entry, home_dir
++
++
++async def _in_session(session_key: str, fn):
++    def _bound():
++        with scoped_session_key(session_key):
++            return fn()
++
++    return await asyncio.to_thread(contextvars.copy_context().run, _bound)
++
++
++def test_host_isolation_allows_edit_reply_and_update_assistant_message():
++    assert "edit_reply" not in HOST_UNSUPPORTED_CTX_METHODS
++    assert "update_assistant_message" not in HOST_UNSUPPORTED_CTX_METHODS
++    assert callable(getattr(PluginContext, "edit_reply", None))
++    assert callable(getattr(PluginContext, "update_assistant_message", None))
++
++
++def test_strip_correction_marker_strictly_end_anchored_and_idempotent():
++    assert strip_correction_marker("Grounded answer.\n\n♻️ corrected") == "Grounded answer."
++    assert strip_correction_marker("Grounded answer.\n\n♻️ corrected in 1840ms") == "Grounded answer."
++    assert strip_correction_marker("Grounded answer.\n♻️ *(corrected in 420 ms)*  ") == "Grounded answer."
++    assert strip_correction_marker("  ♻️ corrected in 95ms  ") == ""
++    # Mid-response prose explaining the marker must NEVER be stripped (P2-2).
++    mid_prose = (
++        "When inline edit succeeds, Hermes appends:\n\n"
++        "♻️ corrected in 2300ms\n\n"
++        "at the bottom of the message bubble."
++    )
++    assert strip_correction_marker(mid_prose) == mid_prose
++    # Non-string multimodal payloads remain untouched.
++    multimodal = [{"type": "text", "text": "hello\n\n♻️ corrected"}]
++    assert strip_correction_marker(multimodal) is multimodal
++    assert strip_correction_marker(None) is None
++
++
++def test_extract_send_result_segment_ids_across_platform_shapes():
++    adapter = _EditableAdapter(max_len=50)
++    # Telegram / Discord multi-chunk send stores full ordered list in raw_response["message_ids"].
++    tg_res = SendResult(
++        success=True,
++        message_id="tg1",
++        raw_response={"message_ids": ["tg1", "tg2", "tg3"]},
++    )
++    assert extract_send_result_segment_ids(tg_res, delivery_adapter=adapter, chat_id="1", text_content="x" * 120) == (
++        ("tg1", "tg2", "tg3"),
++        None,
++    )
++    # WhatsApp send stores chunks 1..K-1 in continuation_message_ids and chunk K in message_id.
++    wa_res = SendResult(
++        success=True,
++        message_id="wa3",
++        continuation_message_ids=("wa1", "wa2"),
++    )
++    assert extract_send_result_segment_ids(wa_res, delivery_adapter=adapter, chat_id="1", text_content="x" * 120) == (
++        ("wa1", "wa2", "wa3"),
++        None,
++    )
++    # Slack multi-chunk send returns only last_result without head IDs -> untracked_segments!
++    slack_res = SendResult(success=True, message_id="sl2")
++    assert extract_send_result_segment_ids(
++        slack_res, delivery_adapter=adapter, chat_id="1", text_content="x" * 120
++    ) == ((), "untracked_segments")
++
++
++@pytest.mark.asyncio
++async def test_edit_reply_single_and_multi_segment_transitions(tmp_path):
++    # 1. Single-segment edit (1 -> 1)
++    adapter = _EditableAdapter(max_len=60, can_delete=True)
++    runner, ctx, entry, _home = _make_gateway_fixture(tmp_path, adapter)
++    record_delivered_turn_reply(
++        runner,
++        "turn-1",
++        DeliveredTurnReply(
++            session_key=entry.session_key,
++            platform="telegram",
++            chat_id="42",
++            segment_ids=("m10",),
++            metadata={"message_thread_id": 7},
++        ),
++    )
++    with patch("gateway.run._gateway_runner_ref", lambda: runner), patch.object(
++        GatewayRunner, "_plugin_messaging_session_owned", return_value=True
++    ):
++        res1 = await _in_session(
++            entry.session_key,
++            lambda: ctx.edit_reply("turn-1", "Short grounded fix.\n\n♻️ corrected in 300ms"),
++        )
++    assert res1 == {
++        "ok": True,
++        "edited": True,
++        "all_edited": True,
++        "partial": False,
++        "segment_ids": ["m10"],
++    }
++    assert adapter.calls == [
++        ("edit", "42", "m10", "Short grounded fix.\n\n♻️ corrected in 300ms", True, {"message_thread_id": 7}),
++    ]
++
++    # 2. Multi-segment expansion (1 -> 2): edits m10 + sends continuation with _interim_send=True
++    adapter.calls.clear()
++    long_text = ("First paragraph with verified numbers.\n" + ("alpha beta " * 4)).strip()
++    with patch("gateway.run._gateway_runner_ref", lambda: runner), patch.object(
++        GatewayRunner, "_plugin_messaging_session_owned", return_value=True
++    ):
++        res_1_to_2 = await _in_session(
++            entry.session_key,
++            lambda: ctx.edit_reply("turn-1", f"{long_text}\n\n♻️ corrected"),
++        )
++    assert res_1_to_2["ok"] is True and res_1_to_2["all_edited"] is True
++    assert len(res_1_to_2["segment_ids"]) == 2
++    assert res_1_to_2["segment_ids"][0] == "m10"
++    cont_id = res_1_to_2["segment_ids"][1]
++    assert adapter.calls[0][0] == "edit" and adapter.calls[0][2] == "m10"
++    assert adapter.calls[1][0] == "send"
++    assert adapter.calls[1][3].get("_interim_send") is True
++    assert adapter.calls[1][3].get("message_thread_id") == 7
++
++    # 3. Multi-segment in-place (2 -> 2): edits both existing bubbles, sends zero new bubbles
++    adapter.calls.clear()
++    long_text_v2 = ("Revised paragraph with verified metric.\n" + ("gamma " * 5)).strip()
++    with patch("gateway.run._gateway_runner_ref", lambda: runner), patch.object(
++        GatewayRunner, "_plugin_messaging_session_owned", return_value=True
++    ):
++        res_2_to_2 = await _in_session(
++            entry.session_key,
++            lambda: ctx.edit_reply("turn-1", f"{long_text_v2}\n\n♻️ corrected"),
++        )
++    assert res_2_to_2["ok"] is True and res_2_to_2["segment_ids"] == ["m10", cont_id]
++    assert [c[0] for c in adapter.calls] == ["edit", "edit"]
++
++    # 4. Multi-segment shrink (2 -> 1) with delete supported: edits m10 and deletes cont_id
++    adapter.calls.clear()
++    with patch("gateway.run._gateway_runner_ref", lambda: runner), patch.object(
++        GatewayRunner, "_plugin_messaging_session_owned", return_value=True
++    ):
++        res_2_to_1 = await _in_session(
++            entry.session_key,
++            lambda: ctx.edit_reply("turn-1", "Compact answer.\n\n♻️ corrected"),
++        )
++    assert res_2_to_1["ok"] is True and res_2_to_1["segment_ids"] == ["m10"]
++    assert [c[0] for c in adapter.calls] == ["edit", "delete"]
++    assert adapter.calls[1] == ("delete", "42", cont_id)
++
++
++@pytest.mark.asyncio
++async def test_edit_reply_shrink_overwrites_surplus_when_delete_refused(tmp_path):
++    adapter = _EditableAdapter(max_len=80, can_delete=False)
++    runner, ctx, entry, _home = _make_gateway_fixture(tmp_path, adapter)
++    record_delivered_turn_reply(
++        runner,
++        "turn-shrink",
++        DeliveredTurnReply(
++            session_key=entry.session_key,
++            platform="telegram",
++            chat_id="42",
++            segment_ids=("seg-a", "seg-b"),
++        ),
++    )
++    with patch("gateway.run._gateway_runner_ref", lambda: runner), patch.object(
++        GatewayRunner, "_plugin_messaging_session_owned", return_value=True
++    ):
++        res = await _in_session(
++            entry.session_key,
++            lambda: ctx.edit_reply("turn-shrink", "Concise grounded replacement.\n\n♻️ corrected"),
++        )
++    assert res["ok"] is True and res["all_edited"] is True and res["segment_ids"] == ["seg-a"]
++    assert [c[0] for c in adapter.calls] == ["edit", "delete", "edit"]
++    assert adapter.calls[2][2] == "seg-b"
++    assert adapter.calls[2][3] == "♻️"
++
++
++@pytest.mark.asyncio
++async def test_edit_reply_auto_splitting_adapter_and_markup_inflation(tmp_path):
++    # SPLITS_OVERSIZED_FINAL_EDIT=True delegates single-segment overflow to adapter.edit_message
++    auto_adapter = _AutoSplittingEditAdapter(max_len=40)
++    runner, ctx, entry, _home = _make_gateway_fixture(tmp_path, auto_adapter, home_subdir="h1")
++    record_delivered_turn_reply(
++        runner,
++        "turn-auto",
++        DeliveredTurnReply(
++            session_key=entry.session_key,
++            platform="telegram",
++            chat_id="42",
++            segment_ids=("head1",),
++        ),
++    )
++    with patch("gateway.run._gateway_runner_ref", lambda: runner), patch.object(
++        GatewayRunner, "_plugin_messaging_session_owned", return_value=True
++    ):
++        res = await _in_session(
++            entry.session_key,
++            lambda: ctx.edit_reply("turn-auto", "A" * 65 + "\n\n♻️ corrected"),
++        )
++    assert res["ok"] is True
++    assert res["segment_ids"] == ["head1", "m_mid", "m_tail"]
++
++    # Markup-inflating adapter across 2 segments shrinks raw chunk budget so formatted chunks <= limit
++    infl_adapter = _MarkupInflatingAdapter(max_len=60)
++    runner2, ctx2, entry2, _home2 = _make_gateway_fixture(tmp_path, infl_adapter, home_subdir="h2")
++    record_delivered_turn_reply(
++        runner2,
++        "turn-fmt",
++        DeliveredTurnReply(
++            session_key=entry2.session_key,
++            platform="telegram",
++            chat_id="42",
++            segment_ids=("f1", "f2"),
++        ),
++    )
++    punct_heavy = ("item-1. item-2! " * 4).strip()
++    with patch("gateway.run._gateway_runner_ref", lambda: runner2), patch.object(
++        GatewayRunner, "_plugin_messaging_session_owned", return_value=True
++    ):
++        res2 = await _in_session(
++            entry2.session_key,
++            lambda: ctx2.edit_reply("turn-fmt", punct_heavy),
++        )
++    assert res2["ok"] is True and res2["all_edited"] is True
++    for call in infl_adapter.calls:
++        if call[0] in ("edit", "send"):
++            sent_text = call[3] if call[0] == "edit" else call[2]
++            assert len(infl_adapter.format_message(sent_text)) <= 60
++
++
++@pytest.mark.asyncio
++async def test_edit_reply_unsupported_refused_partial_and_cross_session_guards(tmp_path, caplog):
++    # 1. Non-editable adapter -> edit_unsupported WITHOUT sending any duplicate message
++    non_edit = _NonEditableAdapter()
++    runner, ctx, entry, _home = _make_gateway_fixture(tmp_path, non_edit, chat_id="+15551234567", home_subdir="ne")
++    record_delivered_turn_reply(
++        runner,
++        "turn-ne",
++        DeliveredTurnReply(
++            session_key=entry.session_key,
++            platform="telegram",
++            chat_id="+15551234567",
++            segment_ids=("m1",),
++        ),
++    )
++    with patch("gateway.run._gateway_runner_ref", lambda: runner), patch.object(
++        GatewayRunner, "_plugin_messaging_session_owned", return_value=True
++    ):
++        res_ne = await _in_session(entry.session_key, lambda: ctx.edit_reply("turn-ne", "Fixed"))
++    assert res_ne == {"ok": False, "edited": False, "all_edited": False, "partial": False, "error": "edit_unsupported"}
++    assert non_edit.calls == []
++
++    # 2. Platform.LOCAL (target.live != None) -> edit_unsupported without publishing notification
++    live_events = MagicMock()
++    local_target = PostTarget(platform="local", chat_id="local-tab", live=SimpleNamespace(event_stream=live_events))
++    res_local = await gw_plugin_messages.edit_reply(
++        runner, local_target, "turn-local", "Fixed", session_key=entry.session_key, plugin_id="reflexion"
++    )
++    assert res_local == {
++        "ok": False,
++        "edited": False,
++        "all_edited": False,
++        "partial": False,
++        "error": "edit_unsupported",
++    }
++    live_events.publish.assert_not_called()
++
++    # 3. Auto-TTS voice caption turn -> edit_unsupported (P2-3)
++    tts_adapter = _EditableAdapter()
++    runner_tts, ctx_tts, entry_tts, _ = _make_gateway_fixture(tmp_path, tts_adapter, home_subdir="tts")
++    record_delivered_turn_reply(
++        runner_tts,
++        "turn-tts",
++        DeliveredTurnReply(
++            session_key=entry_tts.session_key,
++            platform="telegram",
++            chat_id="42",
++            segment_ids=(),
++            non_editable_reason="tts_caption",
++        ),
++    )
++    with patch("gateway.run._gateway_runner_ref", lambda: runner_tts), patch.object(
++        GatewayRunner, "_plugin_messaging_session_owned", return_value=True
++    ):
++        res_tts = await _in_session(entry_tts.session_key, lambda: ctx_tts.edit_reply("turn-tts", "Fixed"))
++    assert res_tts["error"] == "edit_unsupported" and tts_adapter.calls == []
++
++    # 4. Refused on i=0 -> edit_refused (partial=False); refused on i=1 -> partial_edit_failed (partial=True)
++    fail0 = _EditableAdapter(max_len=40, fail_on_edit_idx=0)
++    r0, c0, e0, _ = _make_gateway_fixture(tmp_path, fail0, chat_id="+15557654321", home_subdir="f0")
++    record_delivered_turn_reply(
++        r0,
++        "t-f0",
++        DeliveredTurnReply(session_key=e0.session_key, platform="telegram", chat_id="+15557654321", segment_ids=("a", "b")),
++    )
++    with caplog.at_level(logging.DEBUG), patch("gateway.run._gateway_runner_ref", lambda: r0), patch.object(
++        GatewayRunner, "_plugin_messaging_session_owned", return_value=True
++    ):
++        res_f0 = await _in_session(e0.session_key, lambda: c0.edit_reply("t-f0", "word " * 15))
++    assert res_f0 == {"ok": False, "edited": False, "all_edited": False, "partial": False, "error": "edit_refused"}
++
++    fail1 = _EditableAdapter(max_len=40, fail_on_edit_idx=1)
++    r1, c1, e1, _ = _make_gateway_fixture(tmp_path, fail1, chat_id="+15557654321", home_subdir="f1")
++    record_delivered_turn_reply(
++        r1,
++        "t-f1",
++        DeliveredTurnReply(session_key=e1.session_key, platform="telegram", chat_id="+15557654321", segment_ids=("segA", "segB")),
++    )
++    with caplog.at_level(logging.DEBUG), patch("gateway.run._gateway_runner_ref", lambda: r1), patch.object(
++        GatewayRunner, "_plugin_messaging_session_owned", return_value=True
++    ):
++        res_f1 = await _in_session(e1.session_key, lambda: c1.edit_reply("t-f1", "word " * 15))
++    assert res_f1 == {
++        "ok": False,
++        "edited": True,
++        "all_edited": False,
++        "partial": True,
++        "error": "partial_edit_failed",
++    }
++
++    # Zero-PII assertion across all captured logs (P1-3)
++    log_blob = "\n".join(rec.getMessage() for rec in caplog.records)
++    for pii_token in ("+15551234567", "+15557654321", "+15559876543", "t-f0", "t-f1", "segA", "segB", e1.session_key):
++        assert pii_token not in log_blob
++
++    # 5. Cross-session turn_id rejection & ConversationState.clear() reset
++    other_entry = r1.session_store.get_or_create_session(
++        SessionSource(platform=Platform.TELEGRAM, chat_id="999", chat_type="dm", user_id="999", user_name="other")
++    )
++    with patch("gateway.run._gateway_runner_ref", lambda: r1), patch.object(
++        GatewayRunner, "_plugin_messaging_session_owned", return_value=True
++    ):
++        cross = await _in_session(other_entry.session_key, lambda: c1.edit_reply("t-f1", "Hijack"))
++        mismatch_kw = await _in_session(
++            other_entry.session_key,
++            lambda: c1.edit_reply("t-f1", "Hijack", session_key=e1.session_key),
++        )
++    assert cross["error"] == "turn_not_found"
++    assert mismatch_kw["error"] == "no_conversation"
++
++    r1._session_state(e1.session_key).conversation.clear()
++    assert r1._session_state(e1.session_key).conversation.delivered_turn_replies == {}
++
++
++@pytest.mark.asyncio
++async def test_edit_reply_sanitizes_media_images_secrets_and_preserves_reasoning_and_footer(tmp_path):
++    adapter = _EditableAdapter()
++    runner, ctx, entry, _ = _make_gateway_fixture(tmp_path, adapter)
++    record_delivered_turn_reply(
++        runner,
++        "turn-rich",
++        DeliveredTurnReply(
++            session_key=entry.session_key,
++            platform="telegram",
++            chat_id="42",
++            segment_ids=("m77",),
++            reasoning_prefix="> *💭 Reasoning*\n> checked 3 rows\n\n",
++            inline_footer="gpt-5.4 · 14% · ~/project",
++        ),
++    )
++    # Build synthetic secret dynamically so static scanners never see a literal key token.
++    fake_secret = "sk-" + ("AbCdEf123456" * 4)
++    raw_patched = (
++        f"Verified count is 3. Key={fake_secret}\n"
++        "![chart](https://example.com/plot.png)\n"
++        "MEDIA:/tmp/report.png\n"
++        "[[audio_as_voice]]\n\n"
++        "♻️ corrected in 920ms"
++    )
++    with patch("gateway.run._gateway_runner_ref", lambda: runner), patch.object(
++        GatewayRunner, "_plugin_messaging_session_owned", return_value=True
++    ):
++        res = await _in_session(entry.session_key, lambda: ctx.edit_reply("turn-rich", raw_patched))
++    assert res["ok"] is True
++    edited_body = adapter.calls[0][3]
++    assert edited_body.startswith("> *💭 Reasoning*\n> checked 3 rows\n\nVerified count is 3.")
++    assert edited_body.endswith("♻️ corrected in 920ms\n\ngpt-5.4 · 14% · ~/project")
++    assert fake_secret not in edited_body
++    assert "MEDIA:/tmp/report.png" not in edited_body
++    assert "![chart]" not in edited_body
++    assert "[[audio_as_voice]]" not in edited_body
++
++
++@pytest.mark.asyncio
++async def test_stream_consumer_delivered_segment_ids_chronological_and_reconcile(tmp_path):
++    # 1. Overflow split across multiple messages preserves exact chronological send order
++    adapter = _EditableAdapter(max_len=650)
++    sc = GatewayStreamConsumer(
++        adapter,
++        "42",
++        config=StreamConsumerConfig(edit_interval=0.01, buffer_threshold=5, cursor="▉"),
++    )
++    task = asyncio.create_task(sc.run())
++    sc.on_delta("Paragraph one: " + ("alpha " * 110) + "\n")
++    await asyncio.sleep(0.08)
++    sc.on_delta("Paragraph two: " + ("bravo " * 110))
++    sc.finish()
++    await task
++    assert len(sc.delivered_segment_ids) >= 2
++    sent_ids = [f"m{i + 1}" for i, c in enumerate(adapter.calls) if c[0] == "send"]
++    assert list(sc.delivered_segment_ids) == sent_ids
++
++    # 2. Fresh-final replacement removes deleted preview IDs and keeps only final message ID
++    fresh_adapter = _EditableAdapter(max_len=4096)
++    fresh_adapter.prefers_fresh_final_streaming = lambda *_a, **_k: True
++    sc_fresh = GatewayStreamConsumer(
++        fresh_adapter,
++        "42",
++        config=StreamConsumerConfig(edit_interval=0.01, buffer_threshold=4, cursor="▉"),
++    )
++    t_fresh = asyncio.create_task(sc_fresh.run())
++    sc_fresh.on_delta("Initial streamed preview text")
++    await asyncio.sleep(0.08)
++    sc_fresh.finish("Initial streamed preview text with final tail")
++    await t_fresh
++    assert len(sc_fresh.delivered_segment_ids) == 1
++    final_send_idx = max(i for i, c in enumerate(fresh_adapter.calls) if c[0] == "send")
++    assert sc_fresh.delivered_segment_ids == (f"m{final_send_idx + 1}",)
++
++    # 3. edit_streamed_message records head + overflow continuation IDs in order
++    split_adapter = _AutoSplittingEditAdapter(max_len=30)
++    dummy_consumer = SimpleNamespace(
++        adapter=split_adapter,
++        message_id="orig-head",
++        metadata={"topic": "t1"},
++        _run_still_current=lambda: True,
++    )
++    resp: dict = {}
++    await edit_streamed_message(
++        dummy_consumer,
++        SimpleNamespace(chat_id="42"),
++        resp,
++        "X" * 60,
++        sk="agent:main:telegram:dm:42",
++        ok=("ok %s", "42"),
++        fail_result="fail %s %s",
++        fail_exc="exc %s %s",
++    )
++    assert resp["already_sent"] is True
++    assert resp["_delivered_segment_ids"] == ("orig-head", "m_mid", "m_tail")
++
++
++@pytest.mark.asyncio
++async def test_update_assistant_message_sqlite_invariants_rotation_and_marker_strip(tmp_path):
++    home_a = tmp_path / "profile_a"
++    home_b = tmp_path / "profile_b"
++    home_a.mkdir()
++    home_b.mkdir()
++
++    adapter = _EditableAdapter()
++    runner, ctx_a, entry_a, _ = _make_gateway_fixture(tmp_path, adapter, home_subdir="profile_a")
++    sid = entry_a.session_id
++
++    with open_persistence(profile_scope(home=home_a)) as store:
++        if store.sessions.get(sid) is None:
++            store.sessions.create(NewSession(session_id=sid, source="telegram", model="gpt-5.4"))
++        # User turn
++        store.messages.append(sid, NewMessage(role="user", content="How many rows?"))
++        # Intermediate tool-call assistant row sharing the SAME turn_id -> MUST remain untouched!
++        tool_row_id = store.messages.append(
++            sid,
++            NewMessage(
++                role="assistant",
++                content="Let me check the file.",
++                tool_calls=[{"id": "call_1", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}],
++                display_metadata={"turn_id": "turn-100"},
++            ),
++        )
++        store.messages.append(
++            sid,
++            NewMessage(role="tool", content="3 rows", tool_call_id="call_1", tool_name="read_file"),
++        )
++        # Final assistant reply row with api_content and codex_message_items sidecars
++        final_row_id = store.messages.append(
++            sid,
++            NewMessage(
++                role="assistant",
++                content="The file has 5 rows.",
++                api_content="The file has 5 rows.",
++                codex_message_items=[
++                    {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "The file has 5 rows."}]}
++                ],
++                display_metadata={"turn_id": "turn-100", "reactions": [{"emoji": "👍", "author": "user", "at": 1.0}]},
++            ),
++        )
++
++        # Load live replay dict with _db_row_snapshot to simulate cached AIAgent._session_messages
++        loaded_conv = [
++            m.as_openai_message()
++            for m in store.messages.read_conversation(sid, ConversationRequest(repair_alternation=True))
++        ]
++        # Attach anthropic/bedrock sidecars in memory to verify drop/pop sync
++        loaded_conv[-1]["anthropic_content_blocks"] = [{"type": "text", "text": "The file has 5 rows."}]
++        loaded_conv[-1]["bedrock_content_blocks"] = [{"text": "The file has 5 rows."}]
++        cached_agent = SimpleNamespace(_session_messages=loaded_conv, session_id=sid)
++        runner._agent_cache[entry_a.session_key] = (cached_agent, "sig-1")
++
++    # Cross-profile ctx_b must be rejected when trying to update profile_a's session
++    ctx_b = PluginContext(
++        PluginManifest(name="reflexion", key="reflexion", source="user"),
++        PluginManager(str(home_b), owner_home=home_b),
++    )
++    with open_persistence(profile_scope(home=home_b)) as store_b:
++        store_b.sessions.create(NewSession(session_id="other-sid", source="cli", model="gpt-5.4"))
++    cross_res = ctx_b.update_assistant_message("turn-100", "Hijacked", session_id=sid)
++    assert cross_res["ok"] is False and cross_res["updated"] is False
++
++    # Scoped update through ctx_a (passing text with display marker -> stored cleanly WITHOUT marker!)
++    with patch("gateway.run._gateway_runner_ref", lambda: runner), patch.object(
++        GatewayRunner, "_plugin_messaging_session_owned", return_value=True
++    ):
++        upd = await _in_session(
++            entry_a.session_key,
++            lambda: ctx_a.update_assistant_message(
++                "turn-100",
++                "The file has 3 rows.\n\n♻️ corrected in 1100ms",
++            ),
++        )
++    assert upd == {
++        "ok": True,
++        "updated": True,
++        "already_corrected": False,
++        "row_id": int(final_row_id),
++    }
++
++    # Durable idempotency: second call returns already_corrected=True without rewriting
++    with patch("gateway.run._gateway_runner_ref", lambda: runner), patch.object(
++        GatewayRunner, "_plugin_messaging_session_owned", return_value=True
++    ):
++        upd2 = await _in_session(
++            entry_a.session_key,
++            lambda: ctx_a.update_assistant_message("turn-100", "Different text"),
++        )
++    assert upd2 == {
++        "ok": True,
++        "updated": False,
++        "already_corrected": True,
++        "row_id": int(final_row_id),
++    }
++
++    # Verify cached AIAgent._session_messages was synced, sidecars dropped, and CAS snapshot matches!
++    mem_final = cached_agent._session_messages[-1]
++    assert mem_final["content"] == "The file has 3 rows."
++    assert "♻" not in mem_final["content"]
++    assert "api_content" not in mem_final
++    assert "codex_message_items" not in mem_final
++    assert "anthropic_content_blocks" not in mem_final
++    assert "bedrock_content_blocks" not in mem_final
++    assert mem_final["display_metadata"]["reflexion_corrected"] is True
++    assert mem_final["display_metadata"]["reactions"] == [{"emoji": "👍", "author": "user", "at": 1.0}]
++
++    with open_persistence(profile_scope(home=home_a)) as store:
++        # CAS snapshot check (P0-5.3): rewritten_held_row_ids must return empty tuple!
++        held = HeldMessage(
++            role="assistant",
++            content=mem_final["content"],
++            message_uid=mem_final.get("message_uid"),
++            db_row_snapshot=mem_final.get("_db_row_snapshot"),
++            persisted=True,
++        )
++        assert store.messages.rewritten_held_row_ids(sid, [held]) == ()
++
++        # Tool-call assistant row untouched; final row updated without marker, sidecars cleared
++        rows = store.messages.read_transcript(sid, TranscriptRead(view=TranscriptView.ACTIVE))
++        by_id = {int(r.id): r for r in rows}
++        assert by_id[int(tool_row_id)].content == "Let me check the file."
++        assert by_id[int(final_row_id)].content == "The file has 3 rows."
++        assert by_id[int(final_row_id)].api_content is None
++        assert by_id[int(final_row_id)].codex_message_items is None
++        assert by_id[int(final_row_id)].display_metadata["reflexion_corrected"] is True
++
++    # Read-only reader DISPLAY query must succeed with non-NULL display_order / display_identity (P0-5.1)!
++    with open_persistence_reader(home_a) as ro_store:
++        display_rows = ro_store.messages.read_transcript(sid, TranscriptRead(view=TranscriptView.DISPLAY))
++        assert [r.content for r in display_rows if r.role == "assistant"] == [
++            "Let me check the file.",
++            "The file has 3 rows.",
++        ]
++        conv_rows = ro_store.messages.read_conversation(sid, ConversationRequest())
++        assert conv_rows[-1].content == "The file has 3 rows."
++
++    # Compression rotation test (P0-5.4): parent -> child rotation updates BOTH live child tip AND parent!
++    with open_persistence(profile_scope(home=home_a)) as store:
++        parent_sid = "rot-parent"
++        child_sid = "rot-child"
++        store.sessions.create(NewSession(session_id=parent_sid, source="telegram", model="gpt-5.4"))
++        store.messages.append(parent_sid, NewMessage(role="user", content="Check port"))
++        store.messages.append(
++            parent_sid,
++            NewMessage(
++                role="assistant",
++                content="Port is 8080.",
++                display_metadata={"turn_id": "turn-rot"},
++            ),
++        )
++        holder = store._store.holder()
++        publish_compression_child(
++            holder,
++            parent_session_id=parent_sid,
++            child_session_id=child_sid,
++            source="telegram",
++            messages=[
++                {"role": "user", "content": "Check port"},
++                {"role": "assistant", "content": "Port is 8080.", "display_metadata": {"turn_id": "turn-rot"}},
++            ],
++            model="gpt-5.4",
++            require_compression_lease=False,
++        )
++        rot_res = store.messages.update_assistant_message(
++            parent_sid, "turn-rot", "Port is 9090.\n\n♻️ corrected in 500ms"
++        )
++        assert rot_res["updated"] is True
++        assert rot_res["tip_session_id"] == child_sid
++        child_conv = store.messages.read_conversation(child_sid, ConversationRequest())
++        parent_rows = store.messages.read_transcript(parent_sid, TranscriptRead(view=TranscriptView.ALL))
++        assert child_conv[-1].content == "Port is 9090."
++        assert [r.content for r in parent_rows if r.role == "assistant"] == ["Port is 9090."]
++
++    # Write-time & read-time marker stripping on _db_flush_row and transcript_append_kwargs (P1-1)
++    dummy_agent = SimpleNamespace(_current_turn_id="turn-flush", _persist_user_message_timestamp=None)
++    raw_msg = {"role": "assistant", "content": "Clean reply.\n\n♻️ corrected in 777ms"}
++    flushed_row = _db_flush_row(dummy_agent, raw_msg, is_current_turn_user=False)
++    assert flushed_row["content"] == "Clean reply."
++    assert flushed_row["api_content"] is None
++    assert raw_msg["content"] == "Clean reply."
++    assert flushed_row["display_metadata"] == {"turn_id": "turn-flush"}
++
++    append_kw = transcript_append_kwargs(
++        sid,
++        {"role": "assistant", "content": "Gateway reply.\n\n♻️ corrected", "api_content": "Gateway reply.\n\n♻️ corrected"},
++    )
++    assert append_kw["content"] == "Gateway reply."
++    assert append_kw["api_content"] is None
++
++    # Classic CLI fallback (runner is None, _cli_ref.agent present)
++    with open_persistence(profile_scope(home=home_a)) as store:
++        cli_sid = "cli-sess-1"
++        store.sessions.create(NewSession(session_id=cli_sid, source="cli", model="gpt-5.4"))
++        store.messages.append(cli_sid, NewMessage(role="user", content="ping"))
++        store.messages.append(
++            cli_sid,
++            NewMessage(role="assistant", content="pong wrong", display_metadata={"turn_id": "t-cli"}),
++        )
++    cli_mem = [{"role": "assistant", "content": "pong wrong", "display_metadata": {"turn_id": "t-cli"}}]
++    ctx_a._manager._cli_ref = SimpleNamespace(agent=SimpleNamespace(session_id=cli_sid, _session_messages=cli_mem))
++    with patch("gateway.run._gateway_runner_ref", lambda: None), scoped_current_session_id(cli_sid):
++        cli_upd = ctx_a.update_assistant_message("t-cli", "pong right\n\n♻️ corrected")
++    assert cli_upd["ok"] is True and cli_upd["updated"] is True
++    assert cli_mem[0]["content"] == "pong right"
++
++    # Unbound background RPC / host-isolation resolution via session_id (no bound_session_key ContextVar):
++    # resolves session_key from runner.session_store.lookup_by_session_id(sid), syncs _agent_cache,
++    # edits the delivered turn reply, and still rejects unowned profiles!
++    ctx_a._manager._cli_ref = None
++    with open_persistence(profile_scope(home=home_a)) as store:
++        store.messages.append(sid, NewMessage(role="user", content="Second turn"))
++        store.messages.append(
++            sid,
++            NewMessage(role="assistant", content="Wrong answer 2.", display_metadata={"turn_id": "turn-rpc-2"}),
++        )
++    cached_agent._session_messages.append(
++        {"role": "assistant", "content": "Wrong answer 2.", "display_metadata": {"turn_id": "turn-rpc-2"}}
++    )
++    record_delivered_turn_reply(
++        runner,
++        "turn-rpc-2",
++        DeliveredTurnReply(
++            session_key=entry_a.session_key,
++            platform="telegram",
++            chat_id="42",
++            segment_ids=("m_rpc",),
++        ),
++    )
++    with patch("gateway.run._gateway_runner_ref", lambda: runner), patch.object(
++        GatewayRunner,
++        "_plugin_messaging_session_owned",
++        side_effect=lambda _sk, *, plugin_home=None, **_kw: plugin_home == home_a,
++    ):
++        rpc_upd = await asyncio.to_thread(
++            ctx_a.update_assistant_message,
++            "turn-rpc-2",
++            "Right answer 2.\n\n♻️ corrected in 400ms",
++            session_id=sid,
++        )
++        rpc_edit = await asyncio.to_thread(
++            ctx_a.edit_reply,
++            "turn-rpc-2",
++            "Right answer 2.\n\n♻️ corrected in 400ms",
++            session_id=sid,
++        )
++        rpc_cross_edit = await asyncio.to_thread(
++            ctx_b.edit_reply,
++            "turn-rpc-2",
++            "Hijacked",
++            session_id=sid,
++        )
++    assert rpc_upd["ok"] is True and rpc_upd["updated"] is True
++    assert cached_agent._session_messages[-1]["content"] == "Right answer 2."
++    assert rpc_edit["ok"] is True and rpc_edit["all_edited"] is True
++    assert adapter.calls[-1][0] == "edit" and adapter.calls[-1][2] == "m_rpc"
++    assert rpc_cross_edit["ok"] is False and rpc_cross_edit["error"] == "no_conversation"
++
++
++@pytest.mark.asyncio
++async def test_sent_as_file_partial_overflow_and_inflight_delivery_wait(tmp_path):
++    from gateway.plugin_messages import extract_send_result_segment_ids
++
++    # 1. P1-1: Non-streamed .md file handoff (sent_as_file=True) & streamed _deliver_reply_file ceiling handoff
++    file_res = SendResult(
++        success=True,
++        message_id="doc-1",
++        raw_response={"message_ids": ["doc-1"], "sent_as_file": True},
++    )
++    assert extract_send_result_segment_ids(file_res) == ((), "sent_as_file")
++    partial_send_fail = SendResult(
++        success=False,
++        message_id="c1",
++        raw_response={"partial_overflow": True},
++    )
++    assert extract_send_result_segment_ids(partial_send_fail) == ((), "partial_overflow")
++
++    sc_file = GatewayStreamConsumer(
++        _EditableAdapter(max_len=650),
++        "42",
++        config=StreamConsumerConfig(edit_interval=0.01, buffer_threshold=5, cursor="▉"),
++    )
++    sc_file._segment_message_ids = ["m1", "m2"]
++    sc_file._ceiling_ids = {"m1", "m2"}
++    with patch("gateway.stream_consumer_ceiling.send_reply_as_file", return_value=["doc-9"]):
++        handed_off = await sc_file._deliver_reply_file("Long reply body")
++    assert handed_off is True
++    assert sc_file.delivered_segment_ids == ()
++
++    # 2. P1-2: partial_overflow on Discord (success=True + partial_overflow) & Telegram (SPLITS_OVERSIZED_FINAL_EDIT)
++    class _DiscordPartialOverflowAdapter(_EditableAdapter):
++        async def edit_message(self, chat_id, message_id, content, *, finalize=False, metadata=None):
++            _ = (chat_id, content, finalize, metadata)
++            return SendResult(
++                success=True,
++                message_id=message_id,
++                raw_response={"partial_overflow": True, "delivered_chunks": 1, "total_chunks": 2},
++            )
++
++    disc_adapter = _DiscordPartialOverflowAdapter()
++    r_disc, c_disc, e_disc, _ = _make_gateway_fixture(tmp_path, disc_adapter, home_subdir="disc_po")
++    record_delivered_turn_reply(
++        r_disc,
++        "t-disc-po",
++        DeliveredTurnReply(
++            session_key=e_disc.session_key,
++            platform="telegram",
++            chat_id="42",
++            segment_ids=("d1", "d2"),
++        ),
++    )
++    with patch("gateway.run._gateway_runner_ref", lambda: r_disc), patch.object(
++        GatewayRunner, "_plugin_messaging_session_owned", return_value=True
++    ):
++        res_disc = await _in_session(e_disc.session_key, lambda: c_disc.edit_reply("t-disc-po", "Updated"))
++    assert res_disc == {
++        "ok": False,
++        "edited": True,
++        "all_edited": False,
++        "partial": True,
++        "error": "partial_edit_failed",
++    }
++    assert r_disc._session_state(e_disc.session_key).conversation.delivered_turn_replies["t-disc-po"].segment_ids == (
++        "d1",
++        "d2",
++    )
++
++    class _TelegramPartialOverflowAdapter(_EditableAdapter):
++        SPLITS_OVERSIZED_FINAL_EDIT = True
++
++        async def edit_message(self, chat_id, message_id, content, *, finalize=False, metadata=None):
++            _ = (chat_id, content, finalize, metadata)
++            return SendResult(
++                success=False,
++                message_id=message_id,
++                continuation_message_ids=["tg_c2"],
++                raw_response={"partial_overflow": True},
++            )
++
++    tg_po_adapter = _TelegramPartialOverflowAdapter()
++    r_tg, c_tg, e_tg, _ = _make_gateway_fixture(tmp_path, tg_po_adapter, home_subdir="tg_po")
++    record_delivered_turn_reply(
++        r_tg,
++        "t-tg-po",
++        DeliveredTurnReply(
++            session_key=e_tg.session_key,
++            platform="telegram",
++            chat_id="42",
++            segment_ids=("tg_c1",),
++        ),
++    )
++    with patch("gateway.run._gateway_runner_ref", lambda: r_tg), patch.object(
++        GatewayRunner, "_plugin_messaging_session_owned", return_value=True
++    ):
++        res_tg = await _in_session(e_tg.session_key, lambda: c_tg.edit_reply("t-tg-po", "Updated"))
++    assert res_tg == {
++        "ok": False,
++        "edited": True,
++        "all_edited": False,
++        "partial": True,
++        "error": "partial_edit_failed",
++    }
++    assert r_tg._session_state(e_tg.session_key).conversation.delivered_turn_replies["t-tg-po"].segment_ids == (
++        "tg_c1",
++        "tg_c2",
++    )
++
++    # 3. P1-3: Non-blocking wait while active turn delivery is still in flight on _active_sessions[sk]
++    wait_adapter = _EditableAdapter()
++    r_wait, c_wait, e_wait, _ = _make_gateway_fixture(tmp_path, wait_adapter, home_subdir="inflight_wait")
++    wait_adapter._active_sessions[e_wait.session_key] = asyncio.Event()
++
++    async def _delayed_delivery() -> None:
++        await asyncio.sleep(0.12)
++        record_delivered_turn_reply(
++            r_wait,
++            "t-inflight-1",
++            DeliveredTurnReply(
++                session_key=e_wait.session_key,
++                platform="telegram",
++                chat_id="42",
++                segment_ids=("m_late",),
++            ),
++        )
++        wait_adapter._active_sessions.pop(e_wait.session_key, None)
++
++    delivery_task = asyncio.create_task(_delayed_delivery())
++    with patch("gateway.run._gateway_runner_ref", lambda: r_wait), patch.object(
++        GatewayRunner, "_plugin_messaging_session_owned", return_value=True
++    ):
++        res_wait = await _in_session(
++            e_wait.session_key,
++            lambda: c_wait.edit_reply(
++                "t-inflight-1",
++                "Corrected after delivery landed.",
++            ),
++        )
++    await delivery_task
++    assert res_wait["ok"] is True and res_wait["all_edited"] is True
++    assert wait_adapter.calls[-1][:4] == ("edit", "42", "m_late", "Corrected after delivery landed.")
++
++    # When a DIFFERENT turn is actively running on _active_sessions[sk], edit_reply breaks immediately
++    wait_adapter._active_sessions[e_wait.session_key] = asyncio.Event()
++    r_wait._session_state(e_wait.session_key).turn.agent = SimpleNamespace(_current_turn_id="t-newer-2")
++    with patch("gateway.run._gateway_runner_ref", lambda: r_wait), patch.object(
++        GatewayRunner, "_plugin_messaging_session_owned", return_value=True
++    ):
++        t0 = asyncio.get_running_loop().time()
++        res_stale = await asyncio.to_thread(
++            c_wait.edit_reply,
++            "t-missing-old",
++            "Should not block 15s",
++            session_id=e_wait.session_id,
++        )
++        elapsed_wait = asyncio.get_running_loop().time() - t0
++    wait_adapter._active_sessions.pop(e_wait.session_key, None)
++    assert res_stale["error"] == "turn_not_found"
++    assert elapsed_wait < 0.5
++
++    # 4. Pass-2 P1 guards: _AGENT_PENDING_SENTINEL, owner _session_tasks[sk], and command_guard never self-stall 15s
++    from gateway.platforms.base_session_command import _replaced_guard
++    from gateway.run import _AGENT_PENDING_SENTINEL
++
++    wait_adapter._active_sessions[e_wait.session_key] = asyncio.Event()
++    r_wait._session_state(e_wait.session_key).turn.agent = _AGENT_PENDING_SENTINEL
++    with patch("gateway.run._gateway_runner_ref", lambda: r_wait), patch.object(
++        GatewayRunner, "_plugin_messaging_session_owned", return_value=True
++    ):
++        t0_pend = asyncio.get_running_loop().time()
++        res_pend = await asyncio.to_thread(
++            c_wait.edit_reply,
++            "t-missing-pending",
++            "Should not block on _AGENT_PENDING_SENTINEL",
++            session_id=e_wait.session_id,
++        )
++        elapsed_pend = asyncio.get_running_loop().time() - t0_pend
++    r_wait._session_state(e_wait.session_key).turn.clear()
++    assert res_pend["error"] == "turn_not_found"
++    assert elapsed_pend < 0.5
++
++    # In-task post-delivery caller (adapter._session_tasks[sk] == current_task) breaks in <0.1s
++    target_wait = PostTarget(platform="telegram", chat_id="42", adapter=wait_adapter)
++    wait_adapter._session_tasks[e_wait.session_key] = asyncio.current_task()
++    try:
++        t0_self = asyncio.get_running_loop().time()
++        res_self = await gw_plugin_messages.edit_reply(
++            r_wait,
++            target_wait,
++            "t-suppressed-turn",
++            "No 15s self-stall",
++            session_key=e_wait.session_key,
++            plugin_id="reflexion",
++        )
++        elapsed_self = asyncio.get_running_loop().time() - t0_self
++    finally:
++        wait_adapter._session_tasks.pop(e_wait.session_key, None)
++    assert res_self["error"] == "turn_not_found"
++    assert elapsed_self < 0.1
++
++    # Inline command guard over an idle session (_replaced_guard[cmd_guard] = None) breaks in <0.1s
++    cmd_guard = asyncio.Event()
++    _replaced_guard[cmd_guard] = None
++    wait_adapter._active_sessions[e_wait.session_key] = cmd_guard
++    try:
++        t0_cmd = asyncio.get_running_loop().time()
++        res_cmd = await gw_plugin_messages.edit_reply(
++            r_wait,
++            target_wait,
++            "t-cmd-idle",
++            "No 15s wait on idle command guard",
++            session_key=e_wait.session_key,
++            plugin_id="reflexion",
++        )
++        elapsed_cmd = asyncio.get_running_loop().time() - t0_cmd
++    finally:
++        wait_adapter._active_sessions.pop(e_wait.session_key, None)
++        _replaced_guard.pop(cmd_guard, None)
++    assert res_cmd["error"] == "turn_not_found"
++    assert elapsed_cmd < 0.1
++
++
++
