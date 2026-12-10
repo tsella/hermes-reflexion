@@ -4,6 +4,32 @@ All notable changes to `hermes-reflexion` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-10
+
+### Added
+- **Vendored Hermes Core Inline-Edit & `state.db` Rewrite Patch (`patches/0001-hermes-core-plugin-edit-message.patch`, `scripts/apply_core_patch.sh`)**:
+  - Added optional vendored Hermes core patch and idempotent `scripts/apply_core_patch.sh` (`--apply`, `--check`, `--reverse`, `--hermes-dir <dir>`) enabling in-place multi-segment reply editing and marker-free SQLite `state.db` transcript rewriting while preserving 100% vanilla unpatched `hermes-agent` compatibility.
+  - **Core Patch A (`DeliveredTurnReply` & `PluginContext.edit_reply`)**: Tracks ordered multi-segment message IDs across streamed (`GatewayStreamConsumer.delivered_segment_ids`, `edit_streamed_message`), non-streamed (`_send_final_text`), and queued-first-response (`_deliver_queued_first_response`) turns in bounded 32-turn `ConversationState.delivered_turn_replies` (cleared on `/new` and `/resume`). Exposes session- and profile-scoped `PluginContext.edit_reply(turn_id, text, *, session_key="", session_id="")` supporting `1->1`, `1->N` (`_interim_send` continuations), `M->N`, `M->1` (`delete_message` or `"♻️"` overwrite fallback), `SPLITS_OVERSIZED_FINAL_EDIT`, markup-inflation chunk shrinking, `.md` file-handoff (`sent_as_file`) & `partial_overflow` live segment reconciliation, `💭 Reasoning` + `FooteredReply` preservation, `MEDIA:`/directive/`![img](url)`/secret stripping, non-blocking `_EDIT_REPLY_DELIVERY_WAIT_S` in-flight delivery waits without owner-task self-stalls, and `session_id -> session_key` RPC resolution for `plugins.isolation: host`.
+  - **Core Patch B (`display_metadata.turn_id`, `PluginContext.update_assistant_message` & `strip_correction_marker`)**: Stamps `turn_id` strictly inside `display_metadata["turn_id"]`; exposes session- and profile-scoped `PluginContext.update_assistant_message(turn_id, text, *, session_key="", session_id="")` backed by `SQLiteMessageRepository.update_assistant_message` and `hermes_state._SessionDB` (durable `reflexion_corrected` idempotency, compression-lineage tip + parent updates, cleared `api_content`/`codex_message_items`, same-transaction `_reconcile_display_orders` preserving `read_only` `TranscriptView.DISPLAY`, recomputed `transcript_row_snapshot`, and cached `AIAgent._session_messages` sync); and strips end-anchored (`\Z`) `♻️ corrected[ in Nms]` markers across all write and read paths so markers remain strictly display-only.
+- **Unified `async_edit` Persist -> In-Place Edit -> Follow-Up Pipeline (`async_delivery.py`, `constants.py`, `runtime.py`)**:
+  - Added `apply_correction_async` and `apply_correction_sync` executing a single-clock `frozen_elapsed_ms` preflight gate before any mutation, marker-free `ctx.update_assistant_message` persistence (`ASYNC_EDIT_PERSISTED`, `ASYNC_EDIT_ALREADY_CORRECTED`), full-rewrite `edit_reply` (`ASYNC_EDIT_IN_PLACE`) across both in-process and `plugins.isolation: host` modes, and automatic fallback to decorated follow-up bubbles (forcing `correction_scope="minimal"` on `partial_edit_failed`).
+  - Added end-anchored (`\Z`) `strip_correction_marker`, `format_correction_marker`, and `format_edited_reply`, plus `reconcile` display-marker appending when `supports_persist_rewrite(ctx)` is active and within `split_cap`.
+
+### Changed
+- **`DEFAULT_STREAM_MODE = "async_edit"` & Per-Turn `effective_stream_mode` Auto-Degradation (`constants.py`, `config.py`, `plugin.yaml`, `runtime.py`)**:
+  - Switched `DEFAULT_STREAM_MODE` to `"async_edit"` across `constants.py`, `config.py`, and `plugin.yaml` (`0 ms` foreground LLM latency out-of-the-box on live gateway surfaces).
+  - Added `effective_stream_mode(ctx, cfg, platform=..., session_source=...)` stored on `_TurnState.effective_stream_mode`, automatically degrading classic CLI (`_cli_ref`), `oneshot` / `HERMES_SINGLE_QUERY_SESSION=1`, and gateway-less in-process `PluginContext` turns to synchronous pre-persistence `"reconcile"` (including `on_pre_verify` coding retry parity) while keeping `NON_DELIVERABLE_PLATFORMS` on `"async_edit"`.
+  - Enabled full `PURPOSE_REFLECT_PATCH` background patching under `plugins.isolation: host` whenever `RemotePluginContext` exposes `edit_reply` (`supports_host_isolated_edit(ctx)`), retaining `PURPOSE_REFLECT_ONLY` + warn-once `ASYNC_EDIT_HOST_ISOLATION_UNSUPPORTED` degradation on unpatched hosts.
+
+### Fixed
+- **Non-Blocking Dual-Latch Post-Delivery & Ghost-Bubble Suppression (`async_delivery.py`, `runtime.py`)**:
+  - Redesigned `register_post_delivery` + `complete_post_delivery_patch` as a non-blocking (`< 0.1 ms`) dual-latch so `_on_post_delivery` releases `BasePlatformAdapter._active_sessions[session_key]` immediately when background LLM verification is still running, dispatching `_execute_ticket_correction_async` onto the running gateway loop once `patched_text` completes.
+  - Added bounded `_latest_session_turn` (`512`-session LRU) overlap detection, `on_session_end(interrupted=True | failed=True)` in-flight ticket abort, and suppressed-reply (`registered_post_delivery` + `turn_not_found`) guards so free-standing follow-up bubbles never fire after an interrupted turn, suppressed reply, `/new` reset, or Turn $N+1$ start.
+
+### Security
+- **Zero-PII Core/Plugin Logging, Profile Ownership Isolation & Clean Static Install Scan (`patches/0001-hermes-core-plugin-edit-message.patch`, `scripts/apply_core_patch.sh`, `async_delivery.py`)**:
+  - Enforced strict profile (`plugin_home`) and session (`bound_session_key` / compression-lineage `session_id`) ownership across `edit_reply` and `update_assistant_message`, AST-verified zero PII/PHI (`chat_id`, `message_id`, `session_key`, `session_id`, `turn_id`, raw content, or raw adapter error strings) across all added core and plugin log sites (`DEBUG..ERROR`), and verified `scan_plugin` `verdict="safe"` with `0` non-low findings across all Python, shell, patch, and markdown files.
+
 ## [0.1.5] - 2026-12-09
 
 ### Added

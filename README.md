@@ -75,8 +75,13 @@ Because `hermes-reflexion` hooks Hermes's pre-persistence `transform_llm_output`
 | **HTTP OpenAI Server (`/v1/chat/completions`, `/v1/responses`, `/v1/runs`)** | `stream=false` returns **100% clean patched JSON**; `/v1/responses` & `/v1/runs` SSE emit authoritative patched `completed` payloads; `/v1/chat/completions?stream=true` appends the transformed correction chunk before `[DONE]`. | Keeps the SSE connection open and emits **only** the verified/patched chunks before `[DONE]`. |
 | **Cron Jobs & Inbound Webhooks** | Runs before target delivery; scheduled reports and GitHub/chat webhooks deliver **only** verified output while preserving `[SILENT]` / `NO_REPLY` sentinels. | Identical. |
 
-Need **0 ms foreground LLM latency** even on tool-heavy turns, or want a **shadow rollout** first? Switch `stream_mode` to:
-- **`async_edit`** — delivers the reply immediately (`0 ms` foreground delay), runs full verification and patching on a background worker (`async_reflector_timeout_ms: 10000`, up to `24s` background budget), and posts a concise decorated follow-up correction after delivery **only** on hard `EVIDENCE_CONTRADICTION` findings (via the gateway adapter's post-delivery callback or a non-blocking ordering timer fallback; automatically degrades to `reflected_only` on soft findings, non-deliverable surfaces, or `plugins.isolation: host`).
+Need **0 ms foreground LLM latency** out of the box, pre-persistence foreground patching, or a **shadow rollout**? Choose the `stream_mode` that fits your surface:
+- **`async_edit` *(Default)*** — delivers the reply immediately (`0 ms` foreground delay on live gateway chats), runs full verification and patching on a background worker (`async_reflector_timeout_ms: 10000`, up to `24s` background budget), and corrects **only** hard `EVIDENCE_CONTRADICTION` findings:
+  - **With the vendored Hermes core inline-edit patch applied (`scripts/apply_core_patch.sh`):** rewrites the persisted SQLite `state.db` row (stripping the display-only `♻️ corrected[ in Nms]` marker) and **edits all delivered reply segments in place** (`ASYNC_EDIT_IN_PLACE` + `ASYNC_EDIT_PERSISTED`) across both in-process and `plugins.isolation: host` modes, automatically falling back to a decorated follow-up bubble on non-editable surfaces like Signal/SMS/Email.
+  - **On vanilla unpatched `hermes-agent`:** works with zero core fork required by posting a concise decorated follow-up correction after delivery (`✏️ Correction to my previous message: …`) via the gateway adapter's non-blocking dual-latch post-delivery callback or an ordering timer fallback.
+  - **Automatic CLI / oneshot fallback:** classic terminal CLI (`hermes`), single-query (`hermes -Q`), and gateway-less turns automatically run synchronous pre-persistence **`reconcile`** mode so terminal output and `state.db` are verified before exit.
+- **`reconcile`** — runs synchronous pre-persistence verification inside `transform_llm_output` (`0 ms` streaming start delay on clean turns; reconciles streamed bubbles in place within `SAFE_RECONCILE_EDIT_CHARS`).
+- **`hold`** — holds streaming until verification completes (`hold_stream=True`) for strict zero-leak pre-delivery gating.
 - **`async_audit`** — runs verification and episodic verbal memory learning on a background worker after delivery without altering or following up on replies.
 - **`observe_only`** — runs foreground verification, logs KPIs, and builds episodic memory without touching replies.
 
@@ -92,6 +97,16 @@ Install using Hermes's native plugin manager:
 
 ```bash
 hermes plugins install https://github.com/tsella/hermes-reflexion.git
+```
+
+### 1b. *(Optional, Recommended)* Apply the Hermes Core Inline-Edit & `state.db` Rewrite Patch
+`hermes-reflexion` runs out-of-the-box on vanilla `hermes-agent` (using post-delivery follow-up correction bubbles in `async_edit` mode). To upgrade `async_edit` to **in-place multi-segment message editing** (`PluginContext.edit_reply`) plus **marker-free SQLite `state.db` transcript rewriting** (`PluginContext.update_assistant_message`), apply the vendored core patch to your `hermes-agent` checkout:
+
+```bash
+~/.hermes/plugins/hermes-reflexion/scripts/apply_core_patch.sh --check --hermes-dir ~/.hermes/hermes-agent
+~/.hermes/plugins/hermes-reflexion/scripts/apply_core_patch.sh --apply --hermes-dir ~/.hermes/hermes-agent
+# Revert idempotently at any time:
+~/.hermes/plugins/hermes-reflexion/scripts/apply_core_patch.sh --reverse --hermes-dir ~/.hermes/hermes-agent
 ```
 
 ### 2. Enable & Configure in `~/.hermes/config.yaml`
@@ -113,7 +128,7 @@ plugins:
       llm:
         allow_task_override: true
       settings:
-        stream_mode: reconcile            # "reconcile" (default), "hold", "observe_only", "async_audit", or "async_edit"
+        stream_mode: async_edit           # "async_edit" (default), "reconcile", "hold", "observe_only", or "async_audit"
         enable_llm_verifier: true         # Tier-2 atomic claim-vs-evidence judge (false = 0-token Tier-1 only)
         enable_in_turn_pre_verify: true   # In-turn Actor retry on file-editing coding turns
         max_reflexion_iterations: 1       # Bounded M_sr patch + re-verify iterations (1 or 2)
@@ -218,7 +233,7 @@ Configure under `plugins.entries.hermes-reflexion.settings` in `~/.hermes/config
 
 | Key | Type | Default | Bounds / Allowed Values | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| `stream_mode` | `str` | `reconcile` | `reconcile` \| `hold` \| `observe_only` \| `async_audit` \| `async_edit` | Live streaming reconciliation vs strict pre-delivery hold vs shadow observation vs `0 ms` foreground async audit vs `0 ms` foreground async post-delivery follow-up correction on hard contradictions. |
+| `stream_mode` | `str` | `async_edit` | `reconcile` \| `hold` \| `observe_only` \| `async_audit` \| `async_edit` | `0 ms` foreground async in-place edit / follow-up correction on hard contradictions (`async_edit`, auto-degrading classic CLI & `oneshot` turns to `reconcile`) vs foreground streaming reconciliation (`reconcile`) vs strict pre-delivery hold (`hold`) vs shadow observation (`observe_only`) vs `0 ms` foreground async audit (`async_audit`). |
 | `enable_llm_verifier` | `bool` | `true` | `true` \| `false` | Enables Tier-2 structured atomic claim-vs-evidence judge (`false` runs 0-token deterministic Tier-1 checks only). |
 | `enable_in_turn_pre_verify` | `bool` | `true` | `true` \| `false` | Enables in-turn `pre_verify` Actor retry on coding or held file-edit turns in `reconcile` and `hold` modes (`attempt == 0`). |
 | `max_reflexion_iterations` | `int` | `1` | `1..2` | Maximum $M_{sr}$ patch and monotonic re-verification iterations per flagged turn. |
@@ -278,7 +293,7 @@ Configure under `plugins.entries.hermes-reflexion.settings` in `~/.hermes/config
   - `evaluated` — eligible evidence-bearing turns checked by $M_e$
   - `clean` — evaluated turns verified grounded on the first pass
   - `flagged` — turns where Tier-1 or Tier-2 caught a grounding contradiction, fabrication, masked tool error, or broken format constraint
-  - `patched` — flagged turns repaired (via `transform_llm_output` rewrite, `pre_verify` coding retry, or confirmed `async_edit` follow-up delivery) and cleared by the monotonic gate
+  - `patched` — flagged turns repaired (via `transform_llm_output` rewrite, `pre_verify` coding retry, or confirmed `async_edit` in-place reply edit / follow-up delivery) and cleared by the monotonic gate
   - `reflected_only` — flagged turns where a verbal lesson $r_t$ was saved without live/follow-up user modification (`observe_only`, `async_audit`, multi-bubble `SPLIT_EDIT_GUARD`, or suppressed/undelivered `async_edit` turns)
   - `rejected` — candidate patches blocked by the monotonic re-verification gate (failing open safely so answers never regress)
   - `timeouts` — turns hitting the plugin's hard internal wall-clock budget (failing open cleanly well below Hermes's 30s hook cap, backed by a 3-strike 60s circuit breaker)
@@ -312,11 +327,13 @@ INFO hermes_reflexion: event=kpi_rollup window=50 kpis={evaluated:50,clean:43,fl
 | `episodic_memory.py` | Session-scoped $\Omega \le 3$ verbal memory store with parent-first redaction, cross-OS PII scrubber, and prompt-injection filter |
 | `telemetry.py` | Atomic single-commit 8-state KPI partition engine, self-healing `kpi_snapshot.json` (`by_platform_meta`), and zero-PII `warn`-default structured logger |
 | `reporter.py` | `_SilentArgumentParser`, sandboxed `0o700` `exports/` confinement, and side-effect-free Text / Markdown / JSON KPI & latency reporter |
-| `async_delivery.py` | Guarded `async_edit` follow-up formatter, generation-safe post-delivery callback registration, `AsyncFollowupTicket`, and non-blocking `threading.Timer` direct fallback |
-| `runtime.py` | Bounded wall-clock LLM runner (`BoundedSemaphore(4)`), 3-strike circuit breaker, and `reconcile`/`hold`/`observe_only`/`async_audit`/`async_edit` coordinator |
+| `async_delivery.py` | Unified `async_edit` Persist -> In-Place Edit -> Minimal Follow-Up pipeline, non-blocking `< 0.1 ms` dual-latch post-delivery callback, end-anchored `strip_correction_marker`, `AsyncFollowupTicket`, and `threading.Timer` direct fallback |
+| `runtime.py` | Bounded wall-clock LLM runner (`BoundedSemaphore(4)`), 3-strike circuit breaker, per-turn `effective_stream_mode` resolver, and `async_edit`/`reconcile`/`hold`/`observe_only`/`async_audit` coordinator |
+| `patches/0001-hermes-core-plugin-edit-message.patch` | Optional vendored Hermes core patch adding multi-segment `PluginContext.edit_reply`, SQLite `PluginContext.update_assistant_message`, and display-only `strip_correction_marker` |
+| `scripts/apply_core_patch.sh` | Idempotent `--apply` / `--check` / `--reverse` helper script for applying or reverting the optional Hermes core inline-edit patch |
 | `CHANGELOG.md` | Versioned release history following Keep a Changelog and Semantic Versioning |
 | `docs/IMPLEMENTATION_PLAN.md` | Deep-dive feasibility evaluation, cross-interface delivery proofs, threat model, and adversarial review ledger |
-| `docs/ASYNC_EDIT_MODE_PLAN.md` | `async_edit` post-delivery follow-up design, post-MVP hardening record, and future core in-place edit roadmap |
+| `docs/ASYNC_EDIT_MODE_PLAN.md` | `async_edit` inline-edit core patch architecture, dual-latch post-delivery pipeline, and 4-pass adversarial verification record |
 | `tests/` | 6-file hermetic test suite (`conftest.py`, `test_verifier_and_gate.py`, `test_episodic_security.py`, `test_interfaces_and_kpi.py`, `test_async_edit.py`, `test_hermes_integration.py`) |
 
 ---
