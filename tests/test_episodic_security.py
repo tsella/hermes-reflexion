@@ -316,7 +316,12 @@ def test_zero_pii_across_debug_to_error_logs_and_disk_artifacts(
                 usage={"total_tokens": 140},
             )
 
-    cfg_values = {"kpi_log_interval_turns": 1, "rolling_window": 10}
+    cfg_values: dict[str, Any] = {
+        "stream_mode": "reconcile",
+        "kpi_log_interval_turns": 1,
+        "rolling_window": 10,
+        "correction_followup_delay_ms": 0,
+    }
     ctx = SimpleNamespace(
         state=SimpleNamespace(data_dir=str(tmp_path)),
         get_config=lambda k, d=None: cfg_values.get(k, d),
@@ -325,6 +330,20 @@ def test_zero_pii_across_debug_to_error_logs_and_disk_artifacts(
         in_delegated_child=lambda: False,
         session_source=lambda: "gateway",
         llm=_MockLlm(),
+        update_assistant_message=lambda _tid, _txt, **_kw: (_ for _ in ()).throw(
+            RuntimeError(canaries["exc_body"])
+        ),
+        edit_reply=lambda _tid, _txt, **_kw: {
+            "ok": False,
+            "edited": False,
+            "all_edited": False,
+            "error": canaries["exc_body"],
+        },
+        post_message=lambda _txt: {
+            "ok": False,
+            "message_id": canaries["user_handle"],
+            "error": canaries["exc_body"],
+        },
     )
 
     caplog.set_level(logging.DEBUG, logger=LOGGER_NAME)
@@ -357,7 +376,8 @@ def test_zero_pii_across_debug_to_error_logs_and_disk_artifacts(
         turn_id="turn_alpha_001",
         platform="telegram",
     )
-    assert patched == "The file contains 3 records."
+    assert patched is not None
+    assert patched.startswith("The file contains 3 records.")
     rt.on_post_llm_call(
         session_id=canaries["raw_session"],
         turn_id="turn_alpha_001",
@@ -395,7 +415,43 @@ def test_zero_pii_across_debug_to_error_logs_and_disk_artifacts(
         )
         is None
     )
+
+    # Turn 3: async_edit canary turn with sensitive errors across persist/edit/post fallbacks
+    call_mode["mode"] = "patch"
+    cfg_values["stream_mode"] = "async_edit"
+    rt._cfg_cache.invalidate()
+    rt.on_pre_llm_call(
+        session_id=canaries["raw_session"],
+        turn_id="turn_alpha_003",
+        user_message=f"Async check {canaries['user_path']} for {canaries['user_email']}",
+        platform="telegram",
+    )
+    rt.on_post_tool_call(
+        tool_name="read_file",
+        args={"path": canaries["user_path"]},
+        result=json.dumps({"count": 3, "url": canaries["user_url"]}),
+        session_id=canaries["raw_session"],
+        turn_id="turn_alpha_003",
+        status="ok",
+    )
+    assert (
+        rt.on_transform_llm_output(
+            response_text="Found 9 records.",
+            session_id=canaries["raw_session"],
+            turn_id="turn_alpha_003",
+            platform="telegram",
+        )
+        is None
+    )
+    rt.on_post_llm_call(
+        session_id=canaries["raw_session"],
+        turn_id="turn_alpha_003",
+        user_message=f"Async check {canaries['user_path']} for {canaries['user_email']}",
+        assistant_response="Found 9 records.",
+        platform="telegram",
+    )
     assert rt.on_session_finalize(session_id=canaries["raw_session"]) is None
+    rt.close()
 
     # Assert ZERO canary strings appear in ANY log record (DEBUG..ERROR) or ANY persisted file!
     all_logs = "\n".join(rec.getMessage() for rec in caplog.records)

@@ -8,8 +8,10 @@ import importlib
 import inspect
 import json
 import logging
+import os
 import shutil
 import sys
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -26,11 +28,15 @@ for _p in (TESTS_DIR, PLUGIN_DIR):
 from conftest import teardown_plugin_manager
 
 from constants import (
+    ASYNC_EDIT_IN_PLACE,
+    ASYNC_EDIT_PERSISTED,
+    ASYNC_FOLLOWUP_NON_DELIVERABLE,
     AUX_TASK_REFLECTOR,
     AUX_TASK_VERIFIER,
     CLI_PATCH_STYLES,
     CORRECTION_SCOPES,
     DEFAULT_REFLECTOR_REASONING_EFFORT,
+    DEFAULT_STREAM_MODE,
     DEFAULT_VERIFIER_REASONING_EFFORT,
     ERR_LLM_BUDGET_EXHAUSTED,
     ERR_LLM_CIRCUIT_OPEN,
@@ -47,6 +53,7 @@ from constants import (
     LOGGER_NAME,
     OUTCOME_CLEAN,
     OUTCOME_PATCHED,
+    OUTCOME_REFLECTED_ONLY,
     OUTCOME_REFLECTOR_TIMEOUT,
     OUTCOME_VERIFIER_ERROR,
     OUTCOME_VERIFIER_TIMEOUT,
@@ -541,7 +548,12 @@ def test_real_plugin_manager_discovery_narrow_hooks_and_end_to_end_dispatch(
             platform="telegram",
             turn_id="turn-e2e-1",
         )
-        assert rewrites == ["Test run succeeded with 12 passed tests."]
+        if hasattr(runtime_instance.ctx, "update_assistant_message"):
+            assert len(rewrites) == 1
+            assert rewrites[0].startswith("Test run succeeded with 12 passed tests.\n\n♻️ corrected in ")
+            assert rewrites[0].endswith("ms")
+        else:
+            assert rewrites == ["Test run succeeded with 12 passed tests."]
 
         mgr.invoke_hook(
             "post_llm_call",
@@ -1091,7 +1103,7 @@ def test_v012_reasoning_model_think_recovery_schema_coercion_and_diagnostic_code
         sync_caller=_sync_caller,
     )
 
-    cfg_overrides: dict[str, Any] = {"kpi_log_interval_turns": 0}
+    cfg_overrides: dict[str, Any] = {"kpi_log_interval_turns": 0, "stream_mode": "reconcile"}
     data_dir = tmp_path / "v012_data"
     ctx = SimpleNamespace(
         state=SimpleNamespace(data_dir=str(data_dir)),
@@ -1746,7 +1758,9 @@ def test_prepopulated_ambient_plugin_manager_and_cross_test_zero_leak_isolation(
         isolated_data = isolated_root / "data"
         ctx = SimpleNamespace(
             state=SimpleNamespace(data_dir=str(isolated_data)),
-            get_config=lambda _k, d=None: 0 if _k == "kpi_log_interval_turns" else d,
+            get_config=lambda _k, d=None: (
+                0 if _k == "kpi_log_interval_turns" else ("reconcile" if _k == "stream_mode" else d)
+            ),
             redact_text=lambda s, force=False: s,
             fork_origin=lambda: "",
             in_delegated_child=lambda: False,
@@ -1802,5 +1816,567 @@ def test_prepopulated_ambient_plugin_manager_and_cross_test_zero_leak_isolation(
     )
     assert "hermes_plugins.hermes_reflexion" not in getattr(plugins_mod, "_BARE_MODULE_SCOPE", {})
     assert getattr(plugins_mod, "_plugin_managers_by_home", {}) == {}
+
+
+def test_vendored_core_patch_script_and_zero_config_async_edit_end_to_end(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify vendored core patch + apply_core_patch.sh + zero-config async_edit (in-process & host IPC)."""
+    import asyncio
+
+    cfg_mod, plugins_mod = _require_hermes_runtime(tmp_path, monkeypatch)
+    from config import ReflexionConfig
+    from storage import read_jsonl_tail
+
+    # 1. Default stream_mode == "async_edit" & vendored core patch + apply_core_patch.sh verification
+    assert DEFAULT_STREAM_MODE == "async_edit"
+    assert ReflexionConfig().stream_mode == "async_edit"
+
+    patch_path = PLUGIN_DIR / "patches" / "0001-hermes-core-plugin-edit-message.patch"
+    script_path = PLUGIN_DIR / "scripts" / "apply_core_patch.sh"
+    assert patch_path.is_file()
+    patch_body = patch_path.read_text(encoding="utf-8")
+    assert len(patch_body) > 1024
+    assert "def edit_reply(" in patch_body
+    assert "def update_assistant_message(" in patch_body
+    assert "def strip_correction_marker(" in patch_body
+    assert script_path.is_file()
+    assert os.access(script_path, os.X_OK)
+    script_body = script_path.read_text(encoding="utf-8")
+    for flag in ("--apply", "--check", "--reverse", "--hermes-dir"):
+        assert flag in script_body
+
+    # 2. Zero-config PluginManager load (stream_mode omitted -> defaults to "async_edit")
+    home = tmp_path / ".hermes"
+    plugins_root = home / "plugins"
+    plugins_root.mkdir(parents=True, exist_ok=True)
+    (home / "config.yaml").write_text(
+        "plugins:\n"
+        "  enabled:\n"
+        "    - hermes-reflexion\n"
+        "  entries:\n"
+        "    hermes-reflexion:\n"
+        "      settings:\n"
+        "        correction_followup_delay_ms: 0\n"
+        "        kpi_log_interval_turns: 0\n",
+        encoding="utf-8",
+    )
+    shutil.copytree(
+        PLUGIN_DIR,
+        plugins_root / "hermes-reflexion",
+        ignore=shutil.ignore_patterns("tests", "__pycache__", "*.pyc", ".git"),
+    )
+    _clear_hermes_config_caches(cfg_mod)
+
+    class _ContradictionLlm:
+        def complete_structured(self, *, purpose: str = "", **_kw: Any) -> dict[str, Any]:
+            if purpose == "tier2_verify" or _kw.get("schema_name") == "reflexion.verifier":
+                return {
+                    "parsed": {
+                        "flagged": True,
+                        "issues": [
+                            {
+                                "code": EVIDENCE_CONTRADICTION,
+                                "confidence": 0.97,
+                                "evidence_ref": "call#1:terminal",
+                                "fix_directive": "Report 7 healthy pods.",
+                            }
+                        ],
+                    },
+                    "usage": {"total_tokens": 80},
+                }
+            return {
+                "parsed": {
+                    "reflection_lesson": "Always report exact pod counts from kubectl output.",
+                    "patched_response": "Exact count is 7 healthy pods.",
+                    "corrections": ["Exact count is 7 healthy pods."],
+                },
+                "usage": {"total_tokens": 110},
+            }
+
+    orig_mgr = plugins_mod._plugin_manager
+    mgr = plugins_mod.PluginManager()
+    plugins_mod._plugin_manager = mgr
+    try:
+        mgr.discover_and_load(force=True)
+        loaded = mgr._plugins["hermes-reflexion"]
+        assert loaded.error is None
+        transform_cb = mgr._hooks["transform_llm_output"][0]
+        rt_inst = transform_cb.__self__
+        rt_inst.ctx._llm = _ContradictionLlm()
+        data_dir = Path(rt_inst.ctx.state.data_dir)
+
+        # (2a) Gateway-less in-process turn (_gateway_runner_ref() is None):
+        # effective_stream_mode auto-degrades "async_edit" -> "reconcile" (P0-1)!
+        mgr.invoke_hook(
+            "pre_llm_call",
+            session_id="sess-gwless",
+            task_id="task-g1",
+            turn_id="turn-gwless-1",
+            user_message="Check healthy pods.",
+            model="claude-sonnet-4-6",
+            platform="telegram",
+        )
+        mgr.invoke_hook(
+            "post_tool_call",
+            tool_name="terminal",
+            args={"command": "kubectl get pods"},
+            result='{"exit_code": 0, "output": "7 healthy pods"}',
+            session_id="sess-gwless",
+            task_id="task-g1",
+            turn_id="turn-gwless-1",
+            duration_ms=25,
+            status="ok",
+        )
+        gwless_rewrites = mgr.invoke_hook(
+            "transform_llm_output",
+            response_text="Exact count is 99 healthy pods.",
+            session_id="sess-gwless",
+            model="claude-sonnet-4-6",
+            platform="telegram",
+            turn_id="turn-gwless-1",
+        )
+        assert len(gwless_rewrites) == 1
+        assert gwless_rewrites[0].startswith("Exact count is 7 healthy pods.")
+        mgr.invoke_hook(
+            "post_llm_call",
+            session_id="sess-gwless",
+            task_id="task-g1",
+            turn_id="turn-gwless-1",
+            user_message="Check healthy pods.",
+            assistant_response=gwless_rewrites[0],
+            model="claude-sonnet-4-6",
+            platform="telegram",
+        )
+        mgr.invoke_hook(
+            "on_session_end",
+            session_id="sess-gwless",
+            task_id="task-g1",
+            turn_id="turn-gwless-1",
+            completed=True,
+        )
+
+        # (2b) Non-deliverable platform ("api_server") stays on "async_edit" (0 ms foreground wait)
+        mgr.invoke_hook(
+            "pre_llm_call",
+            session_id="sess-api",
+            task_id="task-a1",
+            turn_id="turn-api-1",
+            user_message="Check healthy pods.",
+            model="claude-sonnet-4-6",
+            platform="api_server",
+        )
+        mgr.invoke_hook(
+            "post_tool_call",
+            tool_name="terminal",
+            args={"command": "kubectl get pods"},
+            result='{"exit_code": 0, "output": "7 healthy pods"}',
+            session_id="sess-api",
+            task_id="task-a1",
+            turn_id="turn-api-1",
+            duration_ms=20,
+            status="ok",
+        )
+        assert (
+            mgr.invoke_hook(
+                "transform_llm_output",
+                response_text="Exact count is 99 healthy pods.",
+                session_id="sess-api",
+                model="claude-sonnet-4-6",
+                platform="api_server",
+                turn_id="turn-api-1",
+            )
+            == []
+        )
+        mgr.invoke_hook(
+            "post_llm_call",
+            session_id="sess-api",
+            task_id="task-a1",
+            turn_id="turn-api-1",
+            user_message="Check healthy pods.",
+            assistant_response="Exact count is 99 healthy pods.",
+            model="claude-sonnet-4-6",
+            platform="api_server",
+        )
+        mgr.invoke_hook(
+            "on_session_end",
+            session_id="sess-api",
+            task_id="task-a1",
+            turn_id="turn-api-1",
+            completed=True,
+        )
+        mgr.invoke_hook("on_session_finalize", session_id="sess-api")
+        ev_api = read_jsonl_tail(data_dir / "telemetry.jsonl", limit=1)[-1]
+        assert ev_api["outcome"] == OUTCOME_REFLECTED_ONLY
+        assert ASYNC_FOLLOWUP_NON_DELIVERABLE in ev_api["codes"]
+
+        # 3. Live patched Hermes core E2E (runs whenever core patch is applied on the active Hermes runtime)
+        has_patched_core = hasattr(plugins_mod.PluginContext, "edit_reply") and hasattr(
+            plugins_mod.PluginContext, "update_assistant_message"
+        )
+        if has_patched_core:
+            import gateway.run as gw_run_mod
+            from gateway.config import GatewayConfig, Platform
+            from gateway.platforms.base import BasePlatformAdapter, PlatformConfig, SendResult
+            from gateway.plugin_messages import DeliveredTurnReply, record_delivered_turn_reply
+            from gateway.run import GatewayRunner
+            from gateway.session import SessionSource, SessionStore
+            from gateway.session_context import scoped_session_key
+            from gateway.session_state import SessionState
+            from persistence.conversation.messages import (
+                ConversationRequest,
+                NewMessage,
+                TranscriptRead,
+                TranscriptView,
+            )
+            from persistence.conversation.sessions import NewSession
+            from persistence_assembly import (
+                open_persistence,
+                open_persistence_reader,
+                profile_scope,
+            )
+
+            class _LiveEditAdapter(BasePlatformAdapter):
+                def __init__(self) -> None:
+                    super().__init__(PlatformConfig(enabled=True, token="t"), Platform.TELEGRAM)
+                    self.edits: list[tuple[str, str, str]] = []
+                    self.sends: list[tuple[str, str]] = []
+
+                async def connect(self, *, is_reconnect: bool = False) -> bool:
+                    _ = is_reconnect
+                    return True
+
+                async def disconnect(self) -> None:
+                    return None
+
+                async def send(
+                    self, chat_id: str, content: str, reply_to: Any = None, metadata: Any = None
+                ) -> SendResult:
+                    _ = (reply_to, metadata)
+                    self.sends.append((chat_id, content))
+                    return SendResult(success=True, message_id=f"s{len(self.sends)}")
+
+                async def edit_message(
+                    self, chat_id: str, message_id: str, content: str, *, finalize: bool = False, **_kw: Any
+                ) -> SendResult:
+                    _ = finalize
+                    self.edits.append((chat_id, message_id, content))
+                    return SendResult(success=True, message_id=message_id)
+
+                async def get_chat_info(self, chat_id: str) -> dict[str, Any]:
+                    return {"id": chat_id, "type": "dm"}
+
+            gw_loop = asyncio.new_event_loop()
+            loop_thread = threading.Thread(target=gw_loop.run_forever, name="test-gw-loop", daemon=True)
+            loop_thread.start()
+            try:
+                live_adapter = _LiveEditAdapter()
+                sess_store = SessionStore(sessions_dir=home / "sessions", config=GatewayConfig())
+                entry = sess_store.get_or_create_session(
+                    SessionSource(
+                        platform=Platform.TELEGRAM,
+                        chat_id="4242",
+                        chat_type="dm",
+                        user_id="4242",
+                        user_name="op",
+                    )
+                )
+                with open_persistence(profile_scope(home=home)) as pstore:
+                    if pstore.sessions.get(entry.session_id) is None:
+                        pstore.sessions.create(
+                            NewSession(
+                                session_id=entry.session_id,
+                                source="telegram",
+                                model="claude-sonnet-4-6",
+                            )
+                        )
+                    pstore.messages.append(
+                        entry.session_id,
+                        NewMessage(role="user", content="Check healthy pods."),
+                    )
+                    pstore.messages.append(
+                        entry.session_id,
+                        NewMessage(
+                            role="assistant",
+                            content="Exact count is 99 healthy pods.",
+                            api_content="Exact count is 99 healthy pods.",
+                            display_metadata={"turn_id": "turn-live-inproc"},
+                        ),
+                    )
+                    loaded_msgs = [
+                        m.as_openai_message()
+                        for m in pstore.messages.read_conversation(
+                            entry.session_id, ConversationRequest(repair_alternation=True)
+                        )
+                    ]
+
+                cached_agent = SimpleNamespace(_session_messages=loaded_msgs, session_id=entry.session_id)
+                runner = object.__new__(GatewayRunner)
+                runner.session_store = sess_store
+                runner.adapters = {Platform.TELEGRAM: live_adapter}
+                runner._profile_adapters = {}
+                runner._gateway_loop = gw_loop
+                runner._running = True
+                runner._session_states = {}
+                runner._session_states_lock = threading.RLock()
+                runner._agent_cache = {entry.session_key: (cached_agent, "sig-live")}
+                runner._agent_cache_lock = threading.Lock()
+                runner._is_user_authorized = lambda *_a, **_k: True
+
+                def _session_state(sk: str) -> SessionState:
+                    with runner._session_states_lock:
+                        st = runner._session_states.get(sk)
+                        if st is None:
+                            st = SessionState()
+                            runner._session_states[sk] = st
+                        return st
+
+                runner._session_state = _session_state
+                runner._peek_session_state = lambda sk: runner._session_states.get(sk)
+
+                # Bind active session slot so dual-latch register_post_delivery attaches cleanly!
+                live_adapter._active_sessions[entry.session_key] = SimpleNamespace(_hermes_run_generation=1)
+                record_delivered_turn_reply(
+                    runner,
+                    "turn-live-inproc",
+                    DeliveredTurnReply(
+                        session_key=entry.session_key,
+                        platform="telegram",
+                        chat_id="4242",
+                        segment_ids=("msg-101",),
+                    ),
+                )
+
+                monkeypatch.setattr(gw_run_mod, "_gateway_runner_ref", lambda: runner)
+                monkeypatch.setattr(
+                    GatewayRunner,
+                    "_plugin_messaging_session_owned",
+                    lambda _self, _sk, *, plugin_home=None, **_kw: (
+                        plugin_home is None or Path(plugin_home).resolve() == home.resolve()
+                    ),
+                )
+
+                # (3a) In-process zero-config async_edit turn via dual-latch post-delivery
+                with scoped_session_key(entry.session_key):
+                    mgr.invoke_hook(
+                        "pre_llm_call",
+                        session_id=entry.session_id,
+                        task_id="task-live-1",
+                        turn_id="turn-live-inproc",
+                        user_message="Check healthy pods.",
+                        model="claude-sonnet-4-6",
+                        platform="telegram",
+                    )
+                    mgr.invoke_hook(
+                        "post_tool_call",
+                        tool_name="terminal",
+                        args={"command": "kubectl get pods"},
+                        result='{"exit_code": 0, "output": "7 healthy pods"}',
+                        session_id=entry.session_id,
+                        task_id="task-live-1",
+                        turn_id="turn-live-inproc",
+                        duration_ms=15,
+                        status="ok",
+                    )
+                    assert (
+                        mgr.invoke_hook(
+                            "transform_llm_output",
+                            response_text="Exact count is 99 healthy pods.",
+                            session_id=entry.session_id,
+                            model="claude-sonnet-4-6",
+                            platform="telegram",
+                            turn_id="turn-live-inproc",
+                        )
+                        == []
+                    )
+                    mgr.invoke_hook(
+                        "post_llm_call",
+                        session_id=entry.session_id,
+                        task_id="task-live-1",
+                        turn_id="turn-live-inproc",
+                        user_message="Check healthy pods.",
+                        assistant_response="Exact count is 99 healthy pods.",
+                        model="claude-sonnet-4-6",
+                        platform="telegram",
+                    )
+
+                # Fire adapter's post-delivery callback on gw_loop (exactly as BasePlatformAdapter does)
+                asyncio.run_coroutine_threadsafe(
+                    live_adapter._fire_post_delivery_callback(entry.session_key, 1),
+                    gw_loop,
+                ).result(timeout=5.0)
+                live_adapter._active_sessions.pop(entry.session_key, None)
+
+                mgr.invoke_hook(
+                    "on_session_end",
+                    session_id=entry.session_id,
+                    task_id="task-live-1",
+                    turn_id="turn-live-inproc",
+                    completed=True,
+                )
+                mgr.invoke_hook("on_session_finalize", session_id=entry.session_id)
+
+                assert len(live_adapter.edits) == 1
+                assert live_adapter.edits[0][0] == "4242"
+                assert live_adapter.edits[0][1] == "msg-101"
+                assert live_adapter.edits[0][2].startswith(
+                    "Exact count is 7 healthy pods.\n\n♻️ corrected in "
+                )
+                assert live_adapter.sends == []
+                assert cached_agent._session_messages[-1]["content"] == "Exact count is 7 healthy pods."
+                assert cached_agent._session_messages[-1]["display_metadata"]["reflexion_corrected"] is True
+
+                with open_persistence_reader(home) as ro_store:
+                    disp_rows = ro_store.messages.read_transcript(
+                        entry.session_id, TranscriptRead(view=TranscriptView.DISPLAY)
+                    )
+                    assert disp_rows[-1].content == "Exact count is 7 healthy pods."
+                    assert disp_rows[-1].api_content is None
+
+                ev_inproc = read_jsonl_tail(data_dir / "telemetry.jsonl", limit=1)[-1]
+                assert ev_inproc["outcome"] == OUTCOME_PATCHED
+                assert ASYNC_EDIT_IN_PLACE in ev_inproc["codes"]
+                assert ASYNC_EDIT_PERSISTED in ev_inproc["codes"]
+
+                # (3b) Real `plugins.isolation: host` child subprocess IPC inline edit + state.db rewrite!
+                teardown_plugin_manager(plugins_mod, mgr)
+                (home / "config.yaml").write_text(
+                    "plugins:\n"
+                    "  isolation: host\n"
+                    "  enabled:\n"
+                    "    - hermes-reflexion\n"
+                    "  entries:\n"
+                    "    hermes-reflexion:\n"
+                    "      settings:\n"
+                    "        correction_followup_delay_ms: 0\n"
+                    "        kpi_log_interval_turns: 0\n",
+                    encoding="utf-8",
+                )
+                _clear_hermes_config_caches(cfg_mod)
+
+                with open_persistence(profile_scope(home=home)) as pstore:
+                    pstore.messages.append(
+                        entry.session_id,
+                        NewMessage(role="user", content="Check pods again."),
+                    )
+                    pstore.messages.append(
+                        entry.session_id,
+                        NewMessage(
+                            role="assistant",
+                            content="Exact count is 99 healthy pods.",
+                            api_content="Exact count is 99 healthy pods.",
+                            display_metadata={"turn_id": "turn-live-host"},
+                        ),
+                    )
+                cached_agent._session_messages.append(
+                    {
+                        "role": "assistant",
+                        "content": "Exact count is 99 healthy pods.",
+                        "display_metadata": {"turn_id": "turn-live-host"},
+                    }
+                )
+                # Simulate realistic gateway in-flight delivery: session is in _active_sessions when
+                # post_llm_call fires, and record_delivered_turn_reply lands ~150ms AFTER post_llm_call!
+                live_adapter._active_sessions[entry.session_key] = asyncio.Event()
+
+                mgr = plugins_mod.PluginManager()
+                plugins_mod._plugin_manager = mgr
+                mgr.discover_and_load(force=True)
+                host_inst = getattr(mgr, "_plugin_host_instance", None)
+                assert host_inst is not None
+                assert host_inst.alive is True
+                parent_ctx = host_inst._contexts["hermes-reflexion"]
+                parent_ctx._llm = _ContradictionLlm()
+
+                # Dispatch turn inside realistic scoped_session_key (matching live GatewayRunner)!
+                with scoped_session_key(entry.session_key):
+                    mgr.invoke_hook(
+                        "pre_llm_call",
+                        session_id=entry.session_id,
+                        task_id="task-host-edit",
+                        turn_id="turn-live-host",
+                        user_message="Check pods again.",
+                        model="claude-sonnet-4-6",
+                        platform="telegram",
+                    )
+                    mgr.invoke_hook(
+                        "post_tool_call",
+                        tool_name="terminal",
+                        args={"command": "kubectl get pods"},
+                        result='{"exit_code": 0, "output": "7 healthy pods"}',
+                        session_id=entry.session_id,
+                        task_id="task-host-edit",
+                        turn_id="turn-live-host",
+                        duration_ms=15,
+                        status="ok",
+                    )
+                    assert (
+                        mgr.invoke_hook(
+                            "transform_llm_output",
+                            response_text="Exact count is 99 healthy pods.",
+                            session_id=entry.session_id,
+                            model="claude-sonnet-4-6",
+                            platform="telegram",
+                            turn_id="turn-live-host",
+                        )
+                        == []
+                    )
+                    mgr.invoke_hook(
+                        "post_llm_call",
+                        session_id=entry.session_id,
+                        task_id="task-host-edit",
+                        turn_id="turn-live-host",
+                        user_message="Check pods again.",
+                        assistant_response="Exact count is 99 healthy pods.",
+                        model="claude-sonnet-4-6",
+                        platform="telegram",
+                    )
+
+                async def _finish_parent_delivery() -> None:
+                    await asyncio.sleep(0.15)
+                    record_delivered_turn_reply(
+                        runner,
+                        "turn-live-host",
+                        DeliveredTurnReply(
+                            session_key=entry.session_key,
+                            platform="telegram",
+                            chat_id="4242",
+                            segment_ids=("msg-202",),
+                        ),
+                    )
+                    live_adapter._active_sessions.pop(entry.session_key, None)
+
+                asyncio.run_coroutine_threadsafe(_finish_parent_delivery(), gw_loop)
+                mgr.invoke_hook(
+                    "on_session_end",
+                    session_id=entry.session_id,
+                    task_id="task-host-edit",
+                    turn_id="turn-live-host",
+                    completed=True,
+                )
+                mgr.invoke_hook("on_session_finalize", session_id=entry.session_id)
+
+                assert len(live_adapter.edits) == 2
+                assert live_adapter.edits[1][1] == "msg-202"
+                assert live_adapter.edits[1][2].startswith(
+                    "Exact count is 7 healthy pods.\n\n♻️ corrected in "
+                )
+                assert cached_agent._session_messages[-1]["content"] == "Exact count is 7 healthy pods."
+                assert cached_agent._session_messages[-1]["display_metadata"]["reflexion_corrected"] is True
+
+                ev_host = read_jsonl_tail(Path(parent_ctx.state.data_dir) / "telemetry.jsonl", limit=1)[-1]
+                assert ev_host["outcome"] == OUTCOME_PATCHED
+                assert ASYNC_EDIT_IN_PLACE in ev_host["codes"]
+                assert ASYNC_EDIT_PERSISTED in ev_host["codes"]
+            finally:
+                gw_loop.call_soon_threadsafe(gw_loop.stop)
+                loop_thread.join(timeout=2.0)
+                gw_loop.close()
+    finally:
+        teardown_plugin_manager(plugins_mod, mgr)
+        plugins_mod._plugin_manager = orig_mgr
+        _clear_hermes_config_caches(cfg_mod)
+
 
 

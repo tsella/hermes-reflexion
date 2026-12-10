@@ -595,9 +595,10 @@ def test_hung_llm_wall_clock_waiter_circuit_breaker_and_hook_timeout_zero(
             time.sleep(5.0)
             return SimpleNamespace(parsed={"flagged": False})
 
+    hung_cfg = {"stream_mode": "reconcile", "verifier_timeout_ms": 500}
     ctx = SimpleNamespace(
         state=SimpleNamespace(data_dir=str(tmp_path)),
-        get_config=lambda k, d=None: 500 if k == "verifier_timeout_ms" else d,
+        get_config=lambda k, d=None: hung_cfg.get(k, d),
         redact_text=lambda s, force=False: s,
         fork_origin=lambda: "",
         in_delegated_child=lambda: False,

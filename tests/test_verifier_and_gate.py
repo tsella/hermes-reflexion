@@ -15,7 +15,10 @@ if str(PLUGIN_DIR) not in sys.path:
 
 from config import ReflexionConfig
 from constants import (
+    ASYNC_EDIT_ALREADY_CORRECTED,
     ASYNC_EDIT_HOST_ISOLATION_UNSUPPORTED,
+    ASYNC_EDIT_IN_PLACE,
+    ASYNC_EDIT_PERSISTED,
     ASYNC_FOLLOWUP_DIRECT,
     ASYNC_FOLLOWUP_EMPTY,
     ASYNC_FOLLOWUP_NON_DELIVERABLE,
@@ -742,7 +745,7 @@ def test_monotonic_gate_rejections_egress_redaction_and_two_iteration_repair() -
 
 def test_v012_default_budgets_max_tokens_and_diagnostic_reason_codes() -> None:
     cfg = ReflexionConfig()
-    assert cfg.stream_mode == DEFAULT_STREAM_MODE == "reconcile"
+    assert cfg.stream_mode == DEFAULT_STREAM_MODE == "async_edit"
     assert cfg.total_budget_ms == DEFAULT_TOTAL_BUDGET_MS == 12000
     assert cfg.verifier_timeout_ms == DEFAULT_VERIFIER_TIMEOUT_MS == 6000
     assert cfg.reflector_timeout_ms == DEFAULT_REFLECTOR_TIMEOUT_MS == 6500
@@ -906,6 +909,9 @@ def test_shared_constants_helpers_and_xml_prompt_injection_escaping() -> None:
     # Shared dedupe_codes and classify_llm_exception single source of truth
     assert dedupe_codes(("A", "B", ""), ("B", "C", "A")) == ("A", "B", "C")
     assert {
+        ASYNC_EDIT_IN_PLACE,
+        ASYNC_EDIT_PERSISTED,
+        ASYNC_EDIT_ALREADY_CORRECTED,
         ASYNC_FOLLOWUP_POST_DELIVERY,
         ASYNC_FOLLOWUP_DIRECT,
         ASYNC_FOLLOWUP_SOFT_ONLY,

@@ -25,14 +25,14 @@ tags:
 config_schema:
   stream_mode:
     type: str
-    default: reconcile
+    default: async_edit
     choices:
       - reconcile
       - hold
       - observe_only
       - async_audit
       - async_edit
-    description: "Execution and delivery mode: 'reconcile' (default, 0 ms streaming delay on clean turns + in-place surface reconciliation), 'hold' (strict zero-leak pre-delivery hold_stream gate), 'observe_only' (foreground verification + verbal memory without live rewrites), 'async_audit' (0 ms foreground LLM latency, background verification + verbal memory), or 'async_edit' (0 ms foreground LLM latency, background verification + verbal memory + post-delivery follow-up correction on hard EVIDENCE_CONTRADICTION)"
+    description: "Execution and delivery mode: 'async_edit' (default, 0 ms foreground LLM latency, background verification + verbal memory + in-place reply edit / post-delivery follow-up correction on hard EVIDENCE_CONTRADICTION), 'reconcile' (0 ms streaming delay on clean turns + synchronous foreground reconciliation), 'hold' (strict zero-leak pre-delivery hold_stream gate), 'observe_only' (foreground verification + verbal memory without live rewrites), or 'async_audit' (0 ms foreground LLM latency, background verification + verbal memory)"
   enable_llm_verifier:
     type: bool
     default: true

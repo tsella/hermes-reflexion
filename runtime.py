@@ -24,6 +24,7 @@ import os
 import secrets
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -53,13 +54,21 @@ except ImportError:
 POST_DELIVERY_INFLIGHT_GRACE_S = _ad.POST_DELIVERY_INFLIGHT_GRACE_S
 POST_DELIVERY_WAIT_S = _ad.POST_DELIVERY_WAIT_S
 AsyncFollowupTicket = _ad.AsyncFollowupTicket
+apply_correction_sync = _ad.apply_correction_sync
+capture_bound_session_key = _ad.capture_bound_session_key
 choose_correction = _ad.choose_correction
+complete_post_delivery_patch = _ad.complete_post_delivery_patch
 dispatch_direct_correction = _ad.dispatch_direct_correction
 format_correction_followup = _ad.format_correction_followup
+format_correction_marker = _ad.format_correction_marker
+has_live_inprocess_gateway = _ad.has_live_inprocess_gateway
 is_host_isolated_context = _ad.is_host_isolated_context
 post_correction_sync = _ad.post_correction_sync
 register_post_delivery = _ad.register_post_delivery
 resolve_post_delivery = _ad.resolve_post_delivery
+strip_correction_marker = _ad.strip_correction_marker
+supports_host_isolated_edit = _ad.supports_host_isolated_edit
+supports_persist_rewrite = _ad.supports_persist_rewrite
 CachedProfileConfig = _cfg_mod.CachedProfileConfig
 ProfileConfigCache = _cfg_mod.ProfileConfigCache
 ReflexionConfig = _cfg_mod.ReflexionConfig
@@ -95,6 +104,8 @@ __all__ = [
     "ReflexionRuntime",
     "_recover_or_classify_structured_output",
     "call_with_supported_kwargs",
+    "effective_stream_mode",
+    "strip_correction_marker",
 ]
 
 # Re-exposed at module level so trust-gate integration tests can override task keys cleanly.
@@ -107,6 +118,7 @@ ASYNC_AUDIT_MAX_PENDING: Final[int] = 32
 ASYNC_FINALIZE_MIN_WAIT_S: Final[float] = 5.0
 CLOSE_DRAIN_TIMEOUT_S: Final[float] = 0.5
 MAX_CACHED_TELEMETRY_SCOPES: Final[int] = 64
+MAX_TRACKED_SESSIONS: Final[int] = 512
 MIN_DIRECT_WAIT_TIMEOUT_S: Final[float] = 0.05
 CIRCUIT_OPEN_CODE: Final[str] = "LLM_TIMEOUT_CIRCUIT_OPEN"
 SKIP_ASYNC_QUEUE_SATURATED: Final[str] = "SKIP_ASYNC_QUEUE_SATURATED"
@@ -116,6 +128,52 @@ EPISODIC_MEMORY_FILENAME: Final[str] = "episodic_memory.json"
 
 def _scope_key(data_dir: Path) -> str:
     return str(Path(data_dir).resolve(strict=False))
+
+
+def effective_stream_mode(
+    ctx: Any,
+    cfg: ReflexionConfig,
+    *,
+    platform: str = "",
+    session_source: str = "",
+) -> str:
+    """Resolve the per-turn effective stream mode, degrading gateway-less ``async_edit`` to ``reconcile``."""
+    mode = cfg.stream_mode
+    if mode != "async_edit":
+        return mode
+
+    plat = (platform or "").strip().lower()
+    if plat in _c.NON_DELIVERABLE_PLATFORMS:
+        return "async_edit"
+
+    src = (session_source or "").strip().lower()
+    if not src and ctx is not None:
+        src_fn = getattr(ctx, "session_source", None)
+        if callable(src_fn):
+            with contextlib.suppress(Exception):
+                src = str(src_fn() or "").strip().lower()
+    if src == "oneshot":
+        return "reconcile"
+
+    if os.environ.get(SINGLE_QUERY_ENV_VAR, "").strip() == "1":
+        return "reconcile"
+    if _gw_get_session_env is not None:
+        with contextlib.suppress(Exception):
+            if str(_gw_get_session_env(SINGLE_QUERY_ENV_VAR, "") or "").strip() == "1":
+                return "reconcile"
+
+    if getattr(getattr(ctx, "_manager", None), "_cli_ref", None) is not None:
+        return "reconcile"
+
+    if (
+        ctx is not None
+        and type(ctx).__module__.startswith("hermes_cli.")
+        and not is_host_isolated_context(ctx)
+        and not has_live_inprocess_gateway()
+    ):
+        return "reconcile"
+
+    return "async_edit"
 
 
 @dataclass
@@ -150,6 +208,8 @@ class _TurnState:
     iter_ms: list[float] = field(default_factory=list)
     plugin_overhead_ms: float = 0.0
     fenced_response: str = ""
+    effective_stream_mode: str = ""
+    aborted: bool = False
     settled: bool = False
     kpi_committed: bool = False
     async_dispatched: bool = False
@@ -186,10 +246,12 @@ class ReflexionRuntime:
         self._cfg_cache = ProfileConfigCache(ttl_seconds=_c.CONFIG_CACHE_TTL_SECONDS)
         self._turn_ref_salt: str = secrets.token_hex(16)
 
-        # Leaf lock guarding _turns and _session_to_turn ONLY (never held across path_lock/ctx/LLM).
+        # Leaf lock guarding _turns, _session_to_turn, and _latest_session_turn ONLY
+        # (never held across path_lock/ctx/LLM).
         self._turns_lock = threading.Lock()
         self._turns: dict[tuple[str, str], _TurnState] = {}
         self._session_to_turn: dict[tuple[str, str], tuple[str, str]] = {}
+        self._latest_session_turn: OrderedDict[tuple[str, str], str] = OrderedDict()
 
         # Per-profile TelemetryManager cache (preserves warn-once keys per profile).
         self._telemetry_lock = threading.Lock()
@@ -271,6 +333,34 @@ class ReflexionRuntime:
             except Exception:
                 return ""
         return ""
+
+    def _resolve_turn_stream_mode(self, cfg: ReflexionConfig, platform: str) -> str:
+        return effective_stream_mode(
+            self.ctx,
+            cfg,
+            platform=platform,
+            session_source=self._safe_session_source(),
+        )
+
+    def _record_latest_session_turn(self, scope: str, session_id: str, turn_id: str) -> None:
+        clean_sess = (session_id or "").strip()
+        clean_turn = (turn_id or "").strip()
+        if not clean_sess or not clean_turn:
+            return
+        sess_key = (scope, clean_sess)
+        with self._turns_lock:
+            self._latest_session_turn.pop(sess_key, None)
+            self._latest_session_turn[sess_key] = clean_turn
+            while len(self._latest_session_turn) > MAX_TRACKED_SESSIONS:
+                self._latest_session_turn.popitem(last=False)
+
+    def _is_newer_turn_started(self, turn_state: _TurnState) -> bool:
+        clean_sess = (turn_state.session_id or "").strip()
+        if not clean_sess:
+            return False
+        with self._turns_lock:
+            latest = self._latest_session_turn.get((turn_state.scope_key, clean_sess))
+        return latest not in (None, "", turn_state.turn_id)
 
     def _check_stream_mode_drift(self, data_dir: Path, cfg: ReflexionConfig) -> None:
         """Warn once if live ``stream_mode == 'hold'`` drifted from ``registered_hold_stream`` (P2-2)."""
@@ -904,6 +994,11 @@ class ReflexionRuntime:
         scope = turn_state.scope_key
         eff_platform = turn_state.platform or "cli"
         eff_session = turn_state.session_id
+        with turn_state.lock:
+            eff_mode = turn_state.effective_stream_mode or self._resolve_turn_stream_mode(
+                cfg, eff_platform
+            )
+            turn_aborted = turn_state.aborted
 
         if not skip_tier0:
             t0_decision = evaluate_tier0(
@@ -935,7 +1030,7 @@ class ReflexionRuntime:
 
         eff_reflector_timeout_ms = (
             cfg.async_reflector_timeout_ms
-            if is_background or cfg.stream_mode in ("async_audit", "async_edit")
+            if is_background or eff_mode in ("async_audit", "async_edit")
             else cfg.reflector_timeout_ms
         )
         if is_background:
@@ -1032,13 +1127,18 @@ class ReflexionRuntime:
 
         reflection_only = False
         reflection_only_reason: str | None = None
-        if force_reflection_only or cfg.stream_mode in ("observe_only", "async_audit"):
+        if force_reflection_only or eff_mode in ("observe_only", "async_audit"):
             reflection_only = True
         elif pre_split_blocked:
             reflection_only = True
             reflection_only_reason = _c.SPLIT_EDIT_GUARD
-        elif cfg.stream_mode == "async_edit":
-            if is_host_isolated_context(self.ctx):
+        elif eff_mode == "async_edit":
+            with turn_state.lock:
+                turn_aborted = turn_aborted or turn_state.aborted
+            if turn_aborted:
+                reflection_only = True
+                reflection_only_reason = _c.ASYNC_FOLLOWUP_UNAVAILABLE
+            elif is_host_isolated_context(self.ctx) and not supports_host_isolated_edit(self.ctx):
                 self._telemetry(data_dir).log_warning_once(
                     key="async_edit_host_isolation",
                     event="async_edit_degraded",
@@ -1126,9 +1226,17 @@ class ReflexionRuntime:
             ver_t2_ms = verdict.verifier_ms
             ev_count = ledger_snap.tool_call_count
 
-            def _deferred_settle(delivered_ok: bool, delivery_code: str) -> None:
+            def _deferred_settle(
+                delivered_ok: bool,
+                delivery_codes: tuple[str, ...] | str,
+            ) -> None:
+                codes_tuple = (
+                    (delivery_codes,)
+                    if isinstance(delivery_codes, str)
+                    else tuple(delivery_codes)
+                )
                 final_outcome = _c.OUTCOME_PATCHED if delivered_ok else _c.OUTCOME_REFLECTED_ONLY
-                final_codes = _c.dedupe_codes(base_codes, (delivery_code,))
+                final_codes = _c.dedupe_codes(base_codes, codes_tuple)
                 self._settle_turn(
                     turn_state,
                     outcome=final_outcome,
@@ -1231,25 +1339,39 @@ class ReflexionRuntime:
 
         telemetry_mgr = self._telemetry(turn_state.data_dir)
         ticket: AsyncFollowupTicket | None = None
+        delivery_handle: Any = None
         registered_post_delivery = False
         has_delivery_channel = True
 
         if followup:
-            ticket = AsyncFollowupTicket(turn_state=turn_state, on_dispose=self._dispose_ticket)
-            self._register_ticket(ticket)
+            bound_sk = capture_bound_session_key()
             delivery_handle = resolve_post_delivery(self.ctx)
+            eff_sk = delivery_handle.session_key if delivery_handle is not None else bound_sk
+            ticket = AsyncFollowupTicket(
+                turn_state=turn_state,
+                session_key=eff_sk,
+                on_dispose=self._dispose_ticket,
+            )
+            self._register_ticket(ticket)
             if delivery_handle is not None:
                 registered_post_delivery = register_post_delivery(
                     delivery_handle,
                     ticket,
+                    ctx=self.ctx,
                     telemetry_mgr=telemetry_mgr,
                     is_closed_fn=self._is_closed,
+                    is_newer_turn_fn=self._is_newer_turn_started,
                 )
+            host_isolated = is_host_isolated_context(self.ctx)
             has_delivery_channel = bool(
                 registered_post_delivery
+                or (host_isolated and supports_host_isolated_edit(self.ctx))
                 or (
-                    not is_host_isolated_context(self.ctx)
-                    and callable(getattr(self.ctx, "post_message", None))
+                    not host_isolated
+                    and (
+                        supports_host_isolated_edit(self.ctx)
+                        or callable(getattr(self.ctx, "post_message", None))
+                    )
                 )
             )
 
@@ -1280,45 +1402,16 @@ class ReflexionRuntime:
                 if ticket is not None:
                     if not patched:
                         ticket.mark_already_settled()
-                    elif registered_post_delivery:
-                        def _on_post_delivery_watchdog() -> None:
-                            assert ticket is not None
-                            with ticket.lock:
-                                if ticket.settled:
-                                    return
-                                in_flight = ticket.delivery_started and not ticket.delivery_abandoned
-                            if in_flight:
-                                grace_timer = threading.Timer(
-                                    POST_DELIVERY_INFLIGHT_GRACE_S,
-                                    lambda: ticket.finish(
-                                        delivered_ok=False,
-                                        code=_c.ASYNC_FOLLOWUP_SEND_FAILED,
-                                    ),
-                                )
-                                grace_timer.daemon = True
-                                if ticket.add_timer(grace_timer):
-                                    with contextlib.suppress(Exception):
-                                        grace_timer.start()
-                                    return
-                            ticket.finish(
-                                delivered_ok=False,
-                                code=_c.ASYNC_FOLLOWUP_SEND_FAILED,
-                            )
-
-                        watchdog = threading.Timer(POST_DELIVERY_WAIT_S, _on_post_delivery_watchdog)
-                        watchdog.daemon = True
-                        if ticket.add_timer(watchdog):
-                            with contextlib.suppress(Exception):
-                                watchdog.start()
-                        with ticket.lock:
-                            was_abandoned = ticket.delivery_abandoned
-                        if not ticket.patch_ready.done():
-                            ticket.patch_ready.set_result(patched)
-                        if was_abandoned:
-                            ticket.finish(
-                                delivered_ok=False,
-                                code=_c.ASYNC_FOLLOWUP_SEND_FAILED,
-                            )
+                    elif registered_post_delivery and delivery_handle is not None:
+                        complete_post_delivery_patch(
+                            ctx=self.ctx,
+                            handle=delivery_handle,
+                            ticket=ticket,
+                            patched_text=patched,
+                            telemetry_mgr=telemetry_mgr,
+                            is_closed_fn=self._is_closed,
+                            is_newer_turn_fn=self._is_newer_turn_started,
+                        )
                     else:
                         dispatch_direct_correction(
                             ctx=self.ctx,
@@ -1326,6 +1419,7 @@ class ReflexionRuntime:
                             patched_text=patched,
                             telemetry_mgr=telemetry_mgr,
                             is_closed_fn=self._is_closed,
+                            is_newer_turn_fn=self._is_newer_turn_started,
                         )
                 return patched
             except Exception as exc:
@@ -1410,10 +1504,11 @@ class ReflexionRuntime:
         return text
 
     def _maybe_post_correction(self, turn_state: _TurnState, corrected_text: str) -> None:
-        """Direct-post ``async_edit`` follow-up via ``ctx.post_message`` without worker sleep."""
+        """Direct-deliver ``async_edit`` correction via ``apply_correction_sync`` without worker sleep."""
         closed_fn = getattr(self, "_is_closed", None)
         if callable(closed_fn) and closed_fn():
             return
+        newer_fn = getattr(self, "_is_newer_turn_started", None)
         telemetry_fn = getattr(self, "_telemetry", None)
         telemetry_mgr = (
             telemetry_fn(turn_state.data_dir)
@@ -1424,11 +1519,19 @@ class ReflexionRuntime:
         delay_ms = max(0, int(getattr(cfg, "correction_followup_delay_ms", 0) or 0))
         register_fn = getattr(self, "_register_ticket", None)
         if delay_ms <= 0 or not callable(register_fn):
-            post_correction_sync(self.ctx, turn_state, corrected_text, telemetry_mgr=telemetry_mgr)
+            apply_correction_sync(
+                self.ctx,
+                turn_state,
+                corrected_text,
+                telemetry_mgr=telemetry_mgr,
+                is_closed_fn=closed_fn if callable(closed_fn) else None,
+                is_newer_turn_fn=newer_fn if callable(newer_fn) else None,
+            )
             return
         dispose_fn = getattr(self, "_dispose_ticket", None)
         ticket = AsyncFollowupTicket(
             turn_state=turn_state,
+            session_key=capture_bound_session_key(),
             on_dispose=dispose_fn if callable(dispose_fn) else None,
         )
         register_fn(ticket)
@@ -1438,6 +1541,7 @@ class ReflexionRuntime:
             patched_text=corrected_text,
             telemetry_mgr=telemetry_mgr,
             is_closed_fn=closed_fn if callable(closed_fn) else None,
+            is_newer_turn_fn=newer_fn if callable(newer_fn) else None,
         )
 
     # ------------------------------------------------------------------
@@ -1480,6 +1584,8 @@ class ReflexionRuntime:
             session_id=clean_sess,
             task_id=clean_task,
         )
+        eff_mode = self._resolve_turn_stream_mode(cfg, clean_plat)
+        self._record_latest_session_turn(scope, clean_sess, clean_turn)
         new_state = _TurnState(
             scope_key=scope,
             data_dir=data_dir,
@@ -1494,6 +1600,7 @@ class ReflexionRuntime:
             cached_cfg=cached_cfg,
             fork_origin=fork_origin,
             in_delegated_child=in_child,
+            effective_stream_mode=eff_mode,
         )
 
         evicted_unsettled = self._register_turn(new_state)
@@ -1630,7 +1737,7 @@ class ReflexionRuntime:
         cfg = turn_state.cached_cfg.cfg
         if self._safe_in_delegated_child() and not cfg.evaluate_subagents:
             return None
-        if not cfg.enable_in_turn_pre_verify or cfg.stream_mode not in ("reconcile", "hold"):
+        if not cfg.enable_in_turn_pre_verify:
             return None
 
         with turn_state.lock:
@@ -1638,8 +1745,14 @@ class ReflexionRuntime:
                 turn_state.platform = str(platform).strip()
             if model and not turn_state.model:
                 turn_state.model = str(model).strip()
+            eff_plat = turn_state.platform or "cli"
+            saved_eff_mode = turn_state.effective_stream_mode
             ledger_snap = turn_state.ledger.snapshot()
             constraints = turn_state.constraints
+
+        eff_mode = saved_eff_mode or self._resolve_turn_stream_mode(cfg, eff_plat)
+        if eff_mode not in ("reconcile", "hold"):
+            return None
 
         fenced = strip_reflexion_echo_tags(final_response or "")
         tier1 = evaluate_tier1(
@@ -1808,6 +1921,10 @@ class ReflexionRuntime:
                 eff_platform = turn_state.platform
                 already_settled = turn_state.settled
 
+            eff_mode = self._resolve_turn_stream_mode(cfg, eff_platform)
+            with turn_state.lock:
+                turn_state.effective_stream_mode = eff_mode
+
             split_cap = self._resolve_split_cap(cached_cfg, eff_platform)
             pre_split_blocked = (
                 split_cap is not None and max(len(raw_response), len(fenced_response)) > split_cap
@@ -1818,7 +1935,7 @@ class ReflexionRuntime:
                     self.ctx, raw_response, fenced_response, split_blocked=pre_split_blocked
                 )
 
-            if cfg.stream_mode in ("async_audit", "async_edit"):
+            if eff_mode in ("async_audit", "async_edit"):
                 elapsed_ms = (time.perf_counter_ns() - t0_ns) / 1_000_000.0
                 with turn_state.lock:
                     turn_state.fenced_response = fenced_response
@@ -1855,6 +1972,22 @@ class ReflexionRuntime:
             turn_state.clear_foreground()
 
             if patched_text is not None:
+                if (
+                    eff_mode == "reconcile"
+                    and not bool(getattr(constraints, "json_only", False))
+                    and not self._is_cli_append_note_mode(cached_cfg, eff_platform)
+                    and supports_persist_rewrite(self.ctx)
+                ):
+                    clean_patched = strip_correction_marker(patched_text).strip()
+                    if clean_patched:
+                        elapsed_ms = max(
+                            0, round((time.perf_counter_ns() - t0_ns) / 1_000_000.0)
+                        )
+                        marker_str = format_correction_marker(cfg, elapsed_ms)
+                        if split_cap is None or (
+                            len(clean_patched) + 2 + len(marker_str) <= split_cap
+                        ):
+                            return f"{clean_patched}\n\n{marker_str}"
                 return patched_text
             return fail_open_return(
                 self.ctx, raw_response, fenced_response, split_blocked=pre_split_blocked
@@ -1931,6 +2064,8 @@ class ReflexionRuntime:
                 turn_state.user_text = norm_text
                 turn_state.constraints = norm_constraints
             already_committed = turn_state.kpi_committed or turn_state.async_dispatched
+            turn_aborted = turn_state.aborted
+            saved_eff_mode = turn_state.effective_stream_mode
             saved_fenced = turn_state.fenced_response
             user_text = turn_state.user_text
             constraints = turn_state.constraints
@@ -1944,7 +2079,21 @@ class ReflexionRuntime:
         if already_committed:
             return
 
+        if turn_aborted:
+            self._settle_turn(
+                turn_state,
+                outcome=_c.OUTCOME_SKIPPED,
+                reason_codes=(_c.SKIP_ABORTED_OR_EMPTY,),
+                total_ms=prior_overhead_ms,
+                evidence_items=ledger_snap.tool_call_count,
+            )
+            return
+
         cfg = turn_state.cached_cfg.cfg
+        eff_mode = saved_eff_mode or self._resolve_turn_stream_mode(cfg, eff_platform)
+        with turn_state.lock:
+            if not turn_state.effective_stream_mode:
+                turn_state.effective_stream_mode = eff_mode
         raw_resp = (
             assistant_response
             if isinstance(assistant_response, str) and assistant_response
@@ -1973,14 +2122,14 @@ class ReflexionRuntime:
             )
             return
 
-        if cfg.stream_mode in ("async_audit", "async_edit"):
+        if eff_mode in ("async_audit", "async_edit"):
             scrubbed_user = bridge_redact(self.ctx, user_text, force=True)
             scrubbed_resp = bridge_redact(self.ctx, fenced_resp, force=True)
             for item in ledger_snap._items:
                 if item.redacted_excerpt:
                     item.redacted_excerpt = bridge_redact(self.ctx, item.redacted_excerpt, force=True)
             hook_elapsed_ms = (time.perf_counter_ns() - t0_ns) / 1_000_000.0
-            is_edit = cfg.stream_mode == "async_edit"
+            is_edit = eff_mode == "async_edit"
             self._submit_async_audit(
                 turn_state=turn_state,
                 scrubbed_user_text=scrubbed_user,
@@ -2023,21 +2172,56 @@ class ReflexionRuntime:
         failed: bool = False,
         interrupted: bool = False,
     ) -> None:
-        """7. Turn boundary cleanup: settle aborted/interrupted/vetoed turns once (P1-D)."""
-        del completed, failed, interrupted
+        """7. Turn boundary cleanup: settle aborted/interrupted/vetoed turns once (P0-3, P1-D)."""
+        del completed
+        turn_aborted = bool(interrupted) or bool(failed)
         if bool(self._safe_fork_origin()):
             return
 
         data_dir = self._data_dir()
         scope = _scope_key(data_dir)
+        clean_turn = (turn_id or "").strip()
+        clean_sess = (session_id or "").strip()
+        clean_task = (task_id or "").strip()
+
         turn_state = self._pop_turn(
             scope,
             turn_id=turn_id,
             session_id=session_id,
             task_id=task_id,
         )
-        if turn_state is not None and turn_state.needs_settlement():
-            self._settle_aborted_turns([turn_state])
+        if turn_state is not None:
+            if turn_aborted:
+                with turn_state.lock:
+                    turn_state.aborted = True
+            if turn_state.needs_settlement():
+                self._settle_aborted_turns([turn_state])
+
+        if turn_aborted and (clean_turn or clean_sess or clean_task):
+            def _matches_aborted(ts: _TurnState) -> bool:
+                if ts.scope_key != scope:
+                    return False
+                if clean_turn:
+                    return ts.turn_id == clean_turn
+                if clean_sess:
+                    return ts.session_id == clean_sess
+                return bool(clean_task and ts.task_id == clean_task)
+
+            with self._async_lock:
+                inflight_states = [
+                    ts for ts in self._async_futures.values() if _matches_aborted(ts)
+                ]
+                inflight_tickets = [
+                    tk for tk in self._pending_tickets if _matches_aborted(tk.turn_state)
+                ]
+
+            for ts in inflight_states:
+                with ts.lock:
+                    ts.aborted = True
+            for tk in inflight_tickets:
+                with tk.lock:
+                    tk.aborted = True
+                tk.finish(delivered_ok=False, code=_c.ASYNC_FOLLOWUP_UNAVAILABLE)
 
     def on_session_finalize(
         self,
@@ -2105,6 +2289,10 @@ class ReflexionRuntime:
                     total_ms=max(0.0, (time.monotonic() - created_mono) * 1000.0),
                 )
 
+        if clean_sess:
+            with self._turns_lock:
+                self._latest_session_turn.pop((scope, clean_sess), None)
+
         with contextlib.suppress(Exception):
             self._telemetry(data_dir).log_session_finalize_rollup(rolling_window=cfg.rolling_window)
 
@@ -2135,6 +2323,9 @@ class ReflexionRuntime:
 
         for ticket in (*pending_tickets, *late_tickets):
             ticket.finish(delivered_ok=False, code=_c.ASYNC_FOLLOWUP_SEND_FAILED)
+
+        with self._turns_lock:
+            self._latest_session_turn.clear()
 
         for ts in pending_futures.values():
             with ts.lock:

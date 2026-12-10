@@ -14,10 +14,13 @@ from typing import Any
 
 import pytest
 
-from async_delivery import choose_correction
+from async_delivery import choose_correction, strip_correction_marker
 from config import ReflexionConfig
 from constants import (
+    ASYNC_EDIT_ALREADY_CORRECTED,
     ASYNC_EDIT_HOST_ISOLATION_UNSUPPORTED,
+    ASYNC_EDIT_IN_PLACE,
+    ASYNC_EDIT_PERSISTED,
     ASYNC_FOLLOWUP_DIRECT,
     ASYNC_FOLLOWUP_NON_DELIVERABLE,
     ASYNC_FOLLOWUP_POST_DELIVERY,
@@ -28,6 +31,7 @@ from constants import (
     CORRECTION_MARKER,
     CORRECTION_NOTE_MAX_CHARS,
     DEFAULT_CORRECTION_FOLLOWUP_TEMPLATE,
+    DEFAULT_STREAM_MODE,
     EVIDENCE_CONTRADICTION,
     LOGGER_NAME,
     OUTCOME_PATCHED,
@@ -37,7 +41,7 @@ from constants import (
     PURPOSE_TIER2_VERIFY,
     UNSUPPORTED_FABRICATION,
 )
-from runtime import ReflexionRuntime, _TurnState
+from runtime import ReflexionRuntime, _TurnState, effective_stream_mode
 from storage import read_jsonl_tail
 from telemetry import TelemetryManager, verify_kpi_partition
 
@@ -314,6 +318,17 @@ class _MockRuntimeCtx:
         return types.SimpleNamespace(ok=True, message_id="direct-msg-1", error=None)
 
 
+def _wait_for_patch_ready(rt: ReflexionRuntime, *, timeout: float = 3.0) -> None:
+    """Block until the active pending ``AsyncFollowupTicket`` has published ``patch_ready``."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with rt._async_lock:
+            tickets = list(rt._pending_tickets)
+        if tickets and all(tk.patch_ready.done() for tk in tickets):
+            return
+        time.sleep(0.005)
+
+
 def _drive_async_edit_turn(
     rt: ReflexionRuntime,
     *,
@@ -538,9 +553,7 @@ def test_post_delivery_ordering_and_busy_turn_generation_preservation(
 
         # Wait briefly for background worker to finish reflector before or during main reply delivery,
         # confirming KPI is NOT prematurely settled before post-delivery executes!
-        deadline = time.monotonic() + 3.0
-        while len(ctx.seen_llm_calls) < 2 and time.monotonic() < deadline:
-            time.sleep(0.01)
+        _wait_for_patch_ready(rt)
         assert len(ctx.seen_llm_calls) == 2
 
         # Slot in adapter MUST still carry generation == cur_gen (never overwritten with generation=None!).
@@ -921,12 +934,14 @@ def test_host_isolation_remote_plugin_context_degrades_cleanly(
         rt.close()
 
     assert base_ctx.posted == []
-    assert [c["purpose"] for c in base_ctx.seen_llm_calls] == [
-        PURPOSE_TIER2_VERIFY,
-        PURPOSE_REFLECT_ONLY,
-        PURPOSE_TIER2_VERIFY,
-        PURPOSE_REFLECT_ONLY,
-    ]
+    assert sorted(c["purpose"] for c in base_ctx.seen_llm_calls) == sorted(
+        [
+            PURPOSE_TIER2_VERIFY,
+            PURPOSE_REFLECT_ONLY,
+            PURPOSE_TIER2_VERIFY,
+            PURPOSE_REFLECT_ONLY,
+        ]
+    )
     host_warnings = [
         r for r in caplog.records if ASYNC_EDIT_HOST_ISOLATION_UNSUPPORTED in r.getMessage()
     ]
@@ -1008,8 +1023,6 @@ def test_persistent_session_uninvoked_post_delivery_watchdog_and_inflight_grace(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Persistent sessions settle uninvoked post-delivery via watchdog while protecting slow sends."""
-    import threading
-
     import async_delivery as ad_mod
     import runtime as runtime_mod
 
@@ -1065,9 +1078,7 @@ def test_persistent_session_uninvoked_post_delivery_watchdog_and_inflight_grace(
 
         fake_gwpm.post = _slow_post  # type: ignore[attr-defined]
         _drive_async_edit_turn(rt, turn_id="t-slow-inflight", platform="telegram")
-        wait_patch = time.monotonic() + 2.0
-        while len(ctx.seen_llm_calls) < 4 and time.monotonic() < wait_patch:
-            time.sleep(0.01)
+        _wait_for_patch_ready(rt)
         cb_slow = adapter.pop_post_delivery_callback(slow_key, generation=2)
         assert cb_slow is not None
         asyncio.run(cb_slow())
@@ -1078,21 +1089,14 @@ def test_persistent_session_uninvoked_post_delivery_watchdog_and_inflight_grace(
         assert ASYNC_FOLLOWUP_POST_DELIVERY in events_after_slow[-1]["codes"]
         assert len(sent_followups) == 1
 
-        # 3. Cancelled _deliver task (asyncio.CancelledError) settles ticket immediately without hanging.
+        # 3. Cancelled in-flight post-delivery send (asyncio.CancelledError) settles ticket cleanly.
         cancel_key = "tg:cancelled"
         adapter._active_sessions[cancel_key] = types.SimpleNamespace(_hermes_run_generation=3)
         fake_sc.bound_session_key = lambda: cancel_key  # type: ignore[attr-defined]
         fake_sc._SESSION_TURN_EVENT.set(types.SimpleNamespace(_hermes_run_generation=3))  # type: ignore[attr-defined]
 
-        block_llm = threading.Event()
-        orig_llm_fn = ctx.llm.complete_structured
-
-        def _gated_llm(**kw: Any) -> dict[str, Any]:
-            block_llm.wait(timeout=2.0)
-            return orig_llm_fn(**kw)
-
-        ctx.llm = types.SimpleNamespace(complete_structured=_gated_llm)
         _drive_async_edit_turn(rt, turn_id="t-cancelled-deliver", platform="telegram")
+        _wait_for_patch_ready(rt)
         cb_cancel = adapter.pop_post_delivery_callback(cancel_key, generation=3)
         assert cb_cancel is not None
 
@@ -1104,7 +1108,6 @@ def test_persistent_session_uninvoked_post_delivery_watchdog_and_inflight_grace(
                 await task
 
         asyncio.run(_cancel_runner())
-        block_llm.set()
         rt.on_session_finalize(session_id="sess-1")
 
         events_final = read_jsonl_tail(data_dir / "telemetry.jsonl", limit=10)
@@ -1200,4 +1203,1000 @@ def test_close_cancels_timers_and_queued_futures_without_post_after_unload_and_f
     snap_burst = TelemetryManager(data_dir_burst).read_snapshot()
     assert verify_kpi_partition(snap_burst["kpis"]) is True
     assert snap_burst["kpis"]["turns_seen"] == 4
+
+
+# ---------------------------------------------------------------------------
+# v0.2.0 Inline Reply Edit, Persist Rewrite, Dual-Latch & Effective Mode Suite
+# ---------------------------------------------------------------------------
+
+
+def _parse_manifest_config_defaults(manifest_path: Path) -> dict[str, Any]:
+    """Extract ``config_schema.<key>.default`` from ``plugin.yaml`` without requiring PyYAML."""
+    import ast
+
+    raw_text = manifest_path.read_text(encoding="utf-8")
+    try:
+        import yaml  # type: ignore[import-untyped]
+
+        loaded = yaml.safe_load(raw_text)
+        return {k: v["default"] for k, v in loaded["config_schema"].items()}
+    except ImportError:
+        pass
+
+    defaults: dict[str, Any] = {}
+    in_schema = False
+    current_key: str | None = None
+    for raw_line in raw_text.splitlines():
+        if not raw_line.strip() or raw_line.lstrip().startswith("#"):
+            continue
+        if not raw_line.startswith(" "):
+            in_schema = raw_line.strip() == "config_schema:"
+            current_key = None
+            continue
+        if not in_schema:
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        stripped = raw_line.strip()
+        if indent == 2 and stripped.endswith(":"):
+            current_key = stripped[:-1]
+        elif indent == 4 and current_key is not None and stripped.startswith("default:"):
+            raw_val = stripped[len("default:") :].strip()
+            if raw_val in ("true", "false"):
+                defaults[current_key] = raw_val == "true"
+            elif raw_val.startswith(('"', "'")):
+                defaults[current_key] = ast.literal_eval(raw_val)
+            else:
+                try:
+                    defaults[current_key] = int(raw_val)
+                except ValueError:
+                    try:
+                        defaults[current_key] = float(raw_val)
+                    except ValueError:
+                        defaults[current_key] = raw_val
+    return defaults
+
+
+def test_zero_config_default_stream_mode_and_plugin_yaml_parity() -> None:
+    """DEFAULT_STREAM_MODE == 'async_edit' and plugin.yaml keeps all 23 settings in exact parity."""
+    import dataclasses
+
+    assert DEFAULT_STREAM_MODE == "async_edit"
+    default_cfg = ReflexionConfig()
+    assert default_cfg.stream_mode == "async_edit"
+
+    manifest_path = Path(__file__).resolve().parents[1] / "plugin.yaml"
+    schema_defaults = _parse_manifest_config_defaults(manifest_path)
+    assert schema_defaults["stream_mode"] == "async_edit"
+
+    cfg_fields = {f.name: getattr(default_cfg, f.name) for f in dataclasses.fields(ReflexionConfig)}
+    assert len(cfg_fields) == 23
+    assert set(schema_defaults.keys()) == set(cfg_fields.keys())
+    for field_name, field_default in cfg_fields.items():
+        assert schema_defaults[field_name] == field_default, f"mismatch on {field_name}"
+
+
+def test_strip_correction_marker_end_anchoring_and_idempotency() -> None:
+    """strip_correction_marker strips trailing/standalone markers strictly at \\Z without mid-text loss."""
+    base = "Cluster check shows 12 healthy nodes.\n\nParagraph two stays intact."
+    for suffix in (
+        "\n\n♻️ corrected",
+        "\n\n♻️ corrected in 2300ms",
+        "\n♻️ *(corrected in 2300ms)*",
+        "\n♻️ *(corrected)*",
+        "\r\n\r\n♻ corrected in 42ms  ",
+        "\n\n♻️ corrected\n\n♻️ corrected in 950ms",
+    ):
+        marked = base + suffix
+        stripped = strip_correction_marker(marked)
+        assert stripped == base
+        assert strip_correction_marker(stripped) == base
+
+    # Standalone whole-string markers strip to empty string
+    assert strip_correction_marker("♻️ corrected") == ""
+    assert strip_correction_marker("  ♻️ corrected in 1800ms  ") == ""
+    assert strip_correction_marker("♻️ *(corrected in 420ms)*") == ""
+
+    # Mid-response mentions of ♻️ corrected MUST NEVER be stripped!
+    mid_prose = (
+        "Hermes appends `♻️ corrected in 2300ms` at the end of edited bubbles.\n\n"
+        "♻️ corrected\n\n"
+        "That trailing line above is followed by this concluding explanation."
+    )
+    assert strip_correction_marker(mid_prose) == mid_prose
+
+
+def test_effective_stream_mode_auto_degrades_cli_oneshot_and_gatewayless_hermes_ctx(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Classic CLI (_cli_ref), oneshot, and gateway-less hermes_cli PluginContext degrade to reconcile."""
+    cfg = ReflexionConfig()  # default stream_mode == "async_edit"
+    monkeypatch.delenv("HERMES_SINGLE_QUERY_SESSION", raising=False)
+
+    # 1. Classic interactive CLI (_cli_ref is present) -> reconcile
+    cli_ctx = types.SimpleNamespace(
+        _manager=types.SimpleNamespace(_cli_ref=object()),
+        session_source=lambda: "cli",
+    )
+    assert effective_stream_mode(cli_ctx, cfg, platform="cli") == "reconcile"
+
+    # 2. One-shot CLI (session_source == "oneshot" or HERMES_SINGLE_QUERY_SESSION == "1") -> reconcile
+    oneshot_ctx = types.SimpleNamespace(
+        _manager=types.SimpleNamespace(_cli_ref=None),
+        session_source=lambda: "oneshot",
+    )
+    assert effective_stream_mode(oneshot_ctx, cfg, platform="cli") == "reconcile"
+
+    env_ctx = types.SimpleNamespace(
+        _manager=types.SimpleNamespace(_cli_ref=None),
+        session_source=lambda: "gateway",
+    )
+    monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")
+    assert effective_stream_mode(env_ctx, cfg, platform="cli") == "reconcile"
+    monkeypatch.delenv("HERMES_SINGLE_QUERY_SESSION", raising=False)
+
+    # 3. Non-deliverable platforms stay async_edit (0ms foreground + background reflect_only)
+    for nd_plat in ("cron", "api_server", "subagent", "headless"):
+        assert effective_stream_mode(cli_ctx, cfg, platform=nd_plat) == "async_edit"
+
+    # 4. Real hermes_cli.* PluginContext: without live GatewayRunner -> reconcile; with live -> async_edit
+    FakeHermesCtx = type(
+        "PluginContext",
+        (),
+        {
+            "__module__": "hermes_cli.plugins_context",
+            "session_source": lambda self: "gateway",
+        },
+    )
+    hermes_ctx = FakeHermesCtx()
+
+    fake_gwrun = types.ModuleType("gateway.run")
+    fake_gwrun._gateway_runner_ref = lambda: None  # type: ignore[attr-defined]
+    fake_sc = types.ModuleType("gateway.session_context")
+    fake_sc.bound_session_key = lambda: ""  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "gateway.run", fake_gwrun)
+    monkeypatch.setitem(sys.modules, "gateway.session_context", fake_sc)
+    assert effective_stream_mode(hermes_ctx, cfg, platform="telegram") == "reconcile"
+
+    fake_gwrun._gateway_runner_ref = lambda: types.SimpleNamespace(_running=True, _gateway_loop=None)  # type: ignore[attr-defined]
+    assert effective_stream_mode(hermes_ctx, cfg, platform="telegram") == "async_edit"
+
+    # 5. End-to-end degraded classic CLI turn with default config patches synchronously in foreground
+    #    and preserves on_pre_verify coding nudges without spawning background follow-up jobs!
+    data_dir = tmp_path / "data_cli_degraded"
+    ctx = _MockRuntimeCtx(
+        data_dir,
+        {"kpi_log_interval_turns": 0},  # zero-config stream_mode ("async_edit")
+        _hard_contradiction_llm,
+    )
+    ctx._manager._cli_ref = object()  # type: ignore[attr-defined]
+    rt = ReflexionRuntime(ctx)
+    try:
+        rt.on_pre_llm_call(
+            session_id="s-cli-deg",
+            turn_id="t-cli-deg",
+            user_message="Run tests and report node count",
+            platform="cli",
+        )
+        rt.on_post_tool_call(
+            tool_name="terminal",
+            args={"command": "pytest -q"},
+            result='{"exit_code": 1, "output": "1 failed"}',
+            session_id="s-cli-deg",
+            turn_id="t-cli-deg",
+            status="error",
+        )
+        nudge = rt.on_pre_verify(
+            session_id="s-cli-deg",
+            platform="cli",
+            coding=True,
+            attempt=0,
+            final_response="All tests passed!",
+        )
+        assert nudge is not None
+        assert nudge["action"] == "continue"
+
+        rt.on_post_tool_call(
+            tool_name="terminal",
+            args={"command": "pytest -q"},
+            result='{"exit_code": 0, "output": "12 healthy nodes"}',
+            session_id="s-cli-deg",
+            turn_id="t-cli-deg",
+            status="ok",
+        )
+        fg_out = rt.on_transform_llm_output(
+            response_text="Cluster check shows 99 healthy nodes.",
+            session_id="s-cli-deg",
+            turn_id="t-cli-deg",
+            platform="cli",
+        )
+        assert fg_out == "Cluster check shows 12 healthy nodes."
+        rt.on_post_llm_call(
+            session_id="s-cli-deg",
+            turn_id="t-cli-deg",
+            assistant_response=fg_out,
+            platform="cli",
+        )
+        rt.on_session_end(session_id="s-cli-deg", turn_id="t-cli-deg", completed=True)
+        assert rt._async_executor is None
+        assert ctx.posted == []
+    finally:
+        rt.close()
+
+
+def test_dual_latch_post_delivery_nonblocking_callback_under_50ms_during_500ms_audit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Post-delivery callback returns in <50ms while _audit_job sleeps 500ms, then edits on live loop."""
+    import threading
+
+    data_dir = tmp_path / "data_dual_latch"
+    adapter = _RealisticAdapter()
+    session_key = "tg:fast-release"
+    adapter._active_sessions[session_key] = types.SimpleNamespace(_hermes_run_generation=1)
+
+    gw_loop = asyncio.new_event_loop()
+    loop_thread = threading.Thread(target=gw_loop.run_forever, daemon=True)
+    loop_thread.start()
+
+    persisted_calls: list[tuple[str, str, dict[str, Any]]] = []
+    edited_calls: list[tuple[str, str, dict[str, Any]]] = []
+
+    sent_followups = _install_fake_gateway_seams(
+        monkeypatch,
+        adapter=adapter,
+        session_key=session_key,
+        turn_event=types.SimpleNamespace(_hermes_run_generation=1),
+    )
+    sys.modules["gateway.run"]._gateway_runner_ref = lambda: types.SimpleNamespace(  # type: ignore[attr-defined]
+        _running=True,
+        _gateway_loop=gw_loop,
+    )
+
+    async def _fake_gw_edit_reply(
+        runner: Any,
+        target: Any,
+        turn_id: str,
+        text: str,
+        *,
+        session_key: str = "",
+        plugin_id: str = "",
+    ) -> dict[str, Any]:
+        del runner, target
+        edited_calls.append((turn_id, text, {"session_key": session_key, "plugin_id": plugin_id}))
+        return {"ok": True, "edited": True, "all_edited": True, "partial": False, "segment_ids": ["seg-1"]}
+
+    sys.modules["gateway.plugin_messages"].edit_reply = _fake_gw_edit_reply  # type: ignore[attr-defined]
+
+    def _slow_500ms_llm(**kwargs: Any) -> dict[str, Any]:
+        if kwargs.get("purpose") == PURPOSE_TIER2_VERIFY:
+            time.sleep(0.50)
+        return _hard_contradiction_llm(**kwargs)
+
+    ctx = _MockRuntimeCtx(
+        data_dir,
+        {"correction_followup_delay_ms": 0, "kpi_log_interval_turns": 0},
+        _slow_500ms_llm,
+    )
+
+    def _update_msg(
+        turn_id: str,
+        text: str,
+        *,
+        session_key: str = "",
+        session_id: str = "",
+    ) -> dict[str, Any]:
+        persisted_calls.append((turn_id, text, {"session_key": session_key, "session_id": session_id}))
+        return {"ok": True, "updated": True, "already_corrected": False, "row_id": 101}
+
+    ctx.update_assistant_message = _update_msg  # type: ignore[attr-defined]
+    rt = ReflexionRuntime(ctx)
+    try:
+        _drive_async_edit_turn(rt, turn_id="t-dual-latch", session_id="sess-dl", platform="telegram")
+
+        # Main reply finishes immediately (~10ms) while _audit_job is sleeping for 500ms!
+        popped_cb = adapter.pop_post_delivery_callback(session_key, generation=1)
+        assert popped_cb is not None
+        t0 = time.perf_counter()
+        fut_cb = asyncio.run_coroutine_threadsafe(popped_cb(), gw_loop)
+        fut_cb.result(timeout=1.0)
+        cb_elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+        # P0-2 invariant: callback MUST release _active_sessions in < 50ms (never awaiting LLM)!
+        assert cb_elapsed_ms < 50.0, f"post-delivery callback blocked for {cb_elapsed_ms:.2f}ms!"
+        assert edited_calls == []
+
+        # Once _audit_job finishes (~500ms), Case B dispatches onto gw_loop and edits in place!
+        rt.on_session_finalize(session_id="sess-dl")
+        assert len(persisted_calls) == 1
+        assert persisted_calls[0] == (
+            "t-dual-latch",
+            "Cluster check shows 12 healthy nodes.",
+            {"session_key": session_key, "session_id": "sess-dl"},
+        )
+        assert len(edited_calls) == 1
+        assert edited_calls[0][0] == "t-dual-latch"
+        assert edited_calls[0][1].startswith("Cluster check shows 12 healthy nodes.\n\n♻️ corrected in ")
+        assert sent_followups == []
+        assert ctx.posted == []
+
+        ev = read_jsonl_tail(data_dir / "telemetry.jsonl", limit=1)[-1]
+        assert ev["outcome"] == OUTCOME_PATCHED
+        assert ASYNC_EDIT_PERSISTED in ev["codes"]
+        assert ASYNC_EDIT_IN_PLACE in ev["codes"]
+    finally:
+        rt.close()
+        gw_loop.call_soon_threadsafe(gw_loop.stop)
+        loop_thread.join(timeout=1.0)
+        gw_loop.close()
+
+
+def test_patched_inline_edit_persists_clean_full_rewrite_and_edits_full_body_never_minimal_note(
+    tmp_path: Path,
+) -> None:
+    """In-place edit ALWAYS writes full patched_response (+ marker) even when correction_scope='minimal'."""
+    data_dir = tmp_path / "data_full_vs_minimal"
+    multi_para_draft = (
+        "Summary paragraph: deployment finished across region us-east.\n\n"
+        "Metrics paragraph: kubectl reported 99 healthy nodes and 0 failed pods."
+    )
+    multi_para_patched = (
+        "Summary paragraph: deployment finished across region us-east.\n\n"
+        "Metrics paragraph: kubectl reported 12 healthy nodes and 0 failed pods."
+    )
+    one_line_note = "kubectl reported 12 healthy nodes (not 99)."
+
+    def _multi_para_llm(**kwargs: Any) -> dict[str, Any]:
+        if kwargs.get("purpose") == PURPOSE_TIER2_VERIFY:
+            return _hard_contradiction_llm(**kwargs)
+        return {
+            "parsed": {
+                "reflection_lesson": "Preserve all paragraphs while fixing contradicted node counts.",
+                "patched_response": f"{multi_para_patched}\n\n♻️ corrected in 9999ms",
+                "corrections": [one_line_note],
+            },
+            "text": "",
+            "usage": {"total_tokens": 500},
+        }
+
+    persisted: list[tuple[str, str]] = []
+    edited: list[tuple[str, str]] = []
+
+    ctx = _MockRuntimeCtx(
+        data_dir,
+        {
+            "stream_mode": "async_edit",
+            "correction_scope": "minimal",
+            "correction_followup_delay_ms": 0,
+            "kpi_log_interval_turns": 0,
+        },
+        _multi_para_llm,
+    )
+    # Use 2-arg stubs to also verify call_with_supported_kwargs fallback for simple stubs!
+    ctx.update_assistant_message = lambda tid, txt: (  # type: ignore[attr-defined]
+        persisted.append((tid, txt)) or {"ok": True, "updated": True, "already_corrected": False}
+    )
+    ctx.edit_reply = lambda tid, txt: (  # type: ignore[attr-defined]
+        edited.append((tid, txt)) or {"ok": True, "edited": True, "all_edited": True, "partial": False}
+    )
+
+    rt = ReflexionRuntime(ctx)
+    try:
+        _drive_async_edit_turn(rt, turn_id="t-full-edit", draft=multi_para_draft, platform="telegram")
+        rt.on_session_finalize(session_id="sess-1")
+    finally:
+        rt.close()
+
+    # 1. state.db persist receives FULL marker-stripped patched_response (zero ♻️ marker!)
+    assert persisted == [("t-full-edit", multi_para_patched)]
+    assert "♻️" not in persisted[0][1]
+
+    # 2. edit_reply receives FULL multi-paragraph patched_response + trailing marker (never 1-line note!)
+    assert len(edited) == 1
+    assert edited[0][0] == "t-full-edit"
+    assert edited[0][1].startswith(multi_para_patched + "\n\n♻️ corrected in ")
+    assert edited[0][1].count("♻️") == 1
+    assert one_line_note not in edited[0][1]
+    assert ctx.posted == []
+
+    ev = read_jsonl_tail(data_dir / "telemetry.jsonl", limit=1)[-1]
+    assert ev["outcome"] == OUTCOME_PATCHED
+    assert ASYNC_EDIT_PERSISTED in ev["codes"]
+    assert ASYNC_EDIT_IN_PLACE in ev["codes"]
+
+
+def test_edit_unsupported_refused_and_partial_multisegment_fallback_semantics(
+    tmp_path: Path,
+) -> None:
+    """edit_unsupported/edit_refused fall back to follow-up; partial=True forces minimal scope."""
+    data_dir = tmp_path / "data_fallbacks"
+    full_draft = (
+        "First segment on screen reported 99 healthy nodes.\n\n"
+        "Second segment details: all 99 nodes passed readiness probes."
+    )
+    full_patched = (
+        "First segment already edited on screen with 12 healthy nodes.\n\n"
+        "Second segment details: all 12 nodes passed readiness probes."
+    )
+    minimal_delta = "Cluster check shows 12 healthy nodes (not 99)."
+
+    def _llm(**kwargs: Any) -> dict[str, Any]:
+        if kwargs.get("purpose") == PURPOSE_TIER2_VERIFY:
+            return _hard_contradiction_llm(**kwargs)
+        return {
+            "parsed": {
+                "reflection_lesson": "Verify node counts against kubectl output.",
+                "patched_response": full_patched,
+                "corrections": [minimal_delta],
+            },
+            "text": "",
+            "usage": {"total_tokens": 420},
+        }
+
+    edit_mode = {"err": "edit_unsupported", "partial": False}
+    persisted: list[str] = []
+
+    ctx = _MockRuntimeCtx(
+        data_dir,
+        {
+            "stream_mode": "async_edit",
+            "correction_scope": "minimal",
+            "correction_followup_delay_ms": 0,
+            "kpi_log_interval_turns": 0,
+        },
+        _llm,
+    )
+    ctx.update_assistant_message = lambda _tid, txt, **_kw: (  # type: ignore[attr-defined]
+        persisted.append(txt) or {"ok": True, "updated": True, "already_corrected": False}
+    )
+    ctx.edit_reply = lambda _tid, _txt, **_kw: {  # type: ignore[attr-defined]
+        "ok": False,
+        "edited": bool(edit_mode["partial"]),
+        "all_edited": False,
+        "partial": bool(edit_mode["partial"]),
+        "error": str(edit_mode["err"]),
+    }
+
+    rt = ReflexionRuntime(ctx)
+    try:
+        # 1. edit_unsupported (e.g. Signal / Local TUI) -> persists full clean text + minimal follow-up
+        _drive_async_edit_turn(
+            rt, turn_id="t-unsup", session_id="s-unsup", platform="signal", draft=full_draft
+        )
+        rt.on_session_finalize(session_id="s-unsup")
+
+        # 2. edit_refused (e.g. WhatsApp >15m window) -> persists full clean text + minimal follow-up
+        edit_mode["err"] = "edit_refused"
+        _drive_async_edit_turn(
+            rt, turn_id="t-refused", session_id="s-refused", platform="whatsapp", draft=full_draft
+        )
+        rt.on_session_finalize(session_id="s-refused")
+
+        # 3. partial=True ("partial_edit_failed") with correction_scope="full" MUST force minimal delta!
+        ctx._settings["correction_scope"] = "full"
+        rt._cfg_cache.invalidate()
+        edit_mode.update(err="partial_edit_failed", partial=True)
+        _drive_async_edit_turn(
+            rt, turn_id="t-partial", session_id="s-partial", platform="telegram", draft=full_draft
+        )
+        rt.on_session_finalize(session_id="s-partial")
+    finally:
+        rt.close()
+
+    assert persisted == [full_patched, full_patched, full_patched]
+    assert len(ctx.posted) == 3
+    for follow in ctx.posted:
+        assert minimal_delta in follow
+        assert "First segment already edited on screen" not in follow
+
+    events = read_jsonl_tail(data_dir / "telemetry.jsonl", limit=10)
+    assert len(events) == 3
+    for ev in events:
+        assert ev["outcome"] == OUTCOME_PATCHED
+        assert ASYNC_EDIT_PERSISTED in ev["codes"]
+        assert ASYNC_FOLLOWUP_DIRECT in ev["codes"]
+
+
+def test_suppressed_gateway_reply_and_interrupted_session_end_suppress_ghost_followups(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Post-delivery turn_not_found and on_session_end(interrupted/failed=True) prevent ghost bubbles."""
+    import threading
+
+    # 1. Post-delivery turn_not_found (gateway suppressed reply on interrupt or /new reset)
+    data_dir_sup = tmp_path / "data_suppressed"
+    adapter = _RealisticAdapter()
+    session_key = "tg:suppressed"
+    adapter._active_sessions[session_key] = types.SimpleNamespace(_hermes_run_generation=1)
+    sent_followups = _install_fake_gateway_seams(
+        monkeypatch,
+        adapter=adapter,
+        session_key=session_key,
+        turn_event=types.SimpleNamespace(_hermes_run_generation=1),
+    )
+
+    async def _suppressed_edit_reply(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "edited": False,
+            "all_edited": False,
+            "partial": False,
+            "error": "turn_not_found",
+        }
+
+    sys.modules["gateway.plugin_messages"].edit_reply = _suppressed_edit_reply  # type: ignore[attr-defined]
+
+    ctx_sup = _MockRuntimeCtx(
+        data_dir_sup,
+        {"correction_followup_delay_ms": 0, "kpi_log_interval_turns": 0},
+        _hard_contradiction_llm,
+    )
+    ctx_sup.update_assistant_message = lambda _tid, _txt, **_kw: {  # type: ignore[attr-defined]
+        "ok": True,
+        "updated": True,
+        "already_corrected": False,
+    }
+    rt_sup = ReflexionRuntime(ctx_sup)
+    try:
+        _drive_async_edit_turn(rt_sup, turn_id="t-sup", session_id="s-sup", platform="telegram")
+        _wait_for_patch_ready(rt_sup)
+        cb = adapter.pop_post_delivery_callback(session_key, generation=1)
+        assert cb is not None
+        asyncio.run(cb())
+
+        assert sent_followups == []
+        assert ctx_sup.posted == []
+        ev_sup = read_jsonl_tail(data_dir_sup / "telemetry.jsonl", limit=1)[-1]
+        assert ev_sup["outcome"] == OUTCOME_REFLECTED_ONLY
+        assert ASYNC_FOLLOWUP_UNAVAILABLE in ev_sup["codes"]
+        assert ASYNC_EDIT_PERSISTED in ev_sup["codes"]
+    finally:
+        rt_sup.close()
+
+    # 2. on_session_end(interrupted=True) after on_post_llm_call aborts ticket before DB/chat touch
+    data_dir_int = tmp_path / "data_interrupted"
+    release_llm = threading.Event()
+    entered_llm = threading.Event()
+    db_writes: list[str] = []
+    edits: list[str] = []
+
+    def _gated_llm(**kwargs: Any) -> dict[str, Any]:
+        entered_llm.set()
+        release_llm.wait(timeout=2.0)
+        return _hard_contradiction_llm(**kwargs)
+
+    ctx_int = _MockRuntimeCtx(
+        data_dir_int,
+        {"correction_followup_delay_ms": 0, "kpi_log_interval_turns": 0},
+        _gated_llm,
+    )
+    ctx_int.update_assistant_message = lambda _tid, txt, **_kw: (  # type: ignore[attr-defined]
+        db_writes.append(txt) or {"ok": True, "updated": True, "already_corrected": False}
+    )
+    ctx_int.edit_reply = lambda _tid, txt, **_kw: (  # type: ignore[attr-defined]
+        edits.append(txt) or {"ok": True, "edited": True, "all_edited": True}
+    )
+    rt_int = ReflexionRuntime(ctx_int)
+    try:
+        rt_int.on_pre_llm_call(
+            session_id="s-int",
+            turn_id="t-int",
+            user_message="How many healthy nodes?",
+            platform="telegram",
+        )
+        rt_int.on_post_tool_call(
+            tool_name="terminal",
+            args={"command": "kubectl get nodes"},
+            result='{"exit_code": 0, "output": "12 healthy nodes"}',
+            session_id="s-int",
+            turn_id="t-int",
+            status="ok",
+        )
+        assert (
+            rt_int.on_transform_llm_output(
+                response_text="Cluster check shows 99 healthy nodes.",
+                session_id="s-int",
+                turn_id="t-int",
+                platform="telegram",
+            )
+            is None
+        )
+        rt_int.on_post_llm_call(
+            session_id="s-int",
+            turn_id="t-int",
+            assistant_response="Cluster check shows 99 healthy nodes.",
+            platform="telegram",
+        )
+        assert entered_llm.wait(timeout=2.0)
+        rt_int.on_session_end(session_id="s-int", turn_id="t-int", completed=False, interrupted=True)
+        release_llm.set()
+        rt_int.on_session_finalize(session_id="s-int")
+    finally:
+        rt_int.close()
+
+    assert db_writes == []
+    assert edits == []
+    assert ctx_int.posted == []
+    ev_int = read_jsonl_tail(data_dir_int / "telemetry.jsonl", limit=1)[-1]
+    assert ev_int["outcome"] == OUTCOME_REFLECTED_ONLY
+    assert ASYNC_FOLLOWUP_UNAVAILABLE in ev_int["codes"]
+
+
+def test_turn_n_plus_1_overlap_allows_inplace_edit_but_suppresses_freestanding_followup(
+    tmp_path: Path,
+) -> None:
+    """When Turn N+1 starts in the session, Turn N edit_reply succeeds while post_message is suppressed."""
+    import threading
+
+    data_dir = tmp_path / "data_overlap"
+    gate_t1 = threading.Event()
+    entered_t1 = threading.Event()
+    allow_edit = {"ok": True}
+    edited_turns: list[str] = []
+
+    def _overlap_llm(**kwargs: Any) -> dict[str, Any]:
+        if not entered_t1.is_set():
+            entered_t1.set()
+            gate_t1.wait(timeout=2.0)
+        return _hard_contradiction_llm(**kwargs)
+
+    ctx = _MockRuntimeCtx(
+        data_dir,
+        {"correction_followup_delay_ms": 0, "kpi_log_interval_turns": 0},
+        _overlap_llm,
+    )
+    ctx.update_assistant_message = lambda _tid, _txt, **_kw: {  # type: ignore[attr-defined]
+        "ok": True,
+        "updated": True,
+        "already_corrected": False,
+    }
+
+    def _edit_reply(tid: str, _txt: str, **_kw: Any) -> dict[str, Any]:
+        if allow_edit["ok"]:
+            edited_turns.append(tid)
+            return {"ok": True, "edited": True, "all_edited": True, "partial": False}
+        return {
+            "ok": False,
+            "edited": False,
+            "all_edited": False,
+            "partial": False,
+            "error": "edit_unsupported",
+        }
+
+    ctx.edit_reply = _edit_reply  # type: ignore[attr-defined]
+    rt = ReflexionRuntime(ctx)
+    try:
+        # Case 1: Turn 1 overlapped by Turn 2 on editable surface -> edit_reply("t-1") SUCCEEDS!
+        _drive_async_edit_turn(rt, turn_id="t-1", session_id="sess-ov", platform="telegram")
+        assert entered_t1.wait(timeout=2.0)
+        rt.on_pre_llm_call(
+            session_id="sess-ov",
+            turn_id="t-2",
+            user_message="Follow-up question",
+            platform="telegram",
+        )
+        rt.on_session_end(session_id="sess-ov", turn_id="t-2", interrupted=True)
+        gate_t1.set()
+        rt.on_session_finalize(session_id="sess-ov")
+
+        assert edited_turns == ["t-1"]
+        assert ctx.posted == []
+
+        # Case 2: Turn 3 overlapped by Turn 4 on non-editable surface -> post_message SUPPRESSED!
+        allow_edit["ok"] = False
+        gate_t1.clear()
+        entered_t1.clear()
+        _drive_async_edit_turn(rt, turn_id="t-3", session_id="sess-ov2", platform="signal")
+        assert entered_t1.wait(timeout=2.0)
+        rt.on_pre_llm_call(
+            session_id="sess-ov2",
+            turn_id="t-4",
+            user_message="Another question before correction arrives",
+            platform="signal",
+        )
+        rt.on_session_end(session_id="sess-ov2", turn_id="t-4", interrupted=True)
+        gate_t1.set()
+        rt.on_session_finalize(session_id="sess-ov2")
+
+        assert ctx.posted == []
+        events = [
+            ev
+            for ev in read_jsonl_tail(data_dir / "telemetry.jsonl", limit=10)
+            if ev["outcome"] in (OUTCOME_PATCHED, OUTCOME_REFLECTED_ONLY)
+        ]
+        assert len(events) == 2
+        assert events[0]["outcome"] == OUTCOME_PATCHED
+        assert ASYNC_EDIT_IN_PLACE in events[0]["codes"]
+        assert events[1]["outcome"] == OUTCOME_REFLECTED_ONLY
+        assert ASYNC_FOLLOWUP_STALE in events[1]["codes"]
+        assert ASYNC_EDIT_PERSISTED in events[1]["codes"]
+    finally:
+        rt.close()
+
+
+def test_durable_idempotency_already_corrected_and_single_clock_staleness_gate(
+    tmp_path: Path,
+) -> None:
+    """already_corrected=True skips double-edit; single-clock gate prevents state.db/chat divergence."""
+    # 1. Durable idempotency: already_corrected=True -> 0 edits, 0 posts, ASYNC_EDIT_ALREADY_CORRECTED
+    data_dir_idem = tmp_path / "data_idempotent"
+    edit_attempts: list[str] = []
+    ctx_idem = _MockRuntimeCtx(
+        data_dir_idem,
+        {"correction_followup_delay_ms": 0, "kpi_log_interval_turns": 0},
+        _hard_contradiction_llm,
+    )
+    ctx_idem.update_assistant_message = lambda _tid, _txt, **_kw: {  # type: ignore[attr-defined]
+        "ok": True,
+        "updated": False,
+        "already_corrected": True,
+        "row_id": 7,
+    }
+    ctx_idem.edit_reply = lambda tid, _txt, **_kw: (  # type: ignore[attr-defined]
+        edit_attempts.append(tid) or {"ok": True, "edited": True, "all_edited": True}
+    )
+    rt_idem = ReflexionRuntime(ctx_idem)
+    try:
+        _drive_async_edit_turn(rt_idem, turn_id="t-idem", platform="telegram")
+        rt_idem.on_session_finalize(session_id="sess-1")
+    finally:
+        rt_idem.close()
+
+    assert edit_attempts == []
+    assert ctx_idem.posted == []
+    ev_idem = read_jsonl_tail(data_dir_idem / "telemetry.jsonl", limit=1)[-1]
+    assert ev_idem["outcome"] == OUTCOME_REFLECTED_ONLY
+    assert ASYNC_EDIT_ALREADY_CORRECTED in ev_idem["codes"]
+
+    # 2. Single-clock staleness gate BEFORE update_assistant_message: expired turn NEVER mutates state.db!
+    data_dir_stale = tmp_path / "data_stale_db_guard"
+    stale_db_calls: list[str] = []
+
+    def _expired_llm(**kwargs: Any) -> dict[str, Any]:
+        if kwargs.get("purpose") == PURPOSE_REFLECT_PATCH:
+            time.sleep(1.08)
+        return _hard_contradiction_llm(**kwargs)
+
+    ctx_stale = _MockRuntimeCtx(
+        data_dir_stale,
+        {
+            "async_edit_max_age_ms": 1000,
+            "correction_followup_delay_ms": 0,
+            "kpi_log_interval_turns": 0,
+        },
+        _expired_llm,
+    )
+    ctx_stale.update_assistant_message = lambda tid, _txt, **_kw: (  # type: ignore[attr-defined]
+        stale_db_calls.append(tid) or {"ok": True, "updated": True, "already_corrected": False}
+    )
+    rt_stale = ReflexionRuntime(ctx_stale)
+    try:
+        _drive_async_edit_turn(rt_stale, turn_id="t-stale-db", platform="telegram")
+        rt_stale.on_session_finalize(session_id="sess-1")
+    finally:
+        rt_stale.close()
+
+    assert stale_db_calls == []
+    assert ctx_stale.posted == []
+    ev_stale = read_jsonl_tail(data_dir_stale / "telemetry.jsonl", limit=1)[-1]
+    assert ev_stale["outcome"] == OUTCOME_REFLECTED_ONLY
+    assert ASYNC_FOLLOWUP_STALE in ev_stale["codes"]
+    assert ASYNC_EDIT_PERSISTED not in ev_stale["codes"]
+
+
+def test_patched_host_isolation_remote_context_rpc_edit_and_reconcile_display_marker_gate(
+    tmp_path: Path,
+) -> None:
+    """Patched RemotePluginContext edits via RPC; reconcile appends marker ONLY when core patch active."""
+    # 1. Patched RemotePluginContext (_methods includes edit_reply & update_assistant_message)
+    data_dir_host = tmp_path / "data_patched_host"
+    rpc_persisted: list[tuple[str, str, dict[str, Any]]] = []
+    rpc_edited: list[tuple[str, str, dict[str, Any]]] = []
+
+    base_ctx = _MockRuntimeCtx(
+        data_dir_host,
+        {"stream_mode": "async_edit", "correction_followup_delay_ms": 0, "kpi_log_interval_turns": 0},
+        _hard_contradiction_llm,
+        post_handler=lambda _t: (_ for _ in ()).throw(RuntimeError("PluginHostUnsupported")),
+    )
+
+    PatchedRemoteCtx = type(
+        "RemotePluginContext",
+        (),
+        {
+            "_methods": {"edit_reply", "update_assistant_message", "get_config", "redact_text"},
+            "plugin_id": base_ctx.plugin_id,
+            "state": base_ctx.state,
+            "llm": base_ctx.llm,
+            "get_config": base_ctx.get_config,
+            "redact_text": base_ctx.redact_text,
+            "fork_origin": base_ctx.fork_origin,
+            "in_delegated_child": base_ctx.in_delegated_child,
+            "session_source": base_ctx.session_source,
+            "post_message": base_ctx.post_message,
+            "update_assistant_message": lambda self, tid, txt, **kw: (
+                rpc_persisted.append((tid, txt, kw))
+                or {"ok": True, "updated": True, "already_corrected": False}
+            ),
+            "edit_reply": lambda self, tid, txt, **kw: (
+                rpc_edited.append((tid, txt, kw))
+                or {"ok": True, "edited": True, "all_edited": True, "partial": False}
+            ),
+        },
+    )
+    remote_ctx = PatchedRemoteCtx()
+    rt_host = ReflexionRuntime(remote_ctx)
+    try:
+        _drive_async_edit_turn(rt_host, turn_id="t-rpc-1", session_id="sess-rpc", platform="telegram")
+        rt_host.on_session_finalize(session_id="sess-rpc")
+    finally:
+        rt_host.close()
+
+    assert [c["purpose"] for c in base_ctx.seen_llm_calls] == [
+        PURPOSE_TIER2_VERIFY,
+        PURPOSE_REFLECT_PATCH,
+    ]
+    assert len(rpc_persisted) == 1
+    assert rpc_persisted[0] == (
+        "t-rpc-1",
+        "Cluster check shows 12 healthy nodes.",
+        {"session_id": "sess-rpc"},
+    )
+    assert len(rpc_edited) == 1
+    assert rpc_edited[0][0] == "t-rpc-1"
+    assert rpc_edited[0][1].startswith("Cluster check shows 12 healthy nodes.\n\n♻️ corrected in ")
+    assert base_ctx.posted == []
+    ev_host = read_jsonl_tail(data_dir_host / "telemetry.jsonl", limit=1)[-1]
+    assert ev_host["outcome"] == OUTCOME_PATCHED
+    assert ASYNC_EDIT_PERSISTED in ev_host["codes"]
+    assert ASYNC_EDIT_IN_PLACE in ev_host["codes"]
+
+    # 2. Task 6 reconcile marker: gated strictly on supports_persist_rewrite(ctx) and non-JSON/non-append_note
+    data_dir_rec = tmp_path / "data_reconcile_marker"
+    rec_ctx = _MockRuntimeCtx(
+        data_dir_rec,
+        {"stream_mode": "reconcile", "kpi_log_interval_turns": 0},
+        _hard_contradiction_llm,
+    )
+    rt_rec = ReflexionRuntime(rec_ctx)
+    try:
+        # Unpatched host (no update_assistant_message) -> clean patched_text WITHOUT marker!
+        rt_rec.on_pre_llm_call(
+            session_id="s-rec",
+            turn_id="t-rec-unpatched",
+            user_message="How many healthy nodes?",
+            platform="telegram",
+        )
+        rt_rec.on_post_tool_call(
+            tool_name="terminal",
+            args={"command": "kubectl get nodes"},
+            result='{"exit_code": 0, "output": "12 healthy nodes"}',
+            session_id="s-rec",
+            turn_id="t-rec-unpatched",
+            status="ok",
+        )
+        unpatched_out = rt_rec.on_transform_llm_output(
+            response_text="Cluster check shows 99 healthy nodes.",
+            session_id="s-rec",
+            turn_id="t-rec-unpatched",
+            platform="telegram",
+        )
+        assert unpatched_out == "Cluster check shows 12 healthy nodes."
+
+        # Patched host (update_assistant_message present) -> returns patched_text + "\n\n♻️ corrected..."!
+        rec_ctx.update_assistant_message = lambda *_a, **_kw: {"ok": True, "updated": True}  # type: ignore[attr-defined]
+        rt_rec.on_pre_llm_call(
+            session_id="s-rec",
+            turn_id="t-rec-patched",
+            user_message="How many healthy nodes?",
+            platform="telegram",
+        )
+        rt_rec.on_post_tool_call(
+            tool_name="terminal",
+            args={"command": "kubectl get nodes"},
+            result='{"exit_code": 0, "output": "12 healthy nodes"}',
+            session_id="s-rec",
+            turn_id="t-rec-patched",
+            status="ok",
+        )
+        patched_out = rt_rec.on_transform_llm_output(
+            response_text="Cluster check shows 99 healthy nodes.",
+            session_id="s-rec",
+            turn_id="t-rec-patched",
+            platform="telegram",
+        )
+        assert patched_out is not None
+        assert patched_out.startswith("Cluster check shows 12 healthy nodes.\n\n♻️ corrected in ")
+        assert strip_correction_marker(patched_out) == "Cluster check shows 12 healthy nodes."
+    finally:
+        rt_rec.close()
+
+
+def test_zero_pii_debug_logging_across_inline_edit_persist_and_refusals(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """At DEBUG level, 0 raw chat_id, message_id, turn_id, session_id, session_key, or error strings leak."""
+    data_dir = tmp_path / "data_zero_pii_debug"
+    secret_chat = "+14155550199"
+    secret_session_key = f"signal:{secret_chat}"
+    secret_session_id = "sess_private_uuid_99881122"
+    secret_turn_id = "turn_private_canary_774411"
+    secret_msg_id = "msg_secret_id_553311"
+    secret_error = f"HTTPSConnectionPool(host='signal.internal', chat='{secret_chat}', token='SECRET_TOK_99')"
+
+    adapter = _RealisticAdapter()
+    adapter._active_sessions[secret_session_key] = types.SimpleNamespace(_hermes_run_generation=1)
+    _install_fake_gateway_seams(
+        monkeypatch,
+        adapter=adapter,
+        session_key=secret_session_key,
+        turn_event=types.SimpleNamespace(_hermes_run_generation=1),
+        post_result={"ok": True, "message_id": secret_msg_id},
+    )
+    sys.modules["gateway.plugin_messages"].resolve = lambda _runner, **_kw: (  # type: ignore[attr-defined]
+        types.SimpleNamespace(platform="signal", chat_id=secret_chat, adapter=adapter),
+        None,
+    )
+
+    async def _leaky_edit_reply(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "edited": False,
+            "all_edited": False,
+            "partial": False,
+            "message_id": secret_msg_id,
+            "error": secret_error,
+        }
+
+    sys.modules["gateway.plugin_messages"].edit_reply = _leaky_edit_reply  # type: ignore[attr-defined]
+
+    ctx = _MockRuntimeCtx(
+        data_dir,
+        {"correction_followup_delay_ms": 0, "kpi_log_interval_turns": 0},
+        _hard_contradiction_llm,
+    )
+    ctx.update_assistant_message = lambda *_a, **_kw: {  # type: ignore[attr-defined]
+        "ok": True,
+        "updated": True,
+        "already_corrected": False,
+        "row_id": 987654321,
+    }
+
+    caplog.set_level(logging.DEBUG, logger=LOGGER_NAME)
+    rt = ReflexionRuntime(ctx)
+    try:
+        _drive_async_edit_turn(
+            rt,
+            turn_id=secret_turn_id,
+            session_id=secret_session_id,
+            platform="signal",
+        )
+        _wait_for_patch_ready(rt)
+        cb = adapter.pop_post_delivery_callback(secret_session_key, generation=1)
+        assert cb is not None
+        asyncio.run(cb())
+    finally:
+        rt.close()
+
+    all_debug_logs = "\n".join(r.getMessage() for r in caplog.records)
+    assert "event=async_edit_persist" in all_debug_logs
+    assert "event=async_edit_fallback" in all_debug_logs
+    assert "event=async_edit_followup" in all_debug_logs
+    for canary in (
+        secret_chat,
+        "4155550199",
+        secret_session_key,
+        secret_session_id,
+        secret_turn_id,
+        secret_msg_id,
+        "SECRET_TOK_99",
+        "signal.internal",
+        "987654321",
+    ):
+        assert canary not in all_debug_logs, f"PII canary {canary!r} leaked into DEBUG logs!"
+
 
