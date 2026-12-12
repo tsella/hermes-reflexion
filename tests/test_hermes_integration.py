@@ -757,7 +757,7 @@ def test_legacy_in_process_plugin_context_without_busy_policy_or_newer_kwargs(
     tmp_path: Path,
 ) -> None:
     """Verify register(ctx) succeeds on pre-f476899bbd and older legacy PluginContext signatures."""
-    assert PLUGIN_VERSION == "0.3.0"
+    assert PLUGIN_VERSION == "0.3.1"
     assert DEFAULT_VERIFIER_REASONING_EFFORT == "none"
     assert DEFAULT_REFLECTOR_REASONING_EFFORT == "low"
     plugin_mod = _load_plugin_init_module()
