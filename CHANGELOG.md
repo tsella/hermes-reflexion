@@ -4,6 +4,14 @@ All notable changes to `hermes-reflexion` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-12
+
+### Fixed
+- **Task-Local `bound_session_key()` Isolation & Hermetic Wildcard `HERMES_*` Test Env Scrub (`async_delivery.py`, `tests/conftest.py`, `tests/test_async_edit.py`)**:
+  - Updated `capture_bound_session_key()` in `async_delivery.py` to return `gateway.session_context.bound_session_key()` authoritatively when callable (and prefer task-local `bound_session_env` over `get_session_env`), preventing unbound CLI/cron/isolated turns from inheriting a parent process's stale `HERMES_SESSION_KEY` environment variable.
+  - Replaced the narrow 10-variable `_BEHAVIORAL_HERMES_ENV_VARS` denylist in `tests/conftest.py` with a generic per-test scrub of all ambient `HERMES_*` environment variables (preserving only `HERMES_TEST_ISOLATION`, `HERMES_TEST_SANDBOX_HOME`, and `HERMES_GATEWAY_LOCK_DIR` before setting per-test `HERMES_HOME` and `HERMES_DISABLE_LAZY_INSTALLS=1`), eliminating ambient session leaks when running pytest from inside a live Hermes session.
+  - Added regression coverage (`test_capture_bound_session_key_ignores_ambient_env_and_conftest_scrubs_hermes_vars`) in `tests/test_async_edit.py`.
+
 ## [0.3.0] - 2026-12-12
 
 ### Added
