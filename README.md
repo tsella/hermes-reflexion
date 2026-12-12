@@ -36,7 +36,7 @@ Simply prompting an LLM after every turn to *"review your answer and fix any mis
 
 **`hermes-reflexion` brings the NeurIPS 2023 [Reflexion](https://arxiv.org/abs/2303.11366) framework to Hermes Agent — anchored strictly to hard turn evidence:**
 
-1. **Passive Evidence Ledger ($\mathcal{E}_t$):** Quietly records what *actually* happened during the turn — every tool call, exit code, error status, retrieved excerpt, and machine-checkable prompt constraint. Pure chitchat turns with no evidence bypass verification in **< 0.5 ms** at **0 token cost**.
+1. **Passive Evidence Ledger ($\mathcal{E}_t$):** Quietly records both **turn-start grounding** (`@file`/`@folder`/`@url`/`@diff`/`@staged`/`@git` references, context warnings, gateway quoted replies, inlined text attachments, vision/media notes, external RAG `<memory-context>` prefetch, and bounded prior-turn tool outputs) and **live turn evidence** (every tool call, exit code, error status, retrieved excerpt, and machine-checkable prompt constraint). Pure chitchat turns with no grounding or tool evidence bypass verification in **< 0.5 ms** at **0 token cost**.
 2. **Two-Tier Generic Grounding Verifier ($M_e$):** Checks the draft reply against $\mathcal{E}_t$ using fast `< 2 ms` structural checks (Tier 1) plus a schema-typed atomic claim-vs-evidence judge (Tier 2). It never nitpicks tone or style — it only flags **contradicted facts**, **fabricated tool outputs**, **masked tool failures**, or **broken structural constraints** (like malformed requested JSON).
 3. **Monotonic Patching Before Transcript Save ($M_{sr}$):** When a reply is flagged, `hermes-reflexion` rewrites *only* the ungrounded claims using facts strictly present in $\mathcal{E}_t$, **re-verifies the patch** so a bad fix can never make an answer worse, and intercepts *before* Hermes commits the turn to SQLite `state.db` — reconciling cleanly across Telegram, WhatsApp, TUI, CLI, and HTTP/SSE.
 4. **Episodic Verbal Reinforcement Memory ($\text{mem}, \Omega \le 3$):** Distills each caught mistake into a short, privacy-scrubbed lesson (*"what went wrong + what to verify next time"*) and injects the last $\Omega = 3$ session lessons into future turns **without touching the cached system prompt** (preserving **100% KV-cache hits**).
@@ -48,7 +48,7 @@ Simply prompting an LLM after every turn to *"review your answer and fix any mis
 
 ```mermaid
 flowchart LR
-    A["1. Turn Start (pre_llm_call)<br/>Inject ≤ Ω verbal lessons<br/>via KV-cache-safe api_content"] --> B["2. Live Tool Loop<br/>Capture redacted Evidence Ledger E_t<br/>(exit codes, errors, tool excerpts)"]
+    A["1. Turn Start (pre_llm_call)<br/>Inject ≤ Ω verbal lessons &amp; capture<br/>turn-start grounding (@-refs, RAG, prior tools)"] --> B["2. Live Tool Loop<br/>Capture redacted Evidence Ledger E_t<br/>(exit codes, errors, tool excerpts)"]
     B --> C{"3. Tier-0 Fast Gate<br/>(< 0.5 ms, 0 tokens)"}
     C -- "Chitchat / Silence" --> D["Instant Pass-Through<br/>(0 ms added latency)"]
     C -- "Evidence Present" --> E["4. Grounding Verifier M_e<br/>Tier-1 Structural + Tier-2 Claim Judge"]
@@ -99,13 +99,15 @@ Install using Hermes's native plugin manager:
 hermes plugins install https://github.com/tsella/hermes-reflexion.git
 ```
 
-### 1b. *(Optional, Recommended)* Apply the Hermes Core Inline-Edit & `state.db` Rewrite Patch
-`hermes-reflexion` runs out-of-the-box on vanilla `hermes-agent` (using post-delivery follow-up correction bubbles in `async_edit` mode). To upgrade `async_edit` to **in-place multi-segment message editing** (`PluginContext.edit_reply`) plus **marker-free SQLite `state.db` transcript rewriting** (`PluginContext.update_assistant_message`), apply the vendored core patch to your `hermes-agent` checkout:
+### 1b. *(Optional, Recommended)* Apply the Hermes Core Inline-Edit & Turn-Start Grounding Patches
+`hermes-reflexion` runs out-of-the-box on vanilla `hermes-agent` (using post-delivery follow-up correction bubbles in `async_edit` mode and inline extraction of `@`-references, quoted replies, inlined attachments, media notes, and `<memory-context>` blocks). Applying the vendored 2-patch core series upgrades your checkout atomically with:
+- **`patches/0001-hermes-core-plugin-edit-message.patch`:** In-place multi-segment message editing (`PluginContext.edit_reply`) plus marker-free SQLite `state.db` transcript rewriting (`PluginContext.update_assistant_message`).
+- **`patches/0002-hermes-core-turn-grounding.patch`:** Authoritative, secret-redacted `turn_grounding` extraction (`agent/turn_grounding.py`) supplying `@`-references, context warnings, gateway attachments/quoted replies, external `MemoryProvider` / RAG prefetch (`<memory-context>`), and bounded prior-turn `role="tool"` outputs directly to `pre_verify`, `transform_llm_output`, and `post_llm_call` without serializing `conversation_history` over `plugins.isolation: host` IPC.
 
 ```bash
 ~/.hermes/plugins/hermes-reflexion/scripts/apply_core_patch.sh --check --hermes-dir ~/.hermes/hermes-agent
 ~/.hermes/plugins/hermes-reflexion/scripts/apply_core_patch.sh --apply --hermes-dir ~/.hermes/hermes-agent
-# Revert idempotently at any time:
+# Revert both patches cleanly at any time:
 ~/.hermes/plugins/hermes-reflexion/scripts/apply_core_patch.sh --reverse --hermes-dir ~/.hermes/hermes-agent
 ```
 
@@ -131,6 +133,8 @@ plugins:
         stream_mode: async_edit           # "async_edit" (default), "reconcile", "hold", "observe_only", or "async_audit"
         enable_llm_verifier: true         # Tier-2 atomic claim-vs-evidence judge (false = 0-token Tier-1 only)
         enable_in_turn_pre_verify: true   # In-turn Actor retry on file-editing coding turns
+        verify_turn_grounding: true       # Verify zero-tool factual claims against @-refs, attachments, RAG & prior tools
+        prior_tool_grounding_turns: 2     # Bounded lookback window for prior-turn role="tool" outputs (0..3, with patch 0002)
         max_reflexion_iterations: 1       # Bounded M_sr patch + re-verify iterations (1 or 2)
         total_budget_ms: 12000            # Hard foreground wall-clock deadline per turn (< 0.5 * 30s hook cap)
         verifier_timeout_ms: 6000         # Per-call Tier-2 reflexion_verifier deadline
@@ -238,7 +242,9 @@ Configure under `plugins.entries.hermes-reflexion.settings` in `~/.hermes/config
 | `enable_in_turn_pre_verify` | `bool` | `true` | `true` \| `false` | Enables in-turn `pre_verify` Actor retry on coding or held file-edit turns in `reconcile` and `hold` modes (`attempt == 0`). |
 | `max_reflexion_iterations` | `int` | `1` | `1..2` | Maximum $M_{sr}$ patch and monotonic re-verification iterations per flagged turn. |
 | `min_tool_calls_for_llm` | `int` | `1` | `0..10` | Minimum tool calls in $\mathcal{E}_t$ required to trigger Tier-2 LLM verification unless a Tier-1 Risk Signal fired. |
-| `verify_toolless_turns` | `bool` | `false` | `true` \| `false` | Verify turns with zero tool calls and zero structural constraints (keep `false` to prevent ungrounded self-critique regressions). |
+| `verify_toolless_turns` | `bool` | `false` | `true` \| `false` | Verify turns with zero tool calls, zero turn-start grounding, and zero structural constraints (keep `false` to prevent ungrounded self-critique regressions). |
+| `verify_turn_grounding` | `bool` | `true` | `true` \| `false` | Verify factual claims on zero-tool turns when turn-start grounding (`@-references`, context warnings, quoted replies, inlined attachments, vision/media notes, RAG `<memory-context>`, or bounded prior-turn tool outputs) is present while still fast-skipping pure chitchat acknowledgements. |
+| `prior_tool_grounding_turns` | `int` | `2` | `0..3` | Number of immediately preceding user turns whose `role="tool"` outputs may seed turn-start grounding (`0` disables prior-turn tool lookback; populated authoritatively when core patch `0002` is applied). |
 | `flag_confidence_threshold` | `float` | `0.75` | `0.50..0.99` | Minimum Tier-2 violation confidence required to flag a draft response. |
 | `total_budget_ms` | `int` | `12000` | `1000..20000` | Hard per-turn foreground wall-clock budget in ms (clamped below `0.5 * hook_callback_timeout` whenever `hook_callback_timeout > 0`). |
 | `verifier_timeout_ms` | `int` | `6000` | `500..15000` | Per-call wall-clock deadline in ms for `reflexion_verifier`. |
@@ -314,23 +320,24 @@ INFO hermes_reflexion: event=kpi_rollup window=50 kpis={evaluated:50,clean:43,fl
 
 | File | Role |
 | :--- | :--- |
-| `plugin.yaml` | Manifest v2 metadata, 8 lifecycle hooks declaration, tags, and 23-key `config_schema` |
+| `plugin.yaml` | Manifest v2 metadata, 8 lifecycle hooks declaration, tags, and 25-key `config_schema` |
 | `pyproject.toml` | Tooling-only `ruff` and `pytest` settings (zero `[project]`/`[build-system]` PM install hooks) |
 | `__init__.py` | `register(ctx)` entrypoint: auxiliary slots, 8 narrow-signature hooks, `/hermes-reflexion-stats`, `hermes reflexion-stats` |
-| `constants.py` | Tokenized timeouts, `SAFE_RECONCILE_EDIT_CHARS`, `async_edit` caps, closed 8-state KPI codes, silence markers, and JSON schemas |
-| `config.py` | Frozen 23-field `ReflexionConfig`, `StreamingConfig`-aware gateway detector, and `2.0s` per-profile TTL cache |
+| `constants.py` | Tokenized timeouts, `SAFE_RECONCILE_EDIT_CHARS`, turn-start grounding caps, `async_edit` caps, closed 8-state KPI codes, silence markers, and JSON schemas |
+| `config.py` | Frozen 25-field `ReflexionConfig`, `StreamingConfig`-aware gateway detector, and `2.0s` per-profile TTL cache |
 | `storage.py` | Refcounted non-nested cross-process `fcntl.flock` / `msvcrt` `path_lock`, atomic `0o600` JSON writes, and crash-safe `5 MiB` rotating JSONL I/O |
-| `evidence.py` | Multimodal `user_message` normalizer, structural XML prompt fencing, local & parent-bridged redaction, compound POSIX `exit 1` & scoped retry recovery, `EvidenceLedger` |
+| `evidence.py` | Multimodal `user_message` normalizer, vanilla inline turn-start grounding extractor, structural XML prompt fencing, local & parent-bridged redaction, compound POSIX `exit 1` & scoped retry recovery, `EvidenceLedger` |
 | `llm_parse.py` | Two-stage `call_with_supported_kwargs` negotiation, RFC 8259 string-aware `<think>`/`</think>` stripper, and structured JSON recovery |
-| `verifier.py` | `<reflexion-memory>` echo fence, `fail_open_return`, and Two-Tier Generic Grounding Verifier $M_e$ (Tier-0 / Tier-1 / Tier-2) |
-| `reflector.py` | Self-Reflection & Patcher $M_{sr}$, per-contradiction `corrections` scrubber, `<think>` & `ctx.redact_text` egress redaction, `pre_verify` nudge, and Monotonic Gate |
+| `verifier.py` | `<reflexion-memory>` echo fence, `fail_open_return`, claim-bound zero-tool grounding gate, and Two-Tier Generic Grounding Verifier $M_e$ (Tier-0 / Tier-1 / Tier-2) |
+| `reflector.py` | Self-Reflection & Patcher $M_{sr}$, per-contradiction `corrections` scrubber, `<think>` & `ctx.redact_text` egress redaction, `pre_verify` nudge, and Monotonic Gate (including `context_warning` shortening floor) |
 | `episodic_memory.py` | Session-scoped $\Omega \le 3$ verbal memory store with parent-first redaction, cross-OS PII scrubber, and prompt-injection filter |
 | `telemetry.py` | Atomic single-commit 8-state KPI partition engine, self-healing `kpi_snapshot.json` (`by_platform_meta`), and zero-PII `warn`-default structured logger |
 | `reporter.py` | `_SilentArgumentParser`, sandboxed `0o700` `exports/` confinement, and side-effect-free Text / Markdown / JSON KPI & latency reporter |
-| `async_delivery.py` | Unified `async_edit` Persist -> In-Place Edit -> Minimal Follow-Up pipeline, non-blocking `< 0.1 ms` dual-latch post-delivery callback, end-anchored `strip_correction_marker`, `AsyncFollowupTicket`, and `threading.Timer` direct fallback |
-| `runtime.py` | Bounded wall-clock LLM runner (`BoundedSemaphore(4)`), 3-strike circuit breaker, per-turn `effective_stream_mode` resolver, and `async_edit`/`reconcile`/`hold`/`observe_only`/`async_audit` coordinator |
+| `async_delivery.py` | Unified `async_edit` Persist -> In-Place Edit -> Minimal Follow-Up pipeline, non-blocking `< 0.1 ms` dual-latch post-delivery callback, $O(K)$ end-anchored `strip_correction_marker`, `AsyncFollowupTicket`, and `threading.Timer` direct fallback |
+| `runtime.py` | Bounded wall-clock LLM runner (`BoundedSemaphore(4)`), 3-strike circuit breaker, per-turn `effective_stream_mode` resolver, authoritative/inline turn-grounding seeding, and `async_edit`/`reconcile`/`hold`/`observe_only`/`async_audit` coordinator |
 | `patches/0001-hermes-core-plugin-edit-message.patch` | Optional vendored Hermes core patch adding multi-segment `PluginContext.edit_reply`, SQLite `PluginContext.update_assistant_message`, and display-only `strip_correction_marker` |
-| `scripts/apply_core_patch.sh` | Idempotent `--apply` / `--check` / `--reverse` helper script for applying or reverting the optional Hermes core inline-edit patch |
+| `patches/0002-hermes-core-turn-grounding.patch` | Optional vendored Hermes core patch adding `agent/turn_grounding.py` and bounded, redacted `turn_grounding` hook payloads (`@-refs`, context warnings, gateway attachments/quoted replies, RAG `<memory-context>`, and prior-turn tool outputs) |
+| `scripts/apply_core_patch.sh` | Atomic multi-patch `--apply` / `--check` / `--reverse` helper script managing `0001` + `0002` cleanly across unpatched, `0001`-only, and fully patched checkouts |
 | `CHANGELOG.md` | Versioned release history following Keep a Changelog and Semantic Versioning |
 | `docs/IMPLEMENTATION_PLAN.md` | Deep-dive feasibility evaluation, cross-interface delivery proofs, threat model, and adversarial review ledger |
 | `docs/ASYNC_EDIT_MODE_PLAN.md` | `async_edit` inline-edit core patch architecture, dual-latch post-delivery pipeline, and 4-pass adversarial verification record |

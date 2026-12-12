@@ -4,6 +4,27 @@ All notable changes to `hermes-reflexion` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-12
+
+### Added
+- **Vendored Hermes Core Turn-Start Grounding Patch & Atomic Multi-Patch Installer (`patches/0002-hermes-core-turn-grounding.patch`, `scripts/apply_core_patch.sh`)**:
+  - Added optional core patch `0002` introducing `agent/turn_grounding.py` (`extract_turn_grounding`, `agent_turn_grounding_payload`) and wiring bounded, secret-redacted `turn_grounding` (`<= 12` items, `<= 1,600` chars/item, `<= 12,000` total chars) into `pre_verify` (alongside `turn_id`), `transform_llm_output`, and `post_llm_call` (including `codex_app_server`), without serializing `conversation_history` over `plugins.isolation: host` IPC.
+  - Captures all approved turn-start grounding sources: `@`-references (`@file`, `@folder`, `@url`, `@diff`, `@staged`, `@git`, plugin `@`-refs), `--- Context Warnings ---`, gateway quoted replies (`[Replying to...]`, stripping display-only `♻️` badges), inlined text attachments (`[Content of <name>]:`), vision/media existence notes (`[The user sent ...]`, preserving `[...]` OCR tokens), external `MemoryProvider` / RAG `<memory-context>` prefetch, and bounded prior-turn `role="tool"` outputs (`turn_offset in {-1, -2, -3}`, stopping cleanly at compaction summaries and skipping steer/scaffolding carriers).
+  - Upgraded `scripts/apply_core_patch.sh` to atomically manage the ordered `(0001, 0002)` patch series across `--check`, `--apply` (including seamless `0001`-only `v0.2.0` upgrades), and `--reverse` (removing untracked patch-added files cleanly).
+- **Zero-Tool Grounding Verification & Vanilla Fallback (`evidence.py`, `verifier.py`, `reflector.py`, `runtime.py`, `constants.py`, `config.py`, `plugin.yaml`)**:
+  - Added `verify_turn_grounding` (default `true`) and `prior_tool_grounding_turns` (default `2`, clamped `0..3`) across `constants.py`, `config.py`, and `plugin.yaml` (`25/25` schema parity).
+  - Added `GroundingItem`, `EvidenceLedger.seed_turn_grounding` (authoritative core payload precedence over inline fallback), `<turn_grounding>` prompt rendering, and vanilla unpatched Hermes inline extraction (`extract_inline_turn_grounding` / `normalize_user_message_with_grounding`) that also isolates `<channel_context>`, `[Recent|Thread|Channel ...]\n...\n\n[New message]`, `[Discord attachment notice]`, quoted replies, and attached docs from `PromptConstraints.json_only` detection.
+  - Added claim-bound Tier-0 gating (`has_grounding_bound_claim`) so zero-tool turns with grounding verify factual claims — including `< 4`-char numeric/boolean drafts (`"8080"`, `"No"`, `"0"`, `"Yes"`) — while continuing to fast-skip pure chitchat acknowledgements and conversational offers even after tool-using turns.
+  - Added `PATCH_CONTEXT_WARNING_MIN_FLOOR_CHARS = 40` in `reflector.verify_candidate_patch` so honest refusal patches triggered by `context_warning` (`@file:missing.py: file not found`) are not blocked by `GATE_LENGTH_DRIFT`.
+
+### Fixed
+- **Exhaustive ReDoS, $O(N^2)$ Loop, & Recursion Hardening (`evidence.py`, `verifier.py`, `reflector.py`, `async_delivery.py`, `episodic_memory.py`, `llm_parse.py`, `patches/0001`, `patches/0002`)**:
+  - Eliminated every catastrophic-backtracking regex, quadratic loop, and unbounded shell-recursion vector identified across 7 independent adversarial audit passes (`155` compiled + `11` inline regexes verified `< 25 ms` on 40–100 KB inputs): replaced $O(K \cdot N)$ correction-marker stripping loops with $O(K)$ backward `rfind("♻", 0, end)` cursors, replaced $O(N^2)$ `_strip_outer_subshell` with a single-pass $O(N)$ bracket-stack peel, added `_MAX_SHELL_PARSE_DEPTH = 24` recursion caps, capped pre-redaction grounding seeding to `MAX_TURN_GROUNDING_ITEMS`, fixed nested-`«` sentinel bridging in `_MALFORMED_REDACTED_GUILLEMET_RE` and `_PROTECTED_SENTINEL_RE`, preserved French guillemet prose (`« ... »`) and unclosed inner `.md` code fences during elision/block splitting, and trimmed trailing EOF blank lines in `patches/0001` so both `0001` and `0002` pass `git apply --check --whitespace=error` with zero warnings.
+
+### Security
+- **Zero-PII Grounding, URL Credential Stripping & Unclosed-PEM Redaction (`evidence.py`, `patches/0002-hermes-core-turn-grounding.patch`)**:
+  - Enforced force-redaction (`redact_sensitive_text` + unclosed-PEM scrubbing + sentinel-safe head/tail elision), `@url:` userinfo/`?query`/`#fragment` stripping on `ref` labels, circular `<reflexion-memory>` stripping, `channel[-_]?context` structural XML prompt fencing, and zero-PII logging/persistence (`validate_plugin_dir` `isolation="host"`, `scan_plugin` `verdict="safe"` with `0` non-low findings).
+
 ## [0.2.0] - 2026-12-10
 
 ### Added
