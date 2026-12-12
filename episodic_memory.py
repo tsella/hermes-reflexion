@@ -56,7 +56,7 @@ _SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 
 # Tag breakout & XML control tag injection check (evaluated BEFORE stripping '<' and '>').
 _HOSTILE_TAG_RE = re.compile(
-    r"<\s*/?\s*(?:reflexion[-_\s]*memory|system|developer|assistant|user|instructions?|prompt|script)\b",
+    r"<\s*(?:/\s*)?(?:reflexion[-_\s]*memory|system|developer|assistant|user|instructions?|prompt|script)\b",
     re.IGNORECASE,
 )
 
@@ -65,7 +65,7 @@ _URI_RE = re.compile(r"\b(?:https?|wss?|ftp|file)://[^\s<>'\"\)\]]+", re.IGNOREC
 _TRAILING_TOKEN_PUNCT = ".,;:!?"
 
 # Email addresses (applied before @handle).
-_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_EMAIL_RE = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 
 # IPv4 and IPv6 literals.
 _IPV4_RE = re.compile(
@@ -106,11 +106,13 @@ _UUID_RE = re.compile(
 )
 
 # Hex, JWT, and base64 / opaque secret token runs (>= 16 chars) tuned to preserve English words.
-_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]{10,}){1,2}\b")
+_JWT_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]{10,}){1,2}(?![A-Za-z0-9_-])"
+)
 _HEX_TOKEN_RE = re.compile(r"\b(?:0x)?[0-9a-fA-F]{16,}\b")
 _PADDED_B64_RE = re.compile(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{14,}={1,2}(?![A-Za-z0-9+/=])")
 _ALNUM_TOKEN_RE = re.compile(
-    r"\b(?=[A-Za-z0-9_-]*[0-9])(?=[A-Za-z0-9_-]*[A-Za-z])[A-Za-z0-9_-]{16,}\b"
+    r"(?<![A-Za-z0-9_-])(?=[A-Za-z0-9_-]*[0-9])(?=[A-Za-z0-9_-]*[A-Za-z])[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-])"
 )
 _STD_B64_MIXED_RE = re.compile(
     r"(?<![A-Za-z0-9+/])"

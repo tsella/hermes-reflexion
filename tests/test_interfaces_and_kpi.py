@@ -1132,3 +1132,180 @@ def test_sandbox_exports_bare_dir_empty_args_window_bounds_and_cli_exit_codes(
     assert "Export rejected:" in err_capture.err
 
 
+def test_zero_tool_grounding_kpi_evidence_items_pre_verify_turn_id_and_clobber_guard(
+    tmp_path: Path,
+) -> None:
+    """Verify P1-5 non-clobbering, P1-9 pre_verify turn_id lookup, and P2-11 evidence_item_count KPIs."""
+    settings: dict[str, Any] = {
+        "stream_mode": "reconcile",
+        "kpi_log_interval_turns": 0,
+        "prior_tool_grounding_turns": 2,
+    }
+    seen_inputs: list[str] = []
+    llm_calls = {"count": 0}
+
+    class _GroundingKpiLlm:
+        def complete_structured(self, *, purpose: str = "", input: Any = None, **_kw: Any) -> Any:
+            llm_calls["count"] += 1
+            if isinstance(input, list) and input and isinstance(input[0], dict):
+                seen_inputs.append(str(input[0].get("text") or ""))
+            if purpose == "tier2_verify":
+                return SimpleNamespace(
+                    parsed={
+                        "flagged": True,
+                        "issues": [
+                            {
+                                "code": EVIDENCE_CONTRADICTION,
+                                "confidence": 0.94,
+                                "evidence_ref": "G#1:@file:config.yaml",
+                                "fix_directive": "Report port 9090 instead of 8080.",
+                            }
+                        ],
+                    },
+                    usage={"total_tokens": 50},
+                )
+            return SimpleNamespace(
+                parsed={
+                    "reflection_lesson": "Verify port numbers against attached configuration blocks.",
+                    "patched_response": "The configured port in config.yaml is 9090, not 8080.",
+                    "corrections": ["The configured port in config.yaml is 9090 (not 8080)."],
+                },
+                usage={"total_tokens": 70},
+            )
+
+    ctx = SimpleNamespace(
+        state=SimpleNamespace(data_dir=str(tmp_path)),
+        get_config=lambda k, d=None: settings.get(k, d),
+        redact_text=lambda s, force=False: s,
+        fork_origin=lambda: "",
+        in_delegated_child=lambda: False,
+        session_source=lambda: "cli",
+        llm=_GroundingKpiLlm(),
+    )
+    rt = ReflexionRuntime(ctx, registered_hold_stream=False)
+
+    # 1. P1-5: Inline grounding seeded in on_pre_llm_call survives turn_grounding=[] and None!
+    inline_msg = (
+        "What port is in @file:config.yaml?\n\n"
+        "--- Attached Context ---\n\n"
+        "📄 @file:config.yaml (8 tokens)\n"
+        "```yaml\nport: 9090\n```"
+    )
+    rt.on_pre_llm_call(
+        session_id="s-g1",
+        turn_id="t-g1",
+        user_message=inline_msg,
+        platform="cli",
+    )
+    # P1-9: on_pre_verify with turn_id + historical prior_tool error MUST NOT nudge on historical error,
+    # and passing turn_grounding=[] MUST NOT clobber the inline attached_context item!
+    assert (
+        rt.on_pre_verify(
+            session_id="s-g1",
+            turn_id="t-g1",
+            platform="cli",
+            coding=True,
+            attempt=0,
+            final_response="8080",
+            turn_grounding=[],
+        )
+        is None
+    )
+    patched = rt.on_transform_llm_output(
+        response_text="8080",
+        session_id="s-g1",
+        turn_id="t-g1",
+        platform="cli",
+        turn_grounding=[],
+    )
+    assert patched == "The configured port in config.yaml is 9090, not 8080."
+    assert any("[G#1 source=attached_context ref=@file:config.yaml status=ok]" in inp for inp in seen_inputs)
+    rt.on_post_llm_call(session_id="s-g1", turn_id="t-g1", assistant_response=patched, platform="cli")
+    rt.on_session_end(session_id="s-g1", turn_id="t-g1", completed=True)
+
+    # 2. P1-9: Concurrent turns in different/same scope look up exact turn_id on on_pre_verify,
+    #    and historical prior_tool status="error" does NOT trigger pre_verify nudge when 0 live errors!
+    rt.on_pre_llm_call(
+        session_id="s-hist", turn_id="t-hist", user_message="Did last run pass?", platform="cli"
+    )
+    nudge_hist = rt.on_pre_verify(
+        session_id="s-hist",
+        turn_id="t-hist",
+        platform="cli",
+        coding=True,
+        attempt=0,
+        final_response="Yes, last run passed!",
+        turn_grounding=[
+            {
+                "source": "prior_tool",
+                "ref": "terminal:pytest",
+                "status": "error",
+                "turn_offset": -1,
+                "excerpt": "1 failed in 0.3s (exit_code=1)",
+            }
+        ],
+    )
+    assert nudge_hist is None  # Historical error never triggers in-turn retry nudge!
+    out_hist = rt.on_transform_llm_output(
+        response_text="The configured port in config.yaml is 8080.",
+        session_id="s-hist",
+        turn_id="t-hist",
+        platform="cli",
+    )
+    assert out_hist == "The configured port in config.yaml is 9090, not 8080."
+    rt.on_session_end(session_id="s-hist", turn_id="t-hist", completed=True)
+
+    # 3. Aborted turn with 2 inline grounding items + 1 live tool call records evidence_items == 3 (P2-11)!
+    rt.on_pre_llm_call(
+        session_id="s-abort-g",
+        turn_id="t-abort-g",
+        user_message=(
+            "Check @file:a.yaml and @file:b.yaml\n\n"
+            "--- Attached Context ---\n\n"
+            "📄 @file:a.yaml (5 tokens)\n```yaml\na: 1\n```\n\n"
+            "📄 @file:b.yaml (5 tokens)\n```yaml\nb: 2\n```"
+        ),
+        platform="cli",
+    )
+    rt.on_post_tool_call(
+        tool_name="read_file",
+        args={"path": "c.yaml"},
+        result="c: 3",
+        session_id="s-abort-g",
+        turn_id="t-abort-g",
+        status="ok",
+    )
+    rt.on_session_end(session_id="s-abort-g", turn_id="t-abort-g", interrupted=True)
+
+    # 4. prior_tool_grounding_turns=0 filters out prior_tool items -> Tier-0 fast-skips at 0 LLM calls!
+    settings["prior_tool_grounding_turns"] = 0
+    rt._cfg_cache.invalidate()
+    before_llm_count = llm_calls["count"]
+    rt.on_pre_llm_call(session_id="s-p0", turn_id="t-p0", user_message="Did it pass?", platform="cli")
+    assert (
+        rt.on_transform_llm_output(
+            response_text="Yes, the test suite passed!",
+            session_id="s-p0",
+            turn_id="t-p0",
+            platform="cli",
+            turn_grounding=[
+                {
+                    "source": "prior_tool",
+                    "ref": "terminal:pytest",
+                    "status": "error",
+                    "turn_offset": -1,
+                    "excerpt": "1 failed",
+                }
+            ],
+        )
+        is None
+    )
+    rt.on_session_end(session_id="s-p0", turn_id="t-p0", completed=True)
+    assert llm_calls["count"] == before_llm_count
+
+    rows = read_jsonl_tail(tmp_path / "telemetry.jsonl", limit=10)
+    assert len(rows) == 4
+    assert [r["evidence_items"] for r in rows] == [1, 1, 3, 0]
+    snap = TelemetryManager(tmp_path).read_snapshot()
+    assert verify_kpi_partition(snap["kpis"]) is True
+    rt.close()

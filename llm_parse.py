@@ -38,8 +38,8 @@ _UNEXPECTED_KWARG_RE: Final[re.Pattern[str]] = re.compile(
     r"unexpected keyword argument\s+['\"`]([A-Za-z_][A-Za-z0-9_]*)['\"`]"
 )
 _JSON_FENCE_RE: Final[re.Pattern[str]] = re.compile(
-    r"```(?:json)?\s*(.*?)```",
-    re.DOTALL | re.IGNORECASE,
+    r"```(?:json)?([\s\S]*?)```",
+    re.IGNORECASE,
 )
 _THINK_OPEN_AT_POS_RE: Final[re.Pattern[str]] = re.compile(
     r"<(think(?:ing)?)(?=$|[\s>/])[^>]*>?",

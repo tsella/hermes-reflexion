@@ -36,6 +36,10 @@ DEFAULT_MIN_TOOL_CALLS_FOR_LLM: Final[int] = 1
 MIN_MIN_TOOL_CALLS_FOR_LLM: Final[int] = 0
 MAX_MIN_TOOL_CALLS_FOR_LLM: Final[int] = 10
 DEFAULT_VERIFY_TOOLLESS_TURNS: Final[bool] = False
+DEFAULT_VERIFY_TURN_GROUNDING: Final[bool] = True
+DEFAULT_PRIOR_TOOL_GROUNDING_TURNS: Final[int] = 2
+MIN_PRIOR_TOOL_GROUNDING_TURNS: Final[int] = 0
+MAX_PRIOR_TOOL_GROUNDING_TURNS: Final[int] = 3
 DEFAULT_FLAG_CONFIDENCE_THRESHOLD: Final[float] = 0.75
 MIN_FLAG_CONFIDENCE_THRESHOLD: Final[float] = 0.50
 MAX_FLAG_CONFIDENCE_THRESHOLD: Final[float] = 0.99
@@ -97,12 +101,31 @@ CIRCUIT_BREAKER_COOLDOWN_SECONDS: Final[float] = 60.0
 CONFIG_CACHE_TTL_SECONDS: Final[float] = 2.0
 
 MAX_EVIDENCE_ITEMS_PER_TURN: Final[int] = 24
+MAX_TURN_GROUNDING_ITEMS: Final[int] = 12
+MAX_GROUNDING_REF_CHARS: Final[int] = 80
 MAX_EVIDENCE_EXCERPT_CHARS: Final[int] = 1600
 MAX_TOTAL_EVIDENCE_PROMPT_CHARS: Final[int] = 12000
 MAX_CLAIMS_EVALUATED: Final[int] = 8
 
+TURN_GROUNDING_SOURCES: Final[frozenset[str]] = frozenset({
+    "attached_context",
+    "context_warning",
+    "quoted_reply",
+    "inlined_attachment",
+    "media_note",
+    "memory_prefetch",
+    "prior_tool",
+})
+PRIMARY_TURN_GROUNDING_SOURCES: Final[frozenset[str]] = frozenset({
+    "attached_context",
+    "context_warning",
+    "inlined_attachment",
+})
+
 PATCH_MIN_LENGTH_RATIO: Final[float] = 0.25
 PATCH_MAX_LENGTH_RATIO: Final[float] = 2.5
+PATCH_MAX_LENGTH_FLOOR_EXTRA_CHARS: Final[int] = 280
+PATCH_CONTEXT_WARNING_MIN_FLOOR_CHARS: Final[int] = 40
 
 DEFAULT_MEMORY_WINDOW_OMEGA: Final[int] = 3
 MAX_MEMORY_WINDOW_OMEGA: Final[int] = 5

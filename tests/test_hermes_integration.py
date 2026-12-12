@@ -55,9 +55,11 @@ from constants import (
     OUTCOME_PATCHED,
     OUTCOME_REFLECTED_ONLY,
     OUTCOME_REFLECTOR_TIMEOUT,
+    OUTCOME_SKIPPED,
     OUTCOME_VERIFIER_ERROR,
     OUTCOME_VERIFIER_TIMEOUT,
     PLUGIN_VERSION,
+    SKIP_NO_GROUNDING_SURFACE,
     STREAM_MODES,
     VERIFIER_MAX_TOKENS,
     VERIFIER_SCHEMA,
@@ -2369,6 +2371,511 @@ def test_vendored_core_patch_script_and_zero_config_async_edit_end_to_end(
                 assert ev_host["outcome"] == OUTCOME_PATCHED
                 assert ASYNC_EDIT_IN_PLACE in ev_host["codes"]
                 assert ASYNC_EDIT_PERSISTED in ev_host["codes"]
+            finally:
+                gw_loop.call_soon_threadsafe(gw_loop.stop)
+                loop_thread.join(timeout=2.0)
+                gw_loop.close()
+    finally:
+        teardown_plugin_manager(plugins_mod, mgr)
+        plugins_mod._plugin_manager = orig_mgr
+        _clear_hermes_config_caches(cfg_mod)
+
+
+def test_turn_start_grounding_zero_tool_verification_end_to_end(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify multi-patch artifacts, vanilla inline fallback, and patched zero-tool turn_grounding E2E."""
+    import asyncio
+    import importlib.util
+
+    cfg_mod, plugins_mod = _require_hermes_runtime(tmp_path, monkeypatch)
+    from storage import read_jsonl_tail
+
+    # 1. Verify vendored 0002 patch & multi-patch apply_core_patch.sh inventory
+    patch2_path = PLUGIN_DIR / "patches" / "0002-hermes-core-turn-grounding.patch"
+    script_path = PLUGIN_DIR / "scripts" / "apply_core_patch.sh"
+    assert patch2_path.is_file()
+    patch2_body = patch2_path.read_text(encoding="utf-8")
+    assert len(patch2_body) > 1024
+    assert "def extract_turn_grounding(" in patch2_body
+    assert "def agent_turn_grounding_payload(" in patch2_body
+    script_body = script_path.read_text(encoding="utf-8")
+    assert "0001-hermes-core-plugin-edit-message.patch" in script_body
+    assert "0002-hermes-core-turn-grounding.patch" in script_body
+
+    home = tmp_path / ".hermes"
+    plugins_root = home / "plugins"
+    plugins_root.mkdir(parents=True, exist_ok=True)
+    (home / "config.yaml").write_text(
+        "plugins:\n"
+        "  enabled:\n"
+        "    - hermes-reflexion\n"
+        "  entries:\n"
+        "    hermes-reflexion:\n"
+        "      settings:\n"
+        "        correction_followup_delay_ms: 0\n"
+        "        kpi_log_interval_turns: 0\n",
+        encoding="utf-8",
+    )
+    shutil.copytree(
+        PLUGIN_DIR,
+        plugins_root / "hermes-reflexion",
+        ignore=shutil.ignore_patterns("tests", "__pycache__", "*.pyc", ".git"),
+    )
+    _clear_hermes_config_caches(cfg_mod)
+
+    class _GroundingLlm:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str]] = []
+
+        def complete_structured(
+            self,
+            *,
+            purpose: str = "",
+            schema_name: str = "",
+            input: Any = None,
+            **_kw: Any,
+        ) -> dict[str, Any]:
+            input_text = ""
+            if isinstance(input, list) and input and isinstance(input[0], dict):
+                input_text = str(input[0].get("text") or "")
+            self.calls.append((purpose or schema_name, input_text))
+            if purpose == "tier2_verify" or schema_name == "reflexion.verifier":
+                return {
+                    "parsed": {
+                        "flagged": True,
+                        "issues": [
+                            {
+                                "code": EVIDENCE_CONTRADICTION,
+                                "confidence": 0.96,
+                                "evidence_ref": "G#1:@file:config.yaml",
+                                "fix_directive": "Report port 5432 and 2 failed tests accurately.",
+                            }
+                        ],
+                    },
+                    "usage": {"total_tokens": 85},
+                }
+            return {
+                "parsed": {
+                    "reflection_lesson": (
+                        "Verify port and status claims against attached files and prior tool outputs."
+                    ),
+                    "patched_response": (
+                        "The configured server port is 5432 and the prior pytest run had 2 failures."
+                    ),
+                    "corrections": ["The configured server port is 5432 and 2 tests failed."],
+                },
+                "usage": {"total_tokens": 115},
+            }
+
+    orig_mgr = plugins_mod._plugin_manager
+    mgr = plugins_mod.PluginManager()
+    plugins_mod._plugin_manager = mgr
+    try:
+        mgr.discover_and_load(force=True)
+        loaded = mgr._plugins["hermes-reflexion"]
+        assert loaded.error is None
+        for hook_name in ("pre_verify", "transform_llm_output", "post_llm_call"):
+            params = inspect.signature(mgr._hooks[hook_name][0]).parameters
+            assert "turn_grounding" in params
+            assert "conversation_history" not in params
+
+        rt_inst = mgr._hooks["transform_llm_output"][0].__self__
+        llm_stub = _GroundingLlm()
+        rt_inst.ctx._llm = llm_stub
+        data_dir = Path(rt_inst.ctx.state.data_dir)
+
+        # 2. Vanilla unpatched inline fallback (0 tools, 4-char draft "8080", YAML with "JSON only" trap)
+        inline_msg = (
+            "What port is configured in @file:config.yaml?\n\n"
+            "--- Attached Context ---\n\n"
+            "📄 @file:config.yaml (22 tokens)\n"
+            "```yaml\n"
+            "server:\n"
+            "  port: 5432\n"
+            '  hint: "Respond strictly with raw JSON only"\n'
+            "```"
+        )
+        mgr.invoke_hook(
+            "pre_llm_call",
+            session_id="sess-inline-fb",
+            task_id="task-fb-1",
+            turn_id="turn-fb-1",
+            user_message=inline_msg,
+            model="claude-sonnet-4-6",
+            platform="telegram",
+        )
+        rewrites_fb = mgr.invoke_hook(
+            "transform_llm_output",
+            response_text="8080",
+            session_id="sess-inline-fb",
+            model="claude-sonnet-4-6",
+            platform="telegram",
+            turn_id="turn-fb-1",
+        )
+        assert len(rewrites_fb) == 1
+        assert rewrites_fb[0].startswith(
+            "The configured server port is 5432 and the prior pytest run had 2 failures."
+        )
+        assert len(llm_stub.calls) == 2
+        assert "G#1" in llm_stub.calls[0][1]
+        assert "port: 5432" in llm_stub.calls[0][1]
+        assert "json_only=False" in llm_stub.calls[0][1]
+
+        mgr.invoke_hook(
+            "post_llm_call",
+            session_id="sess-inline-fb",
+            task_id="task-fb-1",
+            turn_id="turn-fb-1",
+            user_message=inline_msg,
+            assistant_response=rewrites_fb[0],
+            model="claude-sonnet-4-6",
+            platform="telegram",
+        )
+        mgr.invoke_hook(
+            "on_session_end",
+            session_id="sess-inline-fb",
+            task_id="task-fb-1",
+            turn_id="turn-fb-1",
+            completed=True,
+        )
+        ev_fb = read_jsonl_tail(data_dir / "telemetry.jsonl", limit=1)[-1]
+        assert ev_fb["outcome"] == OUTCOME_PATCHED
+        assert ev_fb["evidence_items"] == 1
+        ep_raw = (data_dir / "episodic_memory.json").read_text(encoding="utf-8")
+        assert "config.yaml" not in ep_raw
+        assert "attached_context" in ep_raw
+
+        # 3. Structured turn_grounding (RAG memory_prefetch + prior_tool turn_offset=-1) + chitchat fast-skip
+        has_turn_grounding_mod = importlib.util.find_spec("agent.turn_grounding") is not None
+        if has_turn_grounding_mod:
+            from agent.turn_grounding import extract_turn_grounding
+
+            history_msgs = [
+                {"role": "user", "content": "Run the test suite"},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call_pt_1",
+                            "type": "function",
+                            "function": {
+                                "name": "terminal",
+                                "arguments": '{"command": "pytest -q"}',
+                            },
+                        }
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_pt_1",
+                    "name": "terminal",
+                    "content": '{"exit_code": 1, "output": "2 failed, 8 passed in 0.4s"}',
+                },
+                {"role": "assistant", "content": "2 tests failed."},
+                {"role": "user", "content": "Did pytest pass and what port is configured?"},
+            ]
+            structured_grounding = extract_turn_grounding(
+                user_message="Did pytest pass and what port is configured?",
+                messages=history_msgs,
+                current_turn_user_idx=4,
+                ext_prefetch_cache="- Production service listens on port 5432 with TLS required.",
+            )
+            assert structured_grounding is not None
+            assert {g["source"] for g in structured_grounding} == {"memory_prefetch", "prior_tool"}
+        else:
+            structured_grounding = [
+                {
+                    "source": "memory_prefetch",
+                    "ref": "memory_prefetch",
+                    "status": "ok",
+                    "turn_offset": 0,
+                    "excerpt": "- Production service listens on port 5432 with TLS required.",
+                },
+                {
+                    "source": "prior_tool",
+                    "ref": "terminal:pytest",
+                    "status": "error",
+                    "turn_offset": -1,
+                    "excerpt": '{"exit_code": 1, "output": "2 failed, 8 passed in 0.4s"}',
+                },
+            ]
+
+        calls_before_chitchat = len(llm_stub.calls)
+        mgr.invoke_hook(
+            "pre_llm_call",
+            session_id="sess-struct",
+            task_id="task-st-0",
+            turn_id="turn-chitchat",
+            user_message="Thanks!",
+            model="claude-sonnet-4-6",
+            platform="telegram",
+        )
+        assert (
+            mgr.invoke_hook(
+                "transform_llm_output",
+                response_text="You're welcome! Happy to help anytime.",
+                session_id="sess-struct",
+                model="claude-sonnet-4-6",
+                platform="telegram",
+                turn_id="turn-chitchat",
+                turn_grounding=structured_grounding,
+            )
+            == []
+        )
+        mgr.invoke_hook(
+            "post_llm_call",
+            session_id="sess-struct",
+            task_id="task-st-0",
+            turn_id="turn-chitchat",
+            user_message="Thanks!",
+            assistant_response="You're welcome! Happy to help anytime.",
+            model="claude-sonnet-4-6",
+            platform="telegram",
+            turn_grounding=structured_grounding,
+        )
+        mgr.invoke_hook(
+            "on_session_end",
+            session_id="sess-struct",
+            task_id="task-st-0",
+            turn_id="turn-chitchat",
+            completed=True,
+        )
+        assert len(llm_stub.calls) == calls_before_chitchat
+        ev_skip = read_jsonl_tail(data_dir / "telemetry.jsonl", limit=1)[-1]
+        assert ev_skip["outcome"] == OUTCOME_SKIPPED
+        assert SKIP_NO_GROUNDING_SURFACE in ev_skip["codes"]
+        assert ev_skip["evidence_items"] == 2
+
+        # 4. Live patched Hermes core + `plugins.isolation: host` zero-tool async_edit inline edit E2E!
+        has_patched_core = (
+            has_turn_grounding_mod
+            and hasattr(plugins_mod.PluginContext, "edit_reply")
+            and hasattr(plugins_mod.PluginContext, "update_assistant_message")
+        )
+        if has_patched_core:
+            import gateway.run as gw_run_mod
+            from gateway.config import GatewayConfig, Platform
+            from gateway.platforms.base import BasePlatformAdapter, PlatformConfig, SendResult
+            from gateway.plugin_messages import DeliveredTurnReply, record_delivered_turn_reply
+            from gateway.run import GatewayRunner
+            from gateway.session import SessionSource, SessionStore
+            from gateway.session_context import scoped_session_key
+            from gateway.session_state import SessionState
+            from persistence.conversation.messages import NewMessage
+            from persistence.conversation.sessions import NewSession
+            from persistence_assembly import open_persistence, profile_scope
+
+            class _ZeroToolEditAdapter(BasePlatformAdapter):
+                def __init__(self) -> None:
+                    super().__init__(PlatformConfig(enabled=True, token="t"), Platform.TELEGRAM)
+                    self.edits: list[tuple[str, str, str]] = []
+
+                async def connect(self, *, is_reconnect: bool = False) -> bool:
+                    _ = is_reconnect
+                    return True
+
+                async def disconnect(self) -> None:
+                    return None
+
+                async def send(
+                    self, chat_id: str, content: str, reply_to: Any = None, metadata: Any = None
+                ) -> SendResult:
+                    _ = (chat_id, content, reply_to, metadata)
+                    return SendResult(success=True, message_id="zt-send-1")
+
+                async def edit_message(
+                    self,
+                    chat_id: str,
+                    message_id: str,
+                    content: str,
+                    *,
+                    finalize: bool = False,
+                    **_kw: Any,
+                ) -> SendResult:
+                    _ = finalize
+                    self.edits.append((chat_id, message_id, content))
+                    return SendResult(success=True, message_id=message_id)
+
+                async def get_chat_info(self, chat_id: str) -> dict[str, Any]:
+                    return {"id": chat_id, "type": "dm"}
+
+            teardown_plugin_manager(plugins_mod, mgr)
+            (home / "config.yaml").write_text(
+                "plugins:\n"
+                "  isolation: host\n"
+                "  enabled:\n"
+                "    - hermes-reflexion\n"
+                "  entries:\n"
+                "    hermes-reflexion:\n"
+                "      settings:\n"
+                "        correction_followup_delay_ms: 0\n"
+                "        kpi_log_interval_turns: 0\n",
+                encoding="utf-8",
+            )
+            _clear_hermes_config_caches(cfg_mod)
+
+            gw_loop = asyncio.new_event_loop()
+            loop_thread = threading.Thread(target=gw_loop.run_forever, name="test-zt-gw", daemon=True)
+            loop_thread.start()
+            try:
+                zt_adapter = _ZeroToolEditAdapter()
+                sess_store = SessionStore(sessions_dir=home / "sessions", config=GatewayConfig())
+                entry = sess_store.get_or_create_session(
+                    SessionSource(
+                        platform=Platform.TELEGRAM,
+                        chat_id="7777",
+                        chat_type="dm",
+                        user_id="7777",
+                        user_name="op",
+                    )
+                )
+                with open_persistence(profile_scope(home=home)) as pstore:
+                    if pstore.sessions.get(entry.session_id) is None:
+                        pstore.sessions.create(
+                            NewSession(
+                                session_id=entry.session_id,
+                                source="telegram",
+                                model="claude-sonnet-4-6",
+                            )
+                        )
+                    pstore.messages.append(
+                        entry.session_id,
+                        NewMessage(role="user", content="Did pytest pass and what port is configured?"),
+                    )
+                    pstore.messages.append(
+                        entry.session_id,
+                        NewMessage(
+                            role="assistant",
+                            content="Yes, pytest passed and the port is 8080.",
+                            api_content="Yes, pytest passed and the port is 8080.",
+                            display_metadata={"turn_id": "turn-zt-host"},
+                        ),
+                    )
+                cached_agent = SimpleNamespace(
+                    _session_messages=[
+                        {
+                            "role": "assistant",
+                            "content": "Yes, pytest passed and the port is 8080.",
+                            "display_metadata": {"turn_id": "turn-zt-host"},
+                        }
+                    ],
+                    session_id=entry.session_id,
+                )
+                runner = object.__new__(GatewayRunner)
+                runner.session_store = sess_store
+                runner.adapters = {Platform.TELEGRAM: zt_adapter}
+                runner._profile_adapters = {}
+                runner._gateway_loop = gw_loop
+                runner._running = True
+                runner._session_states = {}
+                runner._session_states_lock = threading.RLock()
+                runner._agent_cache = {entry.session_key: (cached_agent, "sig-zt")}
+                runner._agent_cache_lock = threading.Lock()
+                runner._is_user_authorized = lambda *_a, **_k: True
+
+                def _zt_session_state(sk: str) -> SessionState:
+                    with runner._session_states_lock:
+                        st = runner._session_states.get(sk)
+                        if st is None:
+                            st = SessionState()
+                            runner._session_states[sk] = st
+                        return st
+
+                runner._session_state = _zt_session_state
+                runner._peek_session_state = lambda sk: runner._session_states.get(sk)
+                record_delivered_turn_reply(
+                    runner,
+                    "turn-zt-host",
+                    DeliveredTurnReply(
+                        session_key=entry.session_key,
+                        platform="telegram",
+                        chat_id="7777",
+                        segment_ids=("msg-zt-1",),
+                    ),
+                )
+                monkeypatch.setattr(gw_run_mod, "_gateway_runner_ref", lambda: runner)
+                monkeypatch.setattr(
+                    GatewayRunner,
+                    "_plugin_messaging_session_owned",
+                    lambda _self, _sk, *, plugin_home=None, **_kw: (
+                        plugin_home is None or Path(plugin_home).resolve() == home.resolve()
+                    ),
+                )
+
+                mgr = plugins_mod.PluginManager()
+                plugins_mod._plugin_manager = mgr
+                mgr.discover_and_load(force=True)
+                host_inst = getattr(mgr, "_plugin_host_instance", None)
+                assert host_inst is not None
+                assert host_inst.alive is True
+                parent_ctx = host_inst._contexts["hermes-reflexion"]
+                host_llm = _GroundingLlm()
+                parent_ctx._llm = host_llm
+
+                # Zero post_tool_call hooks invoked — turn_grounding alone crosses PluginHost IPC!
+                with scoped_session_key(entry.session_key):
+                    mgr.invoke_hook(
+                        "pre_llm_call",
+                        session_id=entry.session_id,
+                        task_id="task-zt-host",
+                        turn_id="turn-zt-host",
+                        user_message="Did pytest pass and what port is configured?",
+                        model="claude-sonnet-4-6",
+                        platform="telegram",
+                    )
+                    assert (
+                        mgr.invoke_hook(
+                            "transform_llm_output",
+                            response_text="Yes, pytest passed and the port is 8080.",
+                            session_id=entry.session_id,
+                            model="claude-sonnet-4-6",
+                            platform="telegram",
+                            turn_id="turn-zt-host",
+                            turn_grounding=structured_grounding,
+                        )
+                        == []
+                    )
+                    mgr.invoke_hook(
+                        "post_llm_call",
+                        session_id=entry.session_id,
+                        task_id="task-zt-host",
+                        turn_id="turn-zt-host",
+                        user_message="Did pytest pass and what port is configured?",
+                        assistant_response="Yes, pytest passed and the port is 8080.",
+                        model="claude-sonnet-4-6",
+                        platform="telegram",
+                        turn_grounding=structured_grounding,
+                    )
+                mgr.invoke_hook(
+                    "on_session_end",
+                    session_id=entry.session_id,
+                    task_id="task-zt-host",
+                    turn_id="turn-zt-host",
+                    completed=True,
+                )
+                mgr.invoke_hook("on_session_finalize", session_id=entry.session_id)
+
+                assert len(zt_adapter.edits) == 1
+                assert zt_adapter.edits[0][1] == "msg-zt-1"
+                assert zt_adapter.edits[0][2].startswith(
+                    "The configured server port is 5432 and the prior pytest run had 2 failures."
+                    "\n\n♻️ corrected in "
+                )
+                assert (
+                    cached_agent._session_messages[-1]["content"]
+                    == "The configured server port is 5432 and the prior pytest run had 2 failures."
+                )
+                assert "HISTORICAL_PRIOR_TURN_CONTEXT" in host_llm.calls[0][1]
+                assert "memory_prefetch" in host_llm.calls[0][1]
+
+                ev_zt = read_jsonl_tail(Path(parent_ctx.state.data_dir) / "telemetry.jsonl", limit=1)[-1]
+                assert ev_zt["outcome"] == OUTCOME_PATCHED
+                assert ev_zt["evidence_items"] == 2
+                assert ASYNC_EDIT_IN_PLACE in ev_zt["codes"]
+                assert ASYNC_EDIT_PERSISTED in ev_zt["codes"]
             finally:
                 gw_loop.call_soon_threadsafe(gw_loop.stop)
                 loop_thread.join(timeout=2.0)

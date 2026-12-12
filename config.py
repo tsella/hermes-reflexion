@@ -125,6 +125,8 @@ class ReflexionConfig:
     max_reflexion_iterations: int = _c.DEFAULT_MAX_REFLEXION_ITERATIONS
     min_tool_calls_for_llm: int = _c.DEFAULT_MIN_TOOL_CALLS_FOR_LLM
     verify_toolless_turns: bool = _c.DEFAULT_VERIFY_TOOLLESS_TURNS
+    verify_turn_grounding: bool = _c.DEFAULT_VERIFY_TURN_GROUNDING
+    prior_tool_grounding_turns: int = _c.DEFAULT_PRIOR_TOOL_GROUNDING_TURNS
     flag_confidence_threshold: float = _c.DEFAULT_FLAG_CONFIDENCE_THRESHOLD
     total_budget_ms: int = _c.DEFAULT_TOTAL_BUDGET_MS
     verifier_timeout_ms: int = _c.DEFAULT_VERIFIER_TIMEOUT_MS
@@ -183,6 +185,21 @@ class ReflexionConfig:
             self,
             "verify_toolless_turns",
             _as_bool(self.verify_toolless_turns, _c.DEFAULT_VERIFY_TOOLLESS_TURNS),
+        )
+        object.__setattr__(
+            self,
+            "verify_turn_grounding",
+            _as_bool(self.verify_turn_grounding, _c.DEFAULT_VERIFY_TURN_GROUNDING),
+        )
+        object.__setattr__(
+            self,
+            "prior_tool_grounding_turns",
+            _as_int(
+                self.prior_tool_grounding_turns,
+                _c.DEFAULT_PRIOR_TOOL_GROUNDING_TURNS,
+                minimum=_c.MIN_PRIOR_TOOL_GROUNDING_TURNS,
+                maximum=_c.MAX_PRIOR_TOOL_GROUNDING_TURNS,
+            ),
         )
         object.__setattr__(
             self,
@@ -362,6 +379,12 @@ class ReflexionConfig:
             ),
             verify_toolless_turns=_read_ctx_setting(
                 ctx, "verify_toolless_turns", _c.DEFAULT_VERIFY_TOOLLESS_TURNS
+            ),
+            verify_turn_grounding=_read_ctx_setting(
+                ctx, "verify_turn_grounding", _c.DEFAULT_VERIFY_TURN_GROUNDING
+            ),
+            prior_tool_grounding_turns=_read_ctx_setting(
+                ctx, "prior_tool_grounding_turns", _c.DEFAULT_PRIOR_TOOL_GROUNDING_TURNS
             ),
             flag_confidence_threshold=_read_ctx_setting(
                 ctx, "flag_confidence_threshold", _c.DEFAULT_FLAG_CONFIDENCE_THRESHOLD

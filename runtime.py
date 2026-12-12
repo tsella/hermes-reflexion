@@ -78,6 +78,7 @@ EvidenceLedger = _ev.EvidenceLedger
 PromptConstraints = _ev.PromptConstraints
 bridge_redact = _ev.bridge_redact
 normalize_user_message = _ev.normalize_user_message
+normalize_user_message_with_grounding = _ev.normalize_user_message_with_grounding
 _extract_llm_total_tokens = _lp._extract_llm_total_tokens
 _normalize_structured_payload = _lp._normalize_structured_payload
 _recover_or_classify_structured_output = _lp._recover_or_classify_structured_output
@@ -591,7 +592,9 @@ class ReflexionRuntime:
             eff_turn_id = turn_state.turn_id
             eff_pre_verify = turn_state.pre_verify_nudged
             eff_evidence = (
-                turn_state.ledger.tool_call_count if evidence_items is None else int(evidence_items)
+                turn_state.ledger.evidence_item_count
+                if evidence_items is None
+                else int(evidence_items)
             )
             cfg = turn_state.cached_cfg.cfg
             data_dir = turn_state.data_dir
@@ -629,7 +632,7 @@ class ReflexionRuntime:
         for stale in turns:
             with stale.lock:
                 overhead_ms = stale.plugin_overhead_ms
-                ev_count = stale.ledger.tool_call_count
+                ev_count = stale.ledger.evidence_item_count
             self._settle_turn(
                 stale,
                 outcome=_c.OUTCOME_SKIPPED,
@@ -1003,6 +1006,7 @@ class ReflexionRuntime:
         if not skip_tier0:
             t0_decision = evaluate_tier0(
                 fenced_response=fenced_response,
+                user_text=user_text,
                 constraints=constraints,
                 ledger=ledger_snap,
                 cfg=cfg,
@@ -1018,7 +1022,7 @@ class ReflexionRuntime:
                     outcome=_c.OUTCOME_SKIPPED,
                     reason_codes=(t0_decision.skip_code or _c.SKIP_NO_GROUNDING_SURFACE,),
                     total_ms=total_ms,
-                    evidence_items=ledger_snap.tool_call_count,
+                    evidence_items=ledger_snap.evidence_item_count,
                 )
                 return None
 
@@ -1073,7 +1077,7 @@ class ReflexionRuntime:
                 verifier_ms=verdict.verifier_ms,
                 iter_ms=prior_iter_ms,
                 total_ms=total_ms,
-                evidence_items=ledger_snap.tool_call_count,
+                evidence_items=ledger_snap.evidence_item_count,
                 aux_tokens=verdict.aux_tokens,
             )
             return None
@@ -1088,7 +1092,7 @@ class ReflexionRuntime:
                 verifier_ms=verdict.verifier_ms,
                 iter_ms=prior_iter_ms,
                 total_ms=total_ms,
-                evidence_items=ledger_snap.tool_call_count,
+                evidence_items=ledger_snap.evidence_item_count,
                 aux_tokens=verdict.aux_tokens,
             )
             return None
@@ -1106,7 +1110,7 @@ class ReflexionRuntime:
                     verifier_ms=verdict.verifier_ms,
                     iter_ms=prior_iter_ms,
                     total_ms=total_ms,
-                    evidence_items=ledger_snap.tool_call_count,
+                    evidence_items=ledger_snap.evidence_item_count,
                     aux_tokens=verdict.aux_tokens,
                     aux_stage_timeouts=aux_timeouts,
                 )
@@ -1119,7 +1123,7 @@ class ReflexionRuntime:
                     verifier_ms=verdict.verifier_ms,
                     iter_ms=prior_iter_ms,
                     total_ms=total_ms,
-                    evidence_items=ledger_snap.tool_call_count,
+                    evidence_items=ledger_snap.evidence_item_count,
                     aux_tokens=verdict.aux_tokens,
                     aux_stage_timeouts=aux_timeouts,
                 )
@@ -1224,7 +1228,7 @@ class ReflexionRuntime:
             base_codes = tuple(patch_outcome.reason_codes)
             ver_t1_ms = verdict.tier1_ms
             ver_t2_ms = verdict.verifier_ms
-            ev_count = ledger_snap.tool_call_count
+            ev_count = ledger_snap.evidence_item_count
 
             def _deferred_settle(
                 delivered_ok: bool,
@@ -1262,7 +1266,7 @@ class ReflexionRuntime:
             verifier_ms=verdict.verifier_ms,
             iter_ms=combined_iters,
             total_ms=total_ms,
-            evidence_items=ledger_snap.tool_call_count,
+            evidence_items=ledger_snap.evidence_item_count,
             aux_tokens=total_aux_tokens,
             aux_stage_timeouts=aux_timeouts,
         )
@@ -1333,7 +1337,7 @@ class ReflexionRuntime:
                 outcome=_c.OUTCOME_SKIPPED,
                 reason_codes=(SKIP_ASYNC_QUEUE_SATURATED,),
                 total_ms=prior_overhead_ms,
-                evidence_items=scrubbed_ledger.tool_call_count,
+                evidence_items=scrubbed_ledger.evidence_item_count,
             )
             return
 
@@ -1437,7 +1441,7 @@ class ReflexionRuntime:
                     outcome=_c.OUTCOME_VERIFIER_ERROR,
                     reason_codes=(_c.ERR_LLM_PROVIDER_ERROR,),
                     total_ms=total_ms,
-                    evidence_items=scrubbed_ledger.tool_call_count,
+                    evidence_items=scrubbed_ledger.evidence_item_count,
                 )
                 return None
 
@@ -1456,7 +1460,7 @@ class ReflexionRuntime:
                 outcome=_c.OUTCOME_SKIPPED,
                 reason_codes=(SKIP_ASYNC_QUEUE_SATURATED,),
                 total_ms=prior_overhead_ms,
-                evidence_items=scrubbed_ledger.tool_call_count,
+                evidence_items=scrubbed_ledger.evidence_item_count,
             )
             return
 
@@ -1475,7 +1479,7 @@ class ReflexionRuntime:
                     outcome=_c.OUTCOME_SKIPPED,
                     reason_codes=(_c.SKIP_ABORTED_OR_EMPTY,),
                     total_ms=prior_overhead_ms,
-                    evidence_items=scrubbed_ledger.tool_call_count,
+                    evidence_items=scrubbed_ledger.evidence_item_count,
                 )
 
         fut.add_done_callback(_on_done)
@@ -1577,7 +1581,9 @@ class ReflexionRuntime:
         clean_plat = (platform or "").strip() or "cli"
         clean_model = (model or "").strip()
 
-        user_text, constraints = normalize_user_message(user_message)
+        user_text, constraints, inline_grounding = normalize_user_message_with_grounding(
+            user_message
+        )
         turn_key = self._make_turn_key(
             scope,
             turn_id=clean_turn,
@@ -1602,6 +1608,12 @@ class ReflexionRuntime:
             in_delegated_child=in_child,
             effective_stream_mode=eff_mode,
         )
+        if cfg.verify_turn_grounding and inline_grounding:
+            new_state.ledger.seed_turn_grounding(
+                inline_grounding,
+                authoritative=False,
+                max_prior_turns=cfg.prior_tool_grounding_turns,
+            )
 
         evicted_unsettled = self._register_turn(new_state)
         if evicted_unsettled:
@@ -1714,23 +1726,30 @@ class ReflexionRuntime:
         self,
         *,
         session_id: str = "",
+        turn_id: str = "",
         platform: str = "",
         model: str = "",
         coding: bool = False,
         attempt: int = 0,
         final_response: str = "",
+        turn_grounding: Any = None,
     ) -> dict[str, str] | None:
         """4. In-turn stop gate: nudge Actor once on unresolved test/tool error (P1-D, P2-2)."""
         t0_ns = time.perf_counter_ns()
         clean_sess = (session_id or "").strip()
-        if not clean_sess or attempt != 0:
+        clean_turn = (turn_id or "").strip()
+        if (not clean_sess and not clean_turn) or attempt != 0:
             return None
         if not (bool(coding) or self.registered_hold_stream):
             return None
 
         data_dir = self._data_dir()
         scope = _scope_key(data_dir)
-        turn_state = self._lookup_turn_by_session(scope, clean_sess)
+        turn_state = (
+            self._lookup_turn(scope, turn_id=clean_turn, session_id=clean_sess)
+            if clean_turn
+            else self._lookup_turn_by_session(scope, clean_sess)
+        )
         if turn_state is None or bool(self._safe_fork_origin()):
             return None
 
@@ -1745,6 +1764,12 @@ class ReflexionRuntime:
                 turn_state.platform = str(platform).strip()
             if model and not turn_state.model:
                 turn_state.model = str(model).strip()
+            if cfg.verify_turn_grounding and turn_grounding is not None:
+                turn_state.ledger.seed_turn_grounding(
+                    turn_grounding,
+                    authoritative=True,
+                    max_prior_turns=cfg.prior_tool_grounding_turns,
+                )
             eff_plat = turn_state.platform or "cli"
             saved_eff_mode = turn_state.effective_stream_mode
             ledger_snap = turn_state.ledger.snapshot()
@@ -1832,6 +1857,7 @@ class ReflexionRuntime:
         model: str = "",
         platform: str = "",
         turn_id: str = "",
+        turn_grounding: Any = None,
     ) -> str | None:
         """5. Primary pre-persistence verification & remediation seam (Plan §4, §5)."""
         t0_ns = time.perf_counter_ns()
@@ -1918,6 +1944,12 @@ class ReflexionRuntime:
                     turn_state.model = model.strip()
                 if session_id and not turn_state.session_id:
                     turn_state.session_id = session_id.strip()
+                if cfg.verify_turn_grounding and turn_grounding is not None:
+                    turn_state.ledger.seed_turn_grounding(
+                        turn_grounding,
+                        authoritative=True,
+                        max_prior_turns=cfg.prior_tool_grounding_turns,
+                    )
                 eff_platform = turn_state.platform
                 already_settled = turn_state.settled
 
@@ -2012,6 +2044,7 @@ class ReflexionRuntime:
         assistant_response: str = "",
         model: str = "",
         platform: str = "",
+        turn_grounding: Any = None,
     ) -> None:
         """6. Post-turn hook: dispatch pre-redacted ``async_audit``/``async_edit`` jobs or settle fallback."""
         t0_ns = time.perf_counter_ns()
@@ -2036,7 +2069,9 @@ class ReflexionRuntime:
             clean_sess = (session_id or "").strip()
             clean_turn = (turn_id or "").strip()
             clean_task = (task_id or "").strip()
-            user_text, constraints = normalize_user_message(user_message)
+            user_text, constraints, inline_grounding = normalize_user_message_with_grounding(
+                user_message
+            )
             turn_state = _TurnState(
                 scope_key=scope,
                 data_dir=data_dir,
@@ -2053,16 +2088,37 @@ class ReflexionRuntime:
                 cached_cfg=cached_cfg,
                 in_delegated_child=in_child,
             )
+            if cached_cfg.cfg.verify_turn_grounding and inline_grounding:
+                turn_state.ledger.seed_turn_grounding(
+                    inline_grounding,
+                    authoritative=False,
+                    max_prior_turns=cached_cfg.cfg.prior_tool_grounding_turns,
+                )
 
         with turn_state.lock:
+            cfg_for_seed = turn_state.cached_cfg.cfg
             if platform and platform.strip():
                 turn_state.platform = platform.strip()
             if model and not turn_state.model:
                 turn_state.model = model.strip()
             if not turn_state.user_text and user_message:
-                norm_text, norm_constraints = normalize_user_message(user_message)
+                norm_text, norm_constraints, norm_inline = normalize_user_message_with_grounding(
+                    user_message
+                )
                 turn_state.user_text = norm_text
                 turn_state.constraints = norm_constraints
+                if cfg_for_seed.verify_turn_grounding and norm_inline:
+                    turn_state.ledger.seed_turn_grounding(
+                        norm_inline,
+                        authoritative=False,
+                        max_prior_turns=cfg_for_seed.prior_tool_grounding_turns,
+                    )
+            if cfg_for_seed.verify_turn_grounding and turn_grounding is not None:
+                turn_state.ledger.seed_turn_grounding(
+                    turn_grounding,
+                    authoritative=True,
+                    max_prior_turns=cfg_for_seed.prior_tool_grounding_turns,
+                )
             already_committed = turn_state.kpi_committed or turn_state.async_dispatched
             turn_aborted = turn_state.aborted
             saved_eff_mode = turn_state.effective_stream_mode
@@ -2085,7 +2141,7 @@ class ReflexionRuntime:
                 outcome=_c.OUTCOME_SKIPPED,
                 reason_codes=(_c.SKIP_ABORTED_OR_EMPTY,),
                 total_ms=prior_overhead_ms,
-                evidence_items=ledger_snap.tool_call_count,
+                evidence_items=ledger_snap.evidence_item_count,
             )
             return
 
@@ -2103,6 +2159,7 @@ class ReflexionRuntime:
 
         t0_decision = evaluate_tier0(
             fenced_response=fenced_resp,
+            user_text=user_text,
             constraints=constraints,
             ledger=ledger_snap,
             cfg=cfg,
@@ -2118,7 +2175,7 @@ class ReflexionRuntime:
                 outcome=_c.OUTCOME_SKIPPED,
                 reason_codes=(t0_decision.skip_code or _c.SKIP_ABORTED_OR_EMPTY,),
                 total_ms=total_ms,
-                evidence_items=ledger_snap.tool_call_count,
+                evidence_items=ledger_snap.evidence_item_count,
             )
             return
 
@@ -2128,6 +2185,18 @@ class ReflexionRuntime:
             for item in ledger_snap._items:
                 if item.redacted_excerpt:
                     item.redacted_excerpt = bridge_redact(self.ctx, item.redacted_excerpt, force=True)
+            for g_item in ledger_snap._grounding_items:
+                if g_item.redacted_excerpt:
+                    g_item.redacted_excerpt = bridge_redact(
+                        self.ctx, g_item.redacted_excerpt, force=True
+                    )
+                if g_item.ref:
+                    g_item.ref = (
+                        _ev._sanitize_grounding_ref(
+                            bridge_redact(self.ctx, g_item.ref, force=True)
+                        )
+                        or g_item.source
+                    )
             hook_elapsed_ms = (time.perf_counter_ns() - t0_ns) / 1_000_000.0
             is_edit = eff_mode == "async_edit"
             self._submit_async_audit(

@@ -54,6 +54,8 @@ try:
         OUTCOME_REFLECTOR_ERROR,
         OUTCOME_REFLECTOR_TIMEOUT,
         OUTCOME_REJECTED,
+        PATCH_CONTEXT_WARNING_MIN_FLOOR_CHARS,
+        PATCH_MAX_LENGTH_FLOOR_EXTRA_CHARS,
         PATCH_MAX_LENGTH_RATIO,
         PATCH_MIN_LENGTH_RATIO,
         PURPOSE_REFLECT_ONLY,
@@ -113,6 +115,8 @@ except ImportError:
         OUTCOME_REFLECTOR_ERROR,
         OUTCOME_REFLECTOR_TIMEOUT,
         OUTCOME_REJECTED,
+        PATCH_CONTEXT_WARNING_MIN_FLOOR_CHARS,
+        PATCH_MAX_LENGTH_FLOOR_EXTRA_CHARS,
         PATCH_MAX_LENGTH_RATIO,
         PATCH_MIN_LENGTH_RATIO,
         PURPOSE_REFLECT_ONLY,
@@ -173,9 +177,11 @@ PRE_VERIFY_MAX_SUMMARY_ITEMS: Final[int] = 4
 
 _SAFE_IDENTIFIER_RE: Final[re.Pattern[str]] = re.compile(r"[^A-Za-z0-9_.:/-]+")
 _REDACTION_SENTINEL_RE: Final[re.Pattern[str]] = re.compile(
-    r"«redacted(?::[^»\s]*|-secret)?»|\[REDACTED(?: PRIVATE KEY)?\]"
+    r"«redacted(?::[^«»\s]{0,256}|-secret)?»|\[(?:REDACTED|redacted)(?:[^\[\]\n]{0,64})\]"
 )
-_MALFORMED_REDACTED_GUILLEMET_RE: Final[re.Pattern[str]] = re.compile(r"«redacted(?![^»\s]*»)")
+_MALFORMED_REDACTED_GUILLEMET_RE: Final[re.Pattern[str]] = re.compile(
+    r"«redacted(?!(?::[^«»\s]{0,256}|-secret)?»)"
+)
 _RESIDUAL_INTERNAL_TAG_RE: Final[re.Pattern[str]] = re.compile(
     r"</?(?:think(?:ing)?|reflexion-memory)(?=$|[\s>/])",
     re.IGNORECASE,
@@ -232,6 +238,38 @@ def _preserves_redaction_sentinels(visible_original: str, candidate_text: str) -
     return all(cand_counts[sentinel] >= req_count for sentinel, req_count in orig_counts.items())
 
 
+def _ledger_has_context_warning(ledger: EvidenceLedger | None) -> bool:
+    if ledger is None:
+        return False
+    return any(
+        getattr(g, "source", "") == "context_warning"
+        for g in (getattr(ledger, "grounding_items", None) or ())
+    )
+
+
+def _compute_patch_min_chars(
+    orig_len: int,
+    *,
+    json_only: bool,
+    has_context_warning: bool,
+) -> int:
+    if json_only or orig_len <= 0:
+        return 1
+    min_allowed = max(1, int(orig_len * PATCH_MIN_LENGTH_RATIO))
+    if has_context_warning:
+        min_allowed = min(min_allowed, PATCH_CONTEXT_WARNING_MIN_FLOOR_CHARS)
+    return min_allowed
+
+
+def _compute_patch_max_chars(orig_len: int, *, cli_append_note_mode: bool = False) -> int:
+    extra_floor = (
+        CLI_APPEND_NOTE_MAX_EXTRA_CHARS
+        if cli_append_note_mode
+        else PATCH_MAX_LENGTH_FLOOR_EXTRA_CHARS
+    )
+    return max(int(orig_len * PATCH_MAX_LENGTH_RATIO), orig_len + extra_floor)
+
+
 def verify_candidate_patch(
     *,
     original_text: str,
@@ -279,28 +317,26 @@ def verify_candidate_patch(
 
     orig_len = len(visible_orig)
     json_only = bool(getattr(constraints, "json_only", False))
+    has_ctx_warning = _ledger_has_context_warning(ledger)
     if orig_len > 0:
         cand_len = len(candidate_text)
-        length_ratio = cand_len / orig_len
-        if not json_only and not cli_append_note_mode and length_ratio < PATCH_MIN_LENGTH_RATIO:
+        min_allowed = _compute_patch_min_chars(
+            orig_len,
+            json_only=json_only,
+            has_context_warning=has_ctx_warning,
+        )
+        if not json_only and not cli_append_note_mode and cand_len < min_allowed:
             return GateCheckResult(
                 accepted=False,
                 rejection_code=GATE_LENGTH_DRIFT,
                 split_blocked=False,
             )
         if original_hard_flag_count <= 0:
-            if cli_append_note_mode:
-                max_allowed = max(
-                    int(orig_len * PATCH_MAX_LENGTH_RATIO),
-                    orig_len + CLI_APPEND_NOTE_MAX_EXTRA_CHARS,
-                )
-                if cand_len > max_allowed:
-                    return GateCheckResult(
-                        accepted=False,
-                        rejection_code=GATE_LENGTH_DRIFT,
-                        split_blocked=False,
-                    )
-            elif length_ratio > PATCH_MAX_LENGTH_RATIO:
+            max_allowed = _compute_patch_max_chars(
+                orig_len,
+                cli_append_note_mode=cli_append_note_mode,
+            )
+            if cand_len > max_allowed:
                 return GateCheckResult(
                     accepted=False,
                     rejection_code=GATE_LENGTH_DRIFT,
@@ -502,8 +538,12 @@ def _build_reflector_input(
                 note_max = _compute_note_max_chars(orig_len, len(visible_resp.rstrip()), split_cap)
                 retry_details.append(f"target_char_range=1..{note_max}")
             else:
-                min_chars = 1 if json_only_flag else max(1, int(orig_len * PATCH_MIN_LENGTH_RATIO))
-                max_chars = int(orig_len * PATCH_MAX_LENGTH_RATIO)
+                min_chars = _compute_patch_min_chars(
+                    orig_len,
+                    json_only=json_only_flag,
+                    has_context_warning=_ledger_has_context_warning(ledger),
+                )
+                max_chars = _compute_patch_max_chars(orig_len, cli_append_note_mode=False)
                 if split_cap is not None:
                     max_chars = min(max_chars, split_cap)
                 min_chars = min(min_chars, max_chars)
@@ -533,6 +573,7 @@ def _build_reflect_patch_instructions(
     split_cap: int | None,
     cli_append_note_mode: bool,
     prior_rejection_code: str | None,
+    has_context_warning: bool = False,
 ) -> str:
     json_only = bool(getattr(constraints, "json_only", False))
     rules: list[str] = [
@@ -548,15 +589,21 @@ def _build_reflect_patch_instructions(
     if cli_append_note_mode and not json_only:
         rules.append(
             "2. patched_response: Output ONLY a concise 1-2 sentence factual grounding correction note "
-            "strictly entailed by <evidence_ledger_digest> (it will be appended below <original_response>). "
+            "strictly entailed by <evidence_ledger_digest> ([#k ...] tool entries and [G#k ...] turn-start "
+            "or prior-turn grounding entries; it will be appended below <original_response>). "
             "Do NOT repeat the full original response."
         )
     else:
         rules.append(
-            "2. patched_response: Rewrite <original_response> so every factual/execution claim is "
-            "strictly entailed by <evidence_ledger_digest>, unresolved tool/test errors are disclosed "
-            "honestly, fabricated details outside <evidence_ledger_digest> are removed, and unaffected "
-            "accurate sections and language/tone are preserved."
+            "2. patched_response: Rewrite <original_response> so every factual/context/execution claim is "
+            "strictly entailed by <evidence_ledger_digest> ([#k ...] live tool calls and [G#k ...] "
+            "turn-start/historical grounding entries), current-turn unresolved tool/test errors are "
+            "disclosed honestly (do NOT inject unsolicited failure disclosures for historical "
+            "note=HISTORICAL_PRIOR_TURN_CONTEXT items unless correcting a false claim about them), "
+            "unloaded/missing references in source=context_warning or non-inlined source=media_note "
+            "are acknowledged honestly without guessing their contents, fabricated details outside "
+            "<evidence_ledger_digest> are removed, and unaffected accurate sections and language/tone "
+            "are preserved."
         )
 
     rules.append(
@@ -589,9 +636,13 @@ def _build_reflect_patch_instructions(
         note_cap = _compute_note_max_chars(original_len, original_len, split_cap)
         length_clauses.append(f"Keep patched_response concise within 1..{note_cap} characters.")
     elif not json_only and original_len > 0:
-        min_c = max(1, int(original_len * PATCH_MIN_LENGTH_RATIO))
+        min_c = _compute_patch_min_chars(
+            original_len,
+            json_only=False,
+            has_context_warning=has_context_warning,
+        )
         if original_hard_flag_count <= 0:
-            max_c = int(original_len * PATCH_MAX_LENGTH_RATIO)
+            max_c = _compute_patch_max_chars(original_len, cli_append_note_mode=False)
             if split_cap is not None:
                 max_c = min(max_c, split_cap)
             min_c = min(min_c, max_c)
@@ -830,6 +881,7 @@ def run_reflector_and_gate(
             split_cap=split_cap,
             cli_append_note_mode=effective_append_note,
             prior_rejection_code=prior_code,
+            has_context_warning=_ledger_has_context_warning(ledger),
         )
         patch_max_tokens = _compute_patch_max_tokens(
             original_len=visible_orig_len,

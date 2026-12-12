@@ -166,15 +166,37 @@ def strip_correction_marker(text: str) -> str:
     """Strip end-anchored ``♻️ corrected`` display markers without touching mid-response mentions."""
     if not isinstance(text, str) or not text:
         return ""
-    cur = text
-    while True:
-        nxt = _TRAILING_CORRECTION_MARKER_RE.sub("", cur)
-        if nxt == cur:
+    if "♻" not in text:
+        return text
+    end = len(text)
+    while end > 0:
+        idx = text.rfind("♻", 0, end)
+        if idx < 0:
             break
-        cur = nxt
-    if _STANDALONE_CORRECTION_MARKER_RE.match(cur) is not None:
+        p = idx
+        while p > 0 and text[p - 1] in (" ", "\t"):
+            p -= 1
+        if p == 0:
+            if _STANDALONE_CORRECTION_MARKER_RE.match(text, 0, end) is not None:
+                return ""
+            break
+        nl_pos = p
+        nl_count = 0
+        while nl_count < 2 and nl_pos > 0 and text[nl_pos - 1] == "\n":
+            nl_pos -= 1
+            if nl_pos > 0 and text[nl_pos - 1] == "\r":
+                nl_pos -= 1
+            nl_count += 1
+        if nl_count > 0 and _TRAILING_CORRECTION_MARKER_RE.match(text, nl_pos, end) is not None:
+            end = nl_pos
+            continue
+        break
+    if end == 0:
         return ""
-    return cur
+    candidate = text[:end] if end < len(text) else text
+    if _STANDALONE_CORRECTION_MARKER_RE.match(candidate) is not None:
+        return ""
+    return candidate
 
 
 def format_correction_marker(cfg: Any, elapsed_ms: int) -> str:

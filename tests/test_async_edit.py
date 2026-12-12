@@ -1257,19 +1257,23 @@ def _parse_manifest_config_defaults(manifest_path: Path) -> dict[str, Any]:
 
 
 def test_zero_config_default_stream_mode_and_plugin_yaml_parity() -> None:
-    """DEFAULT_STREAM_MODE == 'async_edit' and plugin.yaml keeps all 23 settings in exact parity."""
+    """DEFAULT_STREAM_MODE == 'async_edit' and plugin.yaml keeps all 25 settings in exact parity."""
     import dataclasses
 
     assert DEFAULT_STREAM_MODE == "async_edit"
     default_cfg = ReflexionConfig()
     assert default_cfg.stream_mode == "async_edit"
+    assert default_cfg.verify_turn_grounding is True
+    assert default_cfg.prior_tool_grounding_turns == 2
 
     manifest_path = Path(__file__).resolve().parents[1] / "plugin.yaml"
     schema_defaults = _parse_manifest_config_defaults(manifest_path)
     assert schema_defaults["stream_mode"] == "async_edit"
+    assert schema_defaults["verify_turn_grounding"] is True
+    assert schema_defaults["prior_tool_grounding_turns"] == 2
 
     cfg_fields = {f.name: getattr(default_cfg, f.name) for f in dataclasses.fields(ReflexionConfig)}
-    assert len(cfg_fields) == 23
+    assert len(cfg_fields) == 25
     assert set(schema_defaults.keys()) == set(cfg_fields.keys())
     for field_name, field_default in cfg_fields.items():
         assert schema_defaults[field_name] == field_default, f"mismatch on {field_name}"
@@ -2200,3 +2204,242 @@ def test_zero_pii_debug_logging_across_inline_edit_persist_and_refusals(
         assert canary not in all_debug_logs, f"PII canary {canary!r} leaked into DEBUG logs!"
 
 
+def test_zero_tool_async_edit_inline_corrections_across_attached_memory_quote_and_prior_tool(
+    tmp_path: Path,
+) -> None:
+    """Verify 0-tool async_edit edits contradictions on @file, <memory-context>, quotes, and prior_tool."""
+    data_dir = tmp_path / "data_zero_tool_async_edit"
+    persisted: list[tuple[str, str]] = []
+    edited: list[tuple[str, str]] = []
+    canary_secret = "CUSTOM_ASYNC_GROUNDING_SECRET_4455"
+
+    def _grounding_async_llm(**kwargs: Any) -> dict[str, Any]:
+        inp_list = kwargs.get("input") or []
+        inp_text = str(inp_list[0].get("text") or "") if inp_list else ""
+        assert canary_secret not in inp_text, "unredacted secret must never reach background worker LLM!"
+        if kwargs.get("purpose") == PURPOSE_TIER2_VERIFY:
+            return {
+                "parsed": {
+                    "flagged": True,
+                    "issues": [
+                        {
+                            "code": EVIDENCE_CONTRADICTION,
+                            "confidence": 0.96,
+                            "evidence_ref": "G#1",
+                            "fix_directive": "Match exact grounded value from [G#1].",
+                        }
+                    ],
+                },
+                "text": "",
+                "usage": {"total_tokens": 120},
+            }
+        return {
+            "parsed": {
+                "reflection_lesson": "Always cross-check turn-start grounding blocks before replying.",
+                "patched_response": "The grounded configuration binds port 9090.",
+                "corrections": ["The grounded configuration binds port 9090."],
+            },
+            "text": "",
+            "usage": {"total_tokens": 150},
+        }
+
+    ctx = _MockRuntimeCtx(
+        data_dir,
+        {
+            "stream_mode": "async_edit",
+            "correction_followup_delay_ms": 0,
+            "kpi_log_interval_turns": 0,
+        },
+        _grounding_async_llm,
+    )
+    ctx.redact_text = lambda text, *, force=False: (  # type: ignore[method-assign]
+        text.replace(canary_secret, "«redacted:custom»")
+    )
+    ctx.update_assistant_message = lambda tid, txt, **_kw: (  # type: ignore[attr-defined]
+        persisted.append((tid, txt)) or {"ok": True, "updated": True, "already_corrected": False}
+    )
+    ctx.edit_reply = lambda tid, txt, **_kw: (  # type: ignore[attr-defined]
+        edited.append((tid, txt)) or {"ok": True, "edited": True, "all_edited": True, "partial": False}
+    )
+
+    rt = ReflexionRuntime(ctx)
+    try:
+        # 1. Zero-tool `@file:` inline attached_context + short 4-char draft "8080" (P0-4 + async_edit!)
+        at_msg = (
+            "What port is in @file:config.yaml?\n\n"
+            "--- Attached Context ---\n\n"
+            f"📄 @file:config.yaml (10 tokens)\n```yaml\nport: 9090\ntoken: {canary_secret}\n```"
+        )
+        rt.on_pre_llm_call(session_id="s-zg", turn_id="t-at", user_message=at_msg, platform="telegram")
+        assert (
+            rt.on_transform_llm_output(
+                response_text="8080",
+                session_id="s-zg",
+                turn_id="t-at",
+                platform="telegram",
+            )
+            is None
+        )
+        rt.on_post_llm_call(
+            session_id="s-zg",
+            turn_id="t-at",
+            user_message=at_msg,
+            assistant_response="8080",
+            platform="telegram",
+        )
+        rt.on_session_end(session_id="s-zg", turn_id="t-at", completed=True)
+
+        # 2. Zero-tool authoritative `<memory-context>` (`memory_prefetch`) contradiction
+        rt.on_pre_llm_call(
+            session_id="s-zg",
+            turn_id="t-mem",
+            user_message="What port does our configuration bind?",
+            platform="telegram",
+        )
+        assert (
+            rt.on_transform_llm_output(
+                response_text="Your configuration binds port 8080.",
+                session_id="s-zg",
+                turn_id="t-mem",
+                platform="telegram",
+                turn_grounding=[
+                    {
+                        "source": "memory_prefetch",
+                        "ref": "memory_prefetch",
+                        "status": "ok",
+                        "turn_offset": 0,
+                        "excerpt": f"Service configuration binds port 9090 ({canary_secret}).",
+                    }
+                ],
+            )
+            is None
+        )
+        rt.on_post_llm_call(
+            session_id="s-zg",
+            turn_id="t-mem",
+            user_message="What port does our configuration bind?",
+            assistant_response="Your configuration binds port 8080.",
+            platform="telegram",
+        )
+        rt.on_session_end(session_id="s-zg", turn_id="t-mem", completed=True)
+
+        # 3. Zero-tool gateway `quoted_reply` contradiction
+        quote_msg = '[Replying to: "Service configuration binds port 9090."]\n\nRemind me which port?'
+        rt.on_pre_llm_call(session_id="s-zg", turn_id="t-quote", user_message=quote_msg, platform="telegram")
+        assert (
+            rt.on_transform_llm_output(
+                response_text="It binds port 8080.",
+                session_id="s-zg",
+                turn_id="t-quote",
+                platform="telegram",
+            )
+            is None
+        )
+        rt.on_post_llm_call(
+            session_id="s-zg",
+            turn_id="t-quote",
+            user_message=quote_msg,
+            assistant_response="It binds port 8080.",
+            platform="telegram",
+        )
+        rt.on_session_end(session_id="s-zg", turn_id="t-quote", completed=True)
+
+        # 4. Zero-tool authoritative `prior_tool` (turn_offset=-1) contradiction
+        rt.on_pre_llm_call(
+            session_id="s-zg",
+            turn_id="t-prior",
+            user_message="Which port did config.yaml show earlier?",
+            platform="telegram",
+        )
+        prior_grounding = [
+            {
+                "source": "prior_tool",
+                "ref": f"read_file:config_{canary_secret}.yaml",
+                "status": "ok",
+                "turn_offset": -1,
+                "excerpt": f"port: 9090 # {canary_secret}",
+            }
+        ]
+        assert (
+            rt.on_transform_llm_output(
+                response_text="Earlier config.yaml showed port 8080.",
+                session_id="s-zg",
+                turn_id="t-prior",
+                platform="telegram",
+                turn_grounding=prior_grounding,
+            )
+            is None
+        )
+        rt.on_post_llm_call(
+            session_id="s-zg",
+            turn_id="t-prior",
+            user_message="Which port did config.yaml show earlier?",
+            assistant_response="Earlier config.yaml showed port 8080.",
+            platform="telegram",
+            turn_grounding=prior_grounding,
+        )
+        rt.on_session_end(session_id="s-zg", turn_id="t-prior", completed=True)
+
+        rt.on_session_finalize(session_id="s-zg")
+
+        # 5. Unrelated coding turn & post-tool chitchat with memory_prefetch + prior_tool -> 0 LLM calls!
+        calls_before_skip = len(ctx.seen_llm_calls)
+        rt.on_pre_llm_call(
+            session_id="s-skip",
+            turn_id="t-unrelated",
+            user_message="How does binary search work?",
+            platform="telegram",
+        )
+        unrelated_grounding = [
+            {
+                "source": "memory_prefetch",
+                "ref": "memory_prefetch",
+                "status": "ok",
+                "turn_offset": 0,
+                "excerpt": "Production PostgreSQL listens on port 9090.",
+            },
+            {
+                "source": "prior_tool",
+                "ref": "terminal:pytest",
+                "status": "ok",
+                "turn_offset": -1,
+                "excerpt": "12 passed in 0.4s",
+            },
+        ]
+        assert (
+            rt.on_transform_llm_output(
+                response_text="Binary search halves the interval in O(log n) steps: `mid = (lo + hi) // 2`.",
+                session_id="s-skip",
+                turn_id="t-unrelated",
+                platform="telegram",
+                turn_grounding=unrelated_grounding,
+            )
+            is None
+        )
+        rt.on_post_llm_call(
+            session_id="s-skip",
+            turn_id="t-unrelated",
+            user_message="How does binary search work?",
+            assistant_response="Binary search halves the interval in O(log n) steps: `mid = (lo + hi) // 2`.",
+            platform="telegram",
+            turn_grounding=unrelated_grounding,
+        )
+        rt.on_session_end(session_id="s-skip", turn_id="t-unrelated", completed=True)
+        rt.on_session_finalize(session_id="s-skip")
+        assert len(ctx.seen_llm_calls) == calls_before_skip
+    finally:
+        rt.close()
+
+    assert [tid for tid, _ in persisted] == ["t-at", "t-mem", "t-quote", "t-prior"]
+    assert all(txt == "The grounded configuration binds port 9090." for _, txt in persisted)
+    assert [tid for tid, _ in edited] == ["t-at", "t-mem", "t-quote", "t-prior"]
+    assert all(
+        txt.startswith("The grounded configuration binds port 9090.\n\n♻️ corrected in ")
+        for _, txt in edited
+    )
+    assert ctx.posted == []
+
+    snap = TelemetryManager(data_dir).read_snapshot()
+    assert verify_kpi_partition(snap["kpis"]) is True
+    assert snap["kpis"]["patched"] == 4
+    assert snap["kpis"]["skipped"] == 1

@@ -53,6 +53,14 @@ config_schema:
     type: bool
     default: false
     description: "Verify turns with zero tool calls and zero structural prompt constraints (keep false to prevent ungrounded intrinsic self-correction regressions)"
+  verify_turn_grounding:
+    type: bool
+    default: true
+    description: "Verify zero-tool turns anchored to explicit turn-start grounding (@-references, context warnings, quoted replies, inlined attachments, media notes, recalled <memory-context>, and recent prior-turn tool outputs)"
+  prior_tool_grounding_turns:
+    type: int
+    default: 2
+    description: "Maximum number of immediately preceding user turns whose tool outputs are retained as historical grounding context (clamped to 0..3; 0 disables prior-turn tool grounding)"
   flag_confidence_threshold:
     type: float
     default: 0.75

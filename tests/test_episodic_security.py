@@ -470,3 +470,135 @@ def test_zero_pii_across_debug_to_error_logs_and_disk_artifacts(
         assert canary not in combined, f"Canary {label} ({canary!r}) leaked!"
     for sub in ("drsmith", "patient.zero", "private-ehr", "upstream.secret.host", "88776655"):
         assert sub not in combined, f"Sensitive substring {sub!r} leaked!"
+
+
+def test_zero_pii_episodic_tool_names_and_logs_on_zero_tool_grounding_turns(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Zero-tool grounding turns must persist static source tokens ONLY (never filenames/paths/URLs)."""
+    phi_secret = "sk-" + ("p" * 24)
+    phi_path = "/Users/drhouse/clinical/patient_44910.yaml"
+    phi_url = "https://clinician:topSecret99@ehr-vault.internal.org/v2/records?patient_id=44910#notes"
+    raw_sess = "sess_grounding_phi_44910"
+
+    class _MockGroundingLlm:
+        def complete_structured(self, *, purpose: str = "", **_kw: Any) -> Any:
+            if purpose == "tier2_verify":
+                return SimpleNamespace(
+                    parsed={
+                        "flagged": True,
+                        "issues": [
+                            {
+                                "code": EVIDENCE_CONTRADICTION,
+                                "confidence": 0.96,
+                                "evidence_ref": "G#1:@file:patient_44910.yaml",
+                                "fix_directive": "Report dosage=10mg instead of 50mg.",
+                            }
+                        ],
+                    },
+                    usage={"total_tokens": 90},
+                )
+            return SimpleNamespace(
+                parsed={
+                    "reflection_lesson": (
+                        f"Cross-check attached context values carefully without citing {phi_path} "
+                        f"or {phi_url} in lessons."
+                    ),
+                    "patched_response": "The attached record specifies a 10mg dosage.",
+                    "corrections": ["The attached record specifies a 10mg dosage (not 50mg)."],
+                },
+                usage={"total_tokens": 110},
+            )
+
+    ctx = SimpleNamespace(
+        state=SimpleNamespace(data_dir=str(tmp_path)),
+        get_config=lambda k, d=None: {"stream_mode": "reconcile", "kpi_log_interval_turns": 1}.get(
+            k, d
+        ),
+        redact_text=lambda s, force=False: s.replace(phi_secret, "«redacted:sk-…»"),
+        fork_origin=lambda: "",
+        in_delegated_child=lambda: False,
+        session_source=lambda: "gateway",
+        llm=_MockGroundingLlm(),
+    )
+
+    caplog.set_level(logging.DEBUG, logger=LOGGER_NAME)
+    rt = ReflexionRuntime(ctx, registered_hold_stream=False)
+
+    user_msg = (
+        f"What dosage is listed in @file:{phi_path}?\n\n"
+        "--- Attached Context ---\n\n"
+        f"📄 @file:{phi_path} (18 tokens)\n"
+        f"```yaml\ndosage: 10mg\napi_token: {phi_secret}\n```\n\n"
+        f"🌐 @url:{phi_url} (20 tokens)\n"
+        "Reference range: 10mg."
+    )
+    rt.on_pre_llm_call(
+        session_id=raw_sess,
+        turn_id="turn_phi_g1",
+        user_message=user_msg,
+        platform="telegram",
+    )
+    patched = rt.on_transform_llm_output(
+        response_text="The attached record specifies a 50mg dosage.",
+        session_id=raw_sess,
+        turn_id="turn_phi_g1",
+        platform="telegram",
+        turn_grounding=[
+            {
+                "source": "attached_context",
+                "ref": f"@file:{phi_path}",
+                "status": "ok",
+                "turn_offset": 0,
+                "excerpt": f"dosage: 10mg\napi_token: {phi_secret}",
+            },
+            {
+                "source": "attached_context",
+                "ref": f"@url:{phi_url}",
+                "status": "ok",
+                "turn_offset": 0,
+                "excerpt": "Reference range: 10mg.",
+            },
+            {
+                "source": "prior_tool",
+                "ref": f"read_file:{phi_path}",
+                "status": "ok",
+                "turn_offset": -1,
+                "excerpt": "prior dosage: 10mg",
+            },
+        ],
+    )
+    assert patched == "The attached record specifies a 10mg dosage."
+    rt.on_post_llm_call(
+        session_id=raw_sess,
+        turn_id="turn_phi_g1",
+        assistant_response=patched,
+        platform="telegram",
+    )
+    rt.on_session_end(session_id=raw_sess, turn_id="turn_phi_g1", completed=True)
+    rt.close()
+
+    mem_disk = (tmp_path / "episodic_memory.json").read_text(encoding="utf-8")
+    mem_obj = json.loads(mem_disk)
+    entries = next(iter(mem_obj["buckets"].values()))["entries"]
+    assert len(entries) == 1
+    assert entries[0]["primary_tool"] == "attached_context"
+
+    all_blobs = "\n".join(
+        [
+            "\n".join(r.getMessage() for r in caplog.records),
+            mem_disk,
+            (tmp_path / "telemetry.jsonl").read_text(encoding="utf-8"),
+            (tmp_path / "kpi_snapshot.json").read_text(encoding="utf-8"),
+        ]
+    )
+    for forbidden in (
+        phi_secret,
+        "drhouse",
+        "patient_44910",
+        "44910",
+        "topSecret99",
+        "ehr-vault.internal.org",
+        raw_sess,
+    ):
+        assert forbidden not in all_blobs, f"PHI/PII canary {forbidden!r} leaked to logs or disk!"

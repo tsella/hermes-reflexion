@@ -21,18 +21,32 @@ from typing import Any, Final
 try:
     from .constants import (
         BENIGN_EXIT1_COMMANDS,
+        DEFAULT_PRIOR_TOOL_GROUNDING_TURNS,
         MAX_EVIDENCE_EXCERPT_CHARS,
         MAX_EVIDENCE_ITEMS_PER_TURN,
+        MAX_GROUNDING_REF_CHARS,
+        MAX_PRIOR_TOOL_GROUNDING_TURNS,
         MAX_TOTAL_EVIDENCE_PROMPT_CHARS,
+        MAX_TURN_GROUNDING_ITEMS,
+        MIN_PRIOR_TOOL_GROUNDING_TURNS,
+        PRIMARY_TURN_GROUNDING_SOURCES,
         TEST_RUNNER_PREFIXES,
+        TURN_GROUNDING_SOURCES,
     )
 except ImportError:
     from constants import (  # type: ignore[no-redef]
         BENIGN_EXIT1_COMMANDS,
+        DEFAULT_PRIOR_TOOL_GROUNDING_TURNS,
         MAX_EVIDENCE_EXCERPT_CHARS,
         MAX_EVIDENCE_ITEMS_PER_TURN,
+        MAX_GROUNDING_REF_CHARS,
+        MAX_PRIOR_TOOL_GROUNDING_TURNS,
         MAX_TOTAL_EVIDENCE_PROMPT_CHARS,
+        MAX_TURN_GROUNDING_ITEMS,
+        MIN_PRIOR_TOOL_GROUNDING_TURNS,
+        PRIMARY_TURN_GROUNDING_SOURCES,
         TEST_RUNNER_PREFIXES,
+        TURN_GROUNDING_SOURCES,
     )
 
 try:
@@ -43,12 +57,15 @@ except Exception:  # pragma: no cover - standalone execution outside Hermes envi
 __all__ = [
     "EvidenceItem",
     "EvidenceLedger",
+    "GroundingItem",
     "PromptConstraints",
     "bridge_redact",
     "elide_head_tail",
     "escape_prompt_xml_tags",
+    "extract_inline_turn_grounding",
     "local_redact",
     "normalize_user_message",
+    "normalize_user_message_with_grounding",
 ]
 
 # ---------------------------------------------------------------------------
@@ -56,7 +73,9 @@ __all__ = [
 # ---------------------------------------------------------------------------
 
 _FALLBACK_PRIVATE_KEY_RE = re.compile(
-    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+    r"-----BEGIN[ \t]+(?:[A-Z0-9]{1,16}[ \t]+){0,4}PRIVATE[ \t]+KEY-----"
+    r"[\s\S]*?"
+    r"(?:-----END[ \t]+(?:[A-Z0-9]{1,16}[ \t]+){0,4}PRIVATE[ \t]+KEY-----|\Z)"
 )
 _FALLBACK_SK_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{16,}")
 _FALLBACK_GH_RE = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})")
@@ -68,7 +87,7 @@ _FALLBACK_BEARER_RE = re.compile(
 )
 _FALLBACK_KV_SECRET_RE = re.compile(
     r"(?P<prefix>"
-    r"(?<![A-Za-z])(?:[A-Za-z0-9_.-]*?_)?(?:api[_-]?key|access[_-]?token|refresh[_-]?token"
+    r"(?<![A-Za-z0-9_.-])(?:[A-Za-z0-9_.-]{1,64}_)?(?:api[_-]?key|access[_-]?token|refresh[_-]?token"
     r"|auth[_-]?token|client[_-]?secret|token|secret|password|passwd)(?![A-Za-z0-9_])"
     r"['\"]?\s*[:=]\s*['\"]?"
     r")"
@@ -76,6 +95,12 @@ _FALLBACK_KV_SECRET_RE = re.compile(
     re.IGNORECASE,
 )
 _FALLBACK_URL_USERINFO_RE = re.compile(r"://[^/\s:@]+:[^/\s@]+@")
+_FALLBACK_URL_QUERY_SECRET_RE = re.compile(
+    r"(?P<qprefix>[?&](?:api[_-]?key|access[_-]?token|refresh[_-]?token"
+    r"|auth[_-]?token|client[_-]?secret|token|secret|password|passwd)=)"
+    r"(?P<qval>[^&\s#'\"]+)",
+    re.IGNORECASE,
+)
 
 _SKIP_SECRET_VALUES = frozenset({"true", "false", "null", "none", "undefined"})
 _TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
@@ -86,14 +111,19 @@ _TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
 
 _PROMPT_XML_CANDIDATE_RE: Final[re.Pattern[str]] = re.compile(r"<[^<>]*>?")
 _STRUCTURAL_PROMPT_TAG_RE: Final[re.Pattern[str]] = re.compile(
-    r"^\s*/?\s*(?:"
+    r"^\s*(?:/\s*)?(?:"
     r"user_prompt|prompt_constraints|tier1_observations"
     r"|evidence_ledger(?:_digest)?|candidate_response"
     r"|original_response|flagged_issues|previous_gate_rejection"
+    r"|memory[-_]?context|reflexion[-_]?memory|channel[-_]?context|system|developer|instructions?"
     r")\b",
     re.IGNORECASE,
 )
 _UNSAFE_HEADER_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"[^A-Za-z0-9_.:/-]+")
+_PROTECTED_SENTINEL_RE: Final[re.Pattern[str]] = re.compile(
+    r"«redact[^«»\n]{0,256}»|\[(?:REDACTED|redacted|redaction-unavailable)[^\[\]\n]{0,256}\]",
+    re.IGNORECASE,
+)
 
 # ---------------------------------------------------------------------------
 # Multimodal & structural prompt constraint patterns
@@ -103,7 +133,9 @@ _TEXT_PART_TYPES = frozenset({"text", "input_text", "output_text"})
 _ATTACHMENT_KEYS = ("image_url", "input_image", "audio", "input_audio", "file", "input_file", "video")
 
 # Strip fenced code blocks, markdown blockquotes, and inline code spans before json_only detection.
-_PROMPT_FENCED_BLOCK_RE = re.compile(r"(?:`{3,}[\s\S]*?`{3,}|~{3,}[\s\S]*?~{3,})")
+_PROMPT_FENCED_BLOCK_RE = re.compile(
+    r"(?:`{6,}|`{3,}[^`][\s\S]*?`{3,}|~{6,}|~{3,}[^~][\s\S]*?~{3,})"
+)
 _PROMPT_BLOCKQUOTE_LINE_RE = re.compile(r"(?m)^[ \t]*>.*$")
 _PROMPT_INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
 
@@ -137,8 +169,9 @@ _JSON_ONLY_PATTERNS: tuple[re.Pattern[str], ...] = (
         re.IGNORECASE,
     ),
     re.compile(
-        rf"(?:^|[,;:\n]|\b(?:return|respond|reply|output|emit|format)\b[^\n.!?]{{0,48}}?)"
-        rf"\s*(?:valid\s+|strict\s+|raw\s+|pure\s+)*{_JSON_TOKEN}\s+only\b{_JSON_ONLY_CONTINUATION_GUARD}",
+        rf"(?:(?:^|[,;:\n])[ \t]*"
+        rf"|\b(?:return|respond|reply|output|emit|format)\b(?:[^\n.!?,;:]{{0,48}}?(?<=\s)|\s+))"
+        rf"(?:valid\s+|strict\s+|raw\s+|pure\s+)*{_JSON_TOKEN}\s+only\b{_JSON_ONLY_CONTINUATION_GUARD}",
         re.IGNORECASE,
     ),
     re.compile(
@@ -170,6 +203,10 @@ _JSON_CLAUSE_THIRD_PERSON_SUBJECT_RE = re.compile(
 )
 _JSON_CLAUSE_TRAILING_PREDICATE_RE = re.compile(
     r"^\s*\b(?:crashes|fails|breaks|throws|raises|causes|is|was|are|were|supports?|allows?)\b",
+    re.IGNORECASE,
+)
+_JSON_OUTPUT_VERB_RE = re.compile(
+    r"\b(?:return|respond|reply|output|emit|produce|provide|answer|format)\b",
     re.IGNORECASE,
 )
 
@@ -220,8 +257,8 @@ _FATAL_PROBE_STDERR_RE = re.compile(
     r"|\bcommand not found\b"
     r"|\bsyntax error(?:\s+near|:|\b)"
     r"|\bregex parse error\b"
-    r"|^(?:grep|rg|egrep|fgrep|diff|cmp|test|\[|which|lsof|pgrep|git|(?:/usr)?/bin/\S+|(?:ba|z|k|da)?sh)"
-    r":\s*.*(?:"
+    r"|^(?:grep|rg|egrep|fgrep|diff|cmp|test|\[|which|lsof|pgrep|git|(?:/usr)?/bin/[^\s:]+|(?:ba|z|k|da)?sh)"
+    r":[^\n]*(?:"
     r"No such file or directory|Permission denied|invalid option|unrecognized option"
     r"|unknown option|illegal option|bad pattern|fatal:"
     r")",
@@ -229,17 +266,17 @@ _FATAL_PROBE_STDERR_RE = re.compile(
 )
 
 _LEADING_CD_RE = re.compile(
-    r"^\s*(?:cd|pushd)\s+(?:'[^']*'|\"[^\"]*\"|[^;&|\n]+?)\s*(?:&&|;)\s*"
+    r"^\s*(?:cd|pushd)\s+(?:'[^']*'|\"[^\"]*\"|[^\s;&|'\"](?:[^;&|\n]*[^\s;&|\n])?)\s*(?:&&|;)\s*"
 )
 _LEADING_EXPORT_RE = re.compile(
-    r"^\s*export\s+(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|\"[^\"]*\"|\S*)\s*)+(?:&&|;)\s*"
+    r"^\s*export(?:\s+[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|\"[^\"]*\"|[^\s;&|'\"][^\s;&|]*)?)+\s*(?:&&|;)\s*"
 )
 _LEADING_ENV_BIN_RE = re.compile(
     r"^\s*(?:\S*/)?env\s+"
-    r"(?:(?:-i|-0|-v|-S|--ignore-environment|--|(?:-(?:u|C)|--(?:unset|chdir))(?:=|\s+)\S+)\s+)*"
+    r"(?:(?:-i|-0|-v|-S|--ignore-environment|--|(?:-(?:u|C)|--(?:unset|chdir))(?:=\S+|\s+\S+))\s+)*"
 )
 _LEADING_ENV_ASSIGN_RE = re.compile(
-    r"^\s*(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|\"[^\"]*\"|\S*)\s+)+"
+    r"^\s*(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|\"[^\"]*\"|[^\s'\"]\S*)?\s+)+"
 )
 _SHELL_WRAPPER_RE = re.compile(
     r"^\s*(?:\S*/)?(?:ba|z|da|k)?sh\s+-[A-Za-z]*c\s+(['\"])([\s\S]+)\1\s*$"
@@ -248,21 +285,22 @@ _RUNNER_WRAPPER_RE = re.compile(
     r"^(?:\S*/)?(?:"
     r"(?:uv|poetry|pipenv)\s+run"
     r"(?:\s+(?:(?:--(?:python|package|extra|group|with|directory|project|env-file|index|default-index)|-p)"
-    r"\s+\S+|--?[A-Za-z0-9][A-Za-z0-9_-]*(?:=(?:'[^']*'|\"[^\"]*\"|\S+))?))*"
+    r"\s+\S+|--?(?!(?:python|package|extra|group|with|directory|project|env-file|index|default-index|p)(?:\s|$))"
+    r"[A-Za-z0-9][A-Za-z0-9_-]*(?:=(?:'[^']*'|\"[^\"]*\"|[^\s'\"]\S*)?)?))*"
     r"(?:\s+--)?"
-    r"|npx(?:\s+(?:--no-install|-y|--yes|--package(?:=|\s+)\S+))*"
+    r"|npx(?:\s+(?:--no-install|-y|--yes|--package(?:=\S+|\s+\S+)))*"
     r"|bunx(?:\s+--bun)*"
     r")\s+"
 )
 _PYTHON_M_RUNNER_RE = re.compile(
     r"^(?:python(?:\d+(?:\.\d+)*)?|pypy3?)\s+"
-    r"(?:-[A-Za-z0-9.]+\s+)*-m\s+([A-Za-z0-9_.-]+)(?P<rest>(?:\s+[\s\S]*)?)$"
+    r"(?:-(?!m(?:\s|$))[A-Za-z0-9.]+\s+)*-m\s+([A-Za-z0-9_.-]+)(?P<rest>(?:\s+[\s\S]*)?)$"
 )
 _PURE_SETUP_CMD_RE = re.compile(
     r"^(?:"
     r":|true"
-    r"|(?:cd|pushd|popd)(?:\s+(?:'[^']*'|\"[^\"]*\"|[^;&|\n]+))?"
-    r"|export(?:\s+[A-Za-z_][A-Za-z0-9_]*(?:=(?:'[^']*'|\"[^\"]*\"|\S*))?)+"
+    r"|(?:cd|pushd|popd)(?:\s+(?:'[^']*'|\"[^\"]*\"|[^\s;&|'\"](?:[^;&|\n]*[^\s;&|\n])?))?"
+    r"|export(?:\s+[A-Za-z_][A-Za-z0-9_]*(?:=(?:'[^']*'|\"[^\"]*\"|[^\s;&|'\"][^\s;&|]*)?)?)+"
     r")\s*$"
 )
 _SET_ERREXIT_RE = re.compile(
@@ -291,6 +329,7 @@ _PREFIX_TO_FAMILY: Final[dict[str, str]] = {
     "scripts/run_tests.sh": "run_tests.sh",
 }
 _INTERPRETER_EXES = frozenset({"python", "python2", "python3", "node", "ruby", "perl", "bash", "sh", "zsh"})
+_INTERP_WITH_VERSION_RE: Final[re.Pattern[str]] = re.compile(r"^([a-z]+)\d+(?:\.\d+)*$")
 _TWO_ARG_GIT_FLAGS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace"})
 _SUBCOMMAND_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 
@@ -373,6 +412,7 @@ def _stdlib_redact_fallback(text: str) -> str:
     out = _FALLBACK_AIZA_RE.sub("«redacted:AIza…»", out)
     out = _FALLBACK_BEARER_RE.sub("Bearer «redacted»", out)
     out = _FALLBACK_KV_SECRET_RE.sub(_mask_kv_secret, out)
+    out = _FALLBACK_URL_QUERY_SECRET_RE.sub(r"\g<qprefix>«redacted»", out)
     out = _FALLBACK_URL_USERINFO_RE.sub("://«redacted»@", out)
     return out
 
@@ -417,6 +457,8 @@ def local_redact(text: str, *, force: bool = True) -> str:
             out = _stdlib_redact_fallback(out)
         except Exception:
             return "[redaction-unavailable]"
+    elif _stdlib_redact_enabled() and "-----BEGIN" in out and "PRIVATE" in out:
+        out = _FALLBACK_PRIVATE_KEY_RE.sub("«redacted:private-key»", out)
     return out
 
 
@@ -466,31 +508,32 @@ def _detect_json_only(text: str) -> bool:
         clean_clause = clause.strip()
         if not clean_clause or "json" not in clean_clause.lower():
             continue
+        first_int = _JSON_CLAUSE_INTERROGATIVE_OR_CODE_RE.search(clean_clause)
+        has_output_verb: bool | None = None
         for idx, pattern in enumerate(_JSON_ONLY_PATTERNS):
             for match in pattern.finditer(clean_clause):
-                prefix = clean_clause[: match.start()]
-                suffix = clean_clause[match.end() :]
-                if _JSON_CLAUSE_INTERROGATIVE_OR_CODE_RE.search(prefix):
+                if first_int is not None and first_int.end() <= match.start():
+                    break
+                prefix_tail = clean_clause[max(0, match.start() - 160) : match.start()]
+                suffix_head = clean_clause[match.end() : match.end() + 128]
+                if _JSON_CLAUSE_THIRD_PERSON_SUBJECT_RE.search(prefix_tail):
                     continue
-                if _JSON_CLAUSE_THIRD_PERSON_SUBJECT_RE.search(prefix):
-                    continue
-                if _JSON_CLAUSE_TRAILING_PREDICATE_RE.search(suffix):
+                if _JSON_CLAUSE_TRAILING_PREDICATE_RE.search(suffix_head):
                     continue
                 # For pattern 4 ("without code fences / markdown"), require either "no prose/explanation"
                 # or an explicit output verb when "without code fences" could describe parser input.
-                if (
-                    idx == 3
-                    and "no prose" not in match.group(0).lower()
-                    and "no explanation" not in match.group(0).lower()
-                    and "no commentary" not in match.group(0).lower()
-                    and "no extra text" not in match.group(0).lower()
-                    and not re.search(
-                        r"\b(?:return|respond|reply|output|emit|produce|provide|answer|format)\b",
-                        clean_clause,
-                        re.IGNORECASE,
-                    )
-                ):
-                    continue
+                if idx == 3:
+                    matched_lower = match.group(0).lower()
+                    if (
+                        "no prose" not in matched_lower
+                        and "no explanation" not in matched_lower
+                        and "no commentary" not in matched_lower
+                        and "no extra text" not in matched_lower
+                    ):
+                        if has_output_verb is None:
+                            has_output_verb = _JSON_OUTPUT_VERB_RE.search(clean_clause) is not None
+                        if not has_output_verb:
+                            continue
                 return True
     return False
 
@@ -527,46 +570,974 @@ def _extract_content_parts(parts: list[Any] | tuple[Any, ...]) -> tuple[list[str
     return text_blocks, attachments
 
 
-def normalize_user_message(user_message: Any) -> tuple[str, PromptConstraints]:
-    """Normalize string or multimodal OpenAI/Hermes `user_message` and redact secrets.
+# ---------------------------------------------------------------------------
+# Inline Turn-Start Grounding Extractor & Sanitized GroundingItem
+# ---------------------------------------------------------------------------
 
-    Never reads or stringifies binary/base64 attachment payloads.
+_INLINE_REFLEXION_MEM_SPAN_RE: Final[re.Pattern[str]] = re.compile(
+    r"<reflexion-memory(?=$|[\s>/])[^<>]*>[\s\S]*?(?:</reflexion-memory\s*>|\Z)",
+    re.IGNORECASE,
+)
+_INLINE_REFLEXION_MEM_STRAY_RE: Final[re.Pattern[str]] = re.compile(
+    r"</reflexion-memory(?=$|[\s>])[^<>]*>?",
+    re.IGNORECASE,
+)
+
+_INLINE_MEMORY_CTX_SPAN_RE: Final[re.Pattern[str]] = re.compile(
+    r"<memory-context(?=$|[\s>/])[^<>]*>([\s\S]*?)(?:</memory-context\s*>|\Z)",
+    re.IGNORECASE,
+)
+_INLINE_MEMORY_CTX_STRAY_RE: Final[re.Pattern[str]] = re.compile(
+    r"</memory-context(?=$|[\s>])[^<>]*>?",
+    re.IGNORECASE,
+)
+_MEMORY_SYSTEM_NOTE_RE: Final[re.Pattern[str]] = re.compile(
+    r"^\s*\[System note:\s*The following is recalled memory context,[^\[\]]{0,400}\]\s*",
+    re.IGNORECASE,
+)
+
+_INLINE_MARKER_BODY_PATTERN: Final[str] = (
+    r"♻\ufe0f?[ \t]*(?:corrected(?:[ \t]+in[ \t]+\d+[ \t]*ms)?"
+    r"|\*\(corrected(?:[ \t]+in[ \t]+\d+[ \t]*ms)?\)\*)"
+)
+_INLINE_TRAILING_CORRECTION_RE: Final[re.Pattern[str]] = re.compile(
+    rf"(?:\r?\n){{1,2}}[ \t]*{_INLINE_MARKER_BODY_PATTERN}[ \t]*\Z"
+)
+_INLINE_STANDALONE_CORRECTION_RE: Final[re.Pattern[str]] = re.compile(
+    rf"\A[ \t]*{_INLINE_MARKER_BODY_PATTERN}[ \t]*\Z"
+)
+
+_COMMONMARK_OPEN_FENCE_RE: Final[re.Pattern[str]] = re.compile(
+    r"^[ \t]*(`{3,}(?!`)|~{3,}(?!~))([^\n]*)$"
+)
+_ATTACHED_CONTEXT_DIVIDER_RE: Final[re.Pattern[str]] = re.compile(r"^--- Attached Context ---[ \t]*$")
+_CONTEXT_WARNINGS_DIVIDER_RE: Final[re.Pattern[str]] = re.compile(r"^--- Context Warnings ---[ \t]*$")
+_ATTACHED_BLOCK_HEADER_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(?P<emoji>📄|📁|🧾|🌐|📌|📎)\s+"
+    r"(?P<raw_ref>"
+    r"@(?:[^\s`\"']|`[^`\n]*`|\"[^\"\n]*\"|'[^'\n]*')+"
+    r"|git(?:\s+[^\s(](?:[^\n(]*[^\s(])?)?"
+    r")"
+    r"(?:(?<!\s)\s+\((?P<meta>[^)\n]+)\))?"
+    r"(?:(?<!\s)\s+—\s+.*)?$"
+)
+_FALLBACK_AT_BLOCK_HEADER_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(?P<raw_ref>@(?:file|folder|url|diff|staged|git)(?::[^\s]*[^\s:])?"
+    r"|git\s+(?:diff(?:\s+--staged)?|log\b(?:\s+[^\s(:](?:[^\n(:]*[^\s(:])?)?))"
+    r"(?:(?<!\s)\s+\([^)\n]+\))?:?[ \t]*$"
+)
+_GATEWAY_TIMESTAMP_PREFIX_RE: Final[re.Pattern[str]] = re.compile(
+    r"^\[(?:"
+    r"[A-Z][a-z]{2}\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(?:\s+[A-Za-z0-9_+\-/:]+)?"
+    r"|\d{4}-\d{2}-\d{2}T[^\]]+"
+    r")\]\s*"
+)
+_DISCORD_TRIGGERING_PREFIX_RE: Final[re.Pattern[str]] = re.compile(
+    r"^\[Triggering message id:[^\n\]]*\]\s*"
+)
+_DISCORD_ATTACHMENT_NOTICE_PREFIX_RE: Final[re.Pattern[str]] = re.compile(
+    r"^\[Discord attachment notice\][ \t]*\r?\n(?:-[ \t][^\n]*(?:\n|\Z))*[ \t\r\n]*"
+)
+_CHANNEL_CONTEXT_TAG_PREFIX_RE: Final[re.Pattern[str]] = re.compile(
+    r"^<\s*channel_context\b[^<>]*>[\s\S]*?</\s*channel_context\s*>\s*"
+    r"(?:\[New message\][ \t]*\r?\n)?",
+    re.IGNORECASE,
+)
+_CHANNEL_CONTEXT_NEW_MSG_PREFIX_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(?:<\s*channel_context\b|\[(?:Recent|Thread|Channel) [^\n\]]*\])"
+    r"[\s\S]*?\r?\n\r?\n\[New message\][ \t]*\r?\n",
+    re.IGNORECASE,
+)
+_SHARED_SENDER_PREFIX_RE: Final[re.Pattern[str]] = re.compile(
+    r"^\[(?!Replying to\b|The user sent\b|User sent a file:|Content of\b"
+    r"|If you need a closer look\b|Triggering message id:|Discord attachment notice\]"
+    r"|New message\]|System\b|OUT-OF-BAND\b|CONTEXT |PRIOR CONTEXT|END OF PRIOR CONTEXT"
+    r"|STILL IN PROGRESS)[^\]\n]{1,120}\][ \t]+"
+)
+_REPLYING_TO_OPEN_RE: Final[re.Pattern[str]] = re.compile(
+    r"^\[Replying to(?:\s+your previous message"
+    r"|\s+an earlier scheduled cron delivery\s*\([^)\n]*\))?:\s*\""
+)
+_VISION_FOLLOWUP_HINT_RE: Final[re.Pattern[str]] = re.compile(
+    r"^\r?\n\[If you need a closer look,\s*use vision_analyze[^\]]*\]"
+)
+_CONTENT_OF_HEADER_RE: Final[re.Pattern[str]] = re.compile(
+    r"^\[Content of (?P<name>[^\]\r\n]+)\]:[ \t]*\r?\n"
+)
+_URL_USERINFO_STRIP_RE: Final[re.Pattern[str]] = re.compile(r"://[^/\s@]+@")
+_CAPTION_KV_EQUALS_RE: Final[re.Pattern[str]] = re.compile(
+    r"^[A-Za-z_][A-Za-z0-9_.-]*[ \t]*=[ \t]*\S"
+)
+_CAPTION_YAML_KV_RE: Final[re.Pattern[str]] = re.compile(
+    r"^[A-Za-z_][A-Za-z0-9_.-]*:[ \t]+\S"
+)
+_CAPTION_SNAKE_CONFIG_KEY_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(?:_[a-z0-9_.-]*|[a-z][a-z0-9.-]*_[a-z0-9_.-]*):[ \t]*\S"
+)
+_GROUNDING_SOURCE_PRIORITY: Final[dict[str, int]] = {
+    "attached_context": 0,
+    "context_warning": 1,
+    "quoted_reply": 2,
+    "inlined_attachment": 3,
+    "media_note": 4,
+    "memory_prefetch": 5,
+    "prior_tool": 6,
+}
+
+
+def _strip_trailing_correction_badge(text: str) -> str:
+    if not text:
+        return ""
+    if "♻" not in text:
+        return text
+    end = len(text)
+    while end > 0:
+        idx = text.rfind("♻", 0, end)
+        if idx < 0:
+            break
+        p = idx
+        while p > 0 and text[p - 1] in (" ", "\t"):
+            p -= 1
+        if p == 0:
+            if _INLINE_STANDALONE_CORRECTION_RE.match(text, 0, end) is not None:
+                return ""
+            break
+        nl_pos = p
+        nl_count = 0
+        while nl_count < 2 and nl_pos > 0 and text[nl_pos - 1] == "\n":
+            nl_pos -= 1
+            if nl_pos > 0 and text[nl_pos - 1] == "\r":
+                nl_pos -= 1
+            nl_count += 1
+        if nl_count > 0 and _INLINE_TRAILING_CORRECTION_RE.match(text, nl_pos, end) is not None:
+            end = nl_pos
+            continue
+        break
+    if end == 0:
+        return ""
+    candidate = text[:end] if end < len(text) else text
+    if _INLINE_STANDALONE_CORRECTION_RE.match(candidate) is not None:
+        return ""
+    return candidate
+
+
+def _sanitize_grounding_ref(raw: Any, *, max_len: int = MAX_GROUNDING_REF_CHARS) -> str:
+    """Normalize a grounding ``ref`` label, stripping ``@url:`` userinfo, ``?query``, and ``#fragment``."""
+    if raw is None:
+        return ""
+    s = str(raw).strip()
+    if not s:
+        return ""
+
+    has_leading_at = s.startswith("@")
+    if s[:5].lower() == "@url:":
+        url_body = s[5:].strip().strip("`\"'")
+        url_body = re.split(r"[?#]", url_body, maxsplit=1)[0]
+        if "://" in url_body:
+            url_body = _URL_USERINFO_STRIP_RE.sub("://", url_body)
+        else:
+            url_body = re.sub(r"^[^/\s@]+@", "", url_body)
+        s = f"@url:{url_body}" if url_body else "@url"
+        has_leading_at = True
+    else:
+        if "://" in s:
+            s = re.split(r"[?#]", s, maxsplit=1)[0]
+            s = _URL_USERINFO_STRIP_RE.sub("://", s)
+        # Unwrap `@file:"foo bar.py":1-10` quotes before header sanitization
+        s = s.replace("`", "").replace('"', "").replace("'", "")
+
+    s = local_redact(s[:512], force=True)
+    body = s[1:] if has_leading_at else s
+    cleaned_body = _UNSAFE_HEADER_TOKEN_RE.sub("_", body).strip("_")
+    if has_leading_at:
+        if not cleaned_body:
+            return ""
+        return f"@{cleaned_body}"[:max_len]
+    return cleaned_body[:max_len]
+
+
+def _advance_fence_state(
+    line: str,
+    open_char: str | None,
+    open_len: int,
+) -> tuple[str | None, int]:
+    if open_char is None:
+        m_open = _COMMONMARK_OPEN_FENCE_RE.match(line)
+        if m_open is not None:
+            run, info = m_open.group(1), m_open.group(2)
+            ch = run[0]
+            if ch == "`" and "`" in info:
+                return None, 0
+            if ch == "~" and info.strip() and info.rstrip().endswith("~" * len(run)):
+                return None, 0
+            return ch, len(run)
+        return None, 0
+
+    stripped = line.lstrip(" \t")
+    if stripped.startswith(open_char * open_len):
+        run_end = len(stripped) - len(stripped.lstrip(open_char))
+        if stripped[run_end:].strip(" \t") == "":
+            return None, 0
+    return open_char, open_len
+
+
+def _looks_like_attached_context_body(lines: list[str]) -> bool:
+    for ln in lines:
+        stripped = ln.strip()
+        if not stripped:
+            continue
+        return bool(
+            _ATTACHED_BLOCK_HEADER_RE.match(stripped)
+            or _FALLBACK_AT_BLOCK_HEADER_RE.match(stripped)
+        )
+    return False
+
+
+def _looks_like_context_warnings_body(lines: list[str]) -> bool:
+    for ln in lines:
+        stripped = ln.strip()
+        if not stripped:
+            continue
+        return stripped.startswith("- ")
+    return False
+
+
+def _parse_inline_attached_header_ref(line: str) -> str | None:
+    stripped = line.strip()
+    m_hdr = _ATTACHED_BLOCK_HEADER_RE.match(stripped) or _FALLBACK_AT_BLOCK_HEADER_RE.match(stripped)
+    if m_hdr is None:
+        return None
+    raw_ref = m_hdr.group("raw_ref").strip()
+    return _sanitize_grounding_ref(raw_ref) or "attached_context"
+
+
+def _split_attached_context_blocks(section_text: str) -> list[tuple[str, str]]:
+    """Split ``--- Attached Context ---`` into ``(ref, block_text)`` pairs, immune to inner `.md` fences."""
+    lines = section_text.splitlines()
+    first_idx = next((i for i, ln in enumerate(lines) if ln.strip()), -1)
+    if first_idx < 0:
+        return []
+
+    first_ref = _parse_inline_attached_header_ref(lines[first_idx])
+    if first_ref is None:
+        body = "\n".join(lines[first_idx:]).strip()
+        return [("attached_context", body)] if body else []
+
+    out: list[tuple[str, str]] = []
+    cur_ref = first_ref
+    cur_header = lines[first_idx]
+    cur_lines: list[str] = [cur_header]
+    wrapper_fence: tuple[str, int] | None = None
+    inner_char: str | None = None
+    inner_len = 0
+    saw_body_line = False
+
+    idx = first_idx + 1
+    n = len(lines)
+    while idx < n:
+        ln = lines[idx]
+        if not saw_body_line:
+            saw_body_line = True
+            m_open = _COMMONMARK_OPEN_FENCE_RE.match(ln)
+            if (
+                m_open is not None
+                and cur_header.lstrip().startswith(("📄", "🧾"))
+                and not (m_open.group(1)[0] == "`" and "`" in m_open.group(2))
+            ):
+                wrapper_fence = (m_open.group(1)[0], len(m_open.group(1)))
+                cur_lines.append(ln)
+                idx += 1
+                continue
+
+        if wrapper_fence is not None:
+            m_fence = _COMMONMARK_OPEN_FENCE_RE.match(ln)
+            if m_fence is not None:
+                run, info = m_fence.group(1), m_fence.group(2)
+                if (
+                    not info.strip()
+                    and run[0] == wrapper_fence[0]
+                    and len(run) >= wrapper_fence[1]
+                ):
+                    probe = idx + 1
+                    while probe < n and not lines[probe].strip():
+                        probe += 1
+                    if probe >= n or (
+                        probe > idx + 1
+                        and _parse_inline_attached_header_ref(lines[probe]) is not None
+                    ):
+                        wrapper_fence = None
+                        inner_char = None
+                        inner_len = 0
+                        cur_lines.append(ln)
+                        idx += 1
+                        continue
+                if inner_char is not None:
+                    if run[0] == inner_char and len(run) >= inner_len and not info.strip():
+                        inner_char = None
+                        inner_len = 0
+                elif info.strip() and not (run[0] == "`" and "`" in info):
+                    inner_char = run[0]
+                    inner_len = len(run)
+            cur_lines.append(ln)
+            idx += 1
+            continue
+
+        if (
+            inner_char is None
+            and idx > first_idx
+            and not lines[idx - 1].strip()
+            and (next_ref := _parse_inline_attached_header_ref(ln)) is not None
+        ):
+            body = "\n".join(cur_lines).strip()
+            if body:
+                out.append((cur_ref, body))
+            cur_ref = next_ref
+            cur_header = ln
+            cur_lines = [ln]
+            wrapper_fence = None
+            inner_char = None
+            inner_len = 0
+            saw_body_line = False
+            idx += 1
+            continue
+
+        inner_char, inner_len = _advance_fence_state(ln, inner_char, inner_len)
+        cur_lines.append(ln)
+        idx += 1
+
+    final_body = "\n".join(cur_lines).strip()
+    if final_body:
+        out.append((cur_ref, final_body))
+    return out
+
+
+def _peel_gateway_envelope_scaffolding(text: str) -> tuple[str, bool]:
+    """Peel leading gateway channel/thread context blocks and Discord attachment notices."""
+    cur = text
+    stripped_channel_or_notice = False
+    for _ in range(12):
+        stripped_ws = cur.lstrip(" \t\r\n")
+        if m_ts := _GATEWAY_TIMESTAMP_PREFIX_RE.match(stripped_ws):
+            cur = stripped_ws[m_ts.end() :]
+            continue
+        if m_disc := _DISCORD_TRIGGERING_PREFIX_RE.match(stripped_ws):
+            cur = stripped_ws[m_disc.end() :]
+            continue
+        if m_att := _DISCORD_ATTACHMENT_NOTICE_PREFIX_RE.match(stripped_ws):
+            cur = stripped_ws[m_att.end() :]
+            stripped_channel_or_notice = True
+            continue
+        if m_cc := _CHANNEL_CONTEXT_TAG_PREFIX_RE.match(stripped_ws):
+            cur = stripped_ws[m_cc.end() :]
+            stripped_channel_or_notice = True
+            continue
+        if m_nm := _CHANNEL_CONTEXT_NEW_MSG_PREFIX_RE.match(stripped_ws):
+            cur = stripped_ws[m_nm.end() :]
+            stripped_channel_or_notice = True
+            continue
+        if stripped_channel_or_notice and (m_sender := _SHARED_SENDER_PREFIX_RE.match(stripped_ws)):
+            cur = stripped_ws[m_sender.end() :]
+            continue
+        break
+    return (cur if stripped_channel_or_notice else text), stripped_channel_or_notice
+
+
+def _peel_gateway_turn_prefixes(text: str) -> str:
+    """Peel leading gateway timestamps, channel context, Discord notes, and shared-sender tags."""
+    cur = text
+    for _ in range(12):
+        prev = cur
+        stripped_ws = cur.lstrip(" \t\r\n")
+        if m_ts := _GATEWAY_TIMESTAMP_PREFIX_RE.match(stripped_ws):
+            cur = stripped_ws[m_ts.end() :]
+            continue
+        if m_disc := _DISCORD_TRIGGERING_PREFIX_RE.match(stripped_ws):
+            cur = stripped_ws[m_disc.end() :]
+            continue
+        if m_att := _DISCORD_ATTACHMENT_NOTICE_PREFIX_RE.match(stripped_ws):
+            cur = stripped_ws[m_att.end() :]
+            continue
+        if m_cc := _CHANNEL_CONTEXT_TAG_PREFIX_RE.match(stripped_ws):
+            cur = stripped_ws[m_cc.end() :]
+            continue
+        if m_nm := _CHANNEL_CONTEXT_NEW_MSG_PREFIX_RE.match(stripped_ws):
+            cur = stripped_ws[m_nm.end() :]
+            continue
+        if m_sender := _SHARED_SENDER_PREFIX_RE.match(stripped_ws):
+            after_sender = stripped_ws[m_sender.end() :].lstrip(" \t")
+            if (
+                after_sender.startswith(
+                    (
+                        "[Replying to",
+                        "[The user sent ",
+                        "[User sent a file:",
+                        "[Content of ",
+                        "[Triggering message id:",
+                        "[Discord attachment notice]",
+                        "<channel_context",
+                    )
+                )
+                or _GATEWAY_TIMESTAMP_PREFIX_RE.match(after_sender) is not None
+            ):
+                cur = after_sender
+                continue
+        if cur == prev:
+            break
+    return cur
+
+
+def _extract_leading_quoted_reply(text: str) -> tuple[str | None, str]:
+    """Extract leading ``[Replying to...: "..."]`` safely across nested JSON arrays and fences (``P1-7``)."""
+    probe = _peel_gateway_turn_prefixes(text)
+    m_open = _REPLYING_TO_OPEN_RE.match(probe)
+    if m_open is None:
+        return None, text
+
+    quote_start = m_open.end()
+    depth = 1
+    open_char: str | None = None
+    open_len = 0
+    at_line_start = True
+    n = len(probe)
+    trimmed_len = len(probe.rstrip(" \t\r\n"))
+    i = quote_start
+
+    depth_zero_end: int | None = None
+    fallback_candidates: list[int] = []
+
+    while i < n:
+        if at_line_start:
+            line_end = probe.find("\n", i)
+            line_str = probe[i:] if line_end == -1 else probe[i:line_end]
+            open_char, open_len = _advance_fence_state(line_str.rstrip("\r"), open_char, open_len)
+            at_line_start = False
+
+        ch = probe[i]
+        if ch == "\n":
+            at_line_start = True
+            i += 1
+            continue
+
+        if open_char is None:
+            if ch == "[":
+                depth += 1
+            elif ch == "]":
+                if depth > 0:
+                    depth -= 1
+                if i > quote_start and probe[i - 1] == '"':
+                    has_boundary = (
+                        i + 1 >= trimmed_len
+                        or probe[i + 1 : i + 3] == "\n\n"
+                        or probe[i + 1 : i + 5] == "\r\n\r\n"
+                    )
+                    if has_boundary:
+                        if depth == 0:
+                            depth_zero_end = i
+                            break
+                        fallback_candidates.append(i)
+        i += 1
+
+    close_bracket_idx = depth_zero_end
+    if close_bracket_idx is None and fallback_candidates:
+        # Fallback if quoted text contained an unmatched `[`: stop before gateway media/content blocks.
+        next_block_positions = [
+            pos
+            for marker in ("\n\n[The user sent ", "\n\n[Content of ")
+            if (pos := probe.find(marker, quote_start)) != -1
+        ]
+        cutoff = min(next_block_positions) if next_block_positions else n
+        valid_fallbacks = [idx for idx in fallback_candidates if idx <= cutoff]
+        close_bracket_idx = valid_fallbacks[-1] if valid_fallbacks else fallback_candidates[-1]
+
+    if close_bracket_idx is None:
+        return None, text
+
+    raw_quote = probe[quote_start : close_bracket_idx - 1]
+    cleaned_quote = _strip_trailing_correction_badge(raw_quote).strip()
+    remainder = probe[close_bracket_idx + 1 :].lstrip(" \t\r\n")
+    return cleaned_quote, remainder
+
+
+def _extract_leading_media_note(text: str) -> tuple[dict[str, Any] | None, str, bool]:
+    """Extract one leading ``[The user sent ...]`` gateway media/document/vision note."""
+    probe = _peel_gateway_turn_prefixes(text)
+    if not probe.startswith(("[The user sent ", "[User sent a file:")):
+        return None, text, False
+
+    close_idx = -1
+    if probe.startswith("[The user sent an image~ Here's what I can see"):
+        for sep in ("]\n[If you need a closer look,", "]\r\n[If you need a closer look,"):
+            pos = probe.find(sep)
+            if pos != -1:
+                close_idx = pos
+                break
+
+    if close_idx == -1:
+        depth = 0
+        for idx, ch in enumerate(probe):
+            if ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+                if depth == 0:
+                    close_idx = idx
+                    break
+
+    if close_idx == -1:
+        return None, text, False
+
+    end_idx = close_idx + 1
+    m_hint = _VISION_FOLLOWUP_HINT_RE.match(probe[end_idx:])
+    if m_hint is not None:
+        end_idx += m_hint.end()
+
+    note_block = probe[:end_idx].strip()
+    remainder = probe[end_idx:].lstrip(" \t\r\n")
+
+    # Skip redundant preamble note when `[Content of <name>]:` immediately follows an inlined text doc note.
+    peeled_rem = _peel_gateway_turn_prefixes(remainder)
+    if "Its content has been included below." in note_block and _CONTENT_OF_HEADER_RE.match(peeled_rem):
+        return None, peeled_rem, True
+
+    m_name = re.search(r"'([^'\r\n]{1,120})'", note_block)
+    if m_name is not None:
+        ref = _sanitize_grounding_ref(m_name.group(1)) or "media_note"
+    elif "sent an image" in note_block:
+        ref = "vision_image"
+    else:
+        ref = "media_attachment"
+
+    item = {
+        "source": "media_note",
+        "ref": ref,
+        "status": "ok",
+        "turn_offset": 0,
+        "excerpt": note_block,
+    }
+    return item, remainder, True
+
+
+def _is_concise_user_caption(tail: str) -> bool:
+    """Return True iff ``tail`` after ``[Content of ...]:`` matches the ``P0-1`` user-caption heuristic."""
+    stripped = tail.strip()
+    if not (1 <= len(stripped) <= 500):
+        return False
+    lines = stripped.splitlines()
+    if len(lines) > 4:
+        return False
+    first = lines[0].lstrip()
+    if first.startswith(("#", "```", "~~~", "{", "[", "- ", "* ", "+ ")) or first in {"-", "*"}:
+        return False
+    if any(_CAPTION_KV_EQUALS_RE.match(ln.strip()) for ln in lines if ln.strip()):
+        return False
+    if _CAPTION_SNAKE_CONFIG_KEY_RE.match(first):
+        return False
+    non_empty = [ln.strip() for ln in lines if ln.strip()]
+    return not (len(non_empty) >= 2 and all(_CAPTION_YAML_KV_RE.match(ln) for ln in non_empty))
+
+
+def _extract_leading_inlined_attachments(text: str) -> tuple[list[dict[str, Any]], str, bool]:
+    """Extract consecutive ``[Content of <name>]:`` blocks and conservative trailing caption (``P0-1``).
+
+    Returns ``(attachment_items, remaining_authored_text, synthesized_placeholder)``.
     """
+    probe = _peel_gateway_turn_prefixes(text)
+    if _CONTENT_OF_HEADER_RE.match(probe) is None:
+        return [], text, False
+
+    normalized = probe.replace("\r\n", "\n")
+    lines = normalized.split("\n")
+    raw_blocks: list[tuple[str, list[str]]] = []
+    open_char: str | None = None
+    open_len = 0
+    prev_blank = True
+
+    for ln in lines:
+        if (
+            open_char is None
+            and prev_blank
+            and ln.startswith("[Content of ")
+            and ln.rstrip(" \t").endswith("]:")
+        ):
+            inner_name = ln[len("[Content of ") : ln.rfind("]:")].strip()
+            if inner_name:
+                if raw_blocks and raw_blocks[-1][1] and raw_blocks[-1][1][-1] == "":
+                    raw_blocks[-1][1].pop()
+                raw_blocks.append((inner_name, []))
+                prev_blank = False
+                continue
+
+        if raw_blocks:
+            raw_blocks[-1][1].append(ln)
+        open_char, open_len = _advance_fence_state(ln, open_char, open_len)
+        prev_blank = not ln.strip()
+
+    if not raw_blocks:
+        return [], text, False
+
+    items: list[dict[str, Any]] = []
+    for raw_name, body_lines in raw_blocks[:-1]:
+        ref = _sanitize_grounding_ref(raw_name) or "inlined_attachment"
+        body_text = "\n".join(body_lines).strip()
+        if body_text:
+            items.append(
+                {
+                    "source": "inlined_attachment",
+                    "ref": ref,
+                    "status": "ok",
+                    "turn_offset": 0,
+                    "excerpt": body_text,
+                }
+            )
+
+    last_name, last_lines = raw_blocks[-1]
+    last_ref = _sanitize_grounding_ref(last_name) or "inlined_attachment"
+    last_chunk = "\n".join(last_lines)
+    authored = ""
+    synthesized = False
+
+    if "\n\n" in last_chunk:
+        doc_part, candidate_caption = last_chunk.rsplit("\n\n", 1)
+        if doc_part.strip() and _is_concise_user_caption(candidate_caption):
+            items.append(
+                {
+                    "source": "inlined_attachment",
+                    "ref": last_ref,
+                    "status": "ok",
+                    "turn_offset": 0,
+                    "excerpt": doc_part.strip(),
+                }
+            )
+            authored = candidate_caption.strip()
+        else:
+            full_doc = last_chunk.strip()
+            if full_doc:
+                items.append(
+                    {
+                        "source": "inlined_attachment",
+                        "ref": last_ref,
+                        "status": "ok",
+                        "turn_offset": 0,
+                        "excerpt": full_doc,
+                    }
+                )
+            authored = f"[Attached document: {last_ref}]"
+            synthesized = True
+    else:
+        full_doc = last_chunk.strip()
+        if full_doc:
+            items.append(
+                {
+                    "source": "inlined_attachment",
+                    "ref": last_ref,
+                    "status": "ok",
+                    "turn_offset": 0,
+                    "excerpt": full_doc,
+                }
+            )
+        authored = f"[Attached document: {last_ref}]"
+        synthesized = True
+
+    return items, authored, synthesized
+
+
+def _extract_inline_turn_grounding_detailed(raw_text: str) -> tuple[str, list[dict[str, Any]], bool]:
+    if not isinstance(raw_text, str) or not raw_text:
+        return "", [], False
+
+    had_mutating_strip = False
+    working = raw_text
+
+    # 1. Strip circular `<reflexion-memory>` blocks first (single linear pass).
+    if "reflexion-memory" in working.lower():
+        cleaned_rm = _INLINE_REFLEXION_MEM_SPAN_RE.sub("", working)
+        if "reflexion-memory" in cleaned_rm.lower():
+            cleaned_rm = _INLINE_REFLEXION_MEM_STRAY_RE.sub("", cleaned_rm)
+        if cleaned_rm != working:
+            working = cleaned_rm
+            had_mutating_strip = True
+
+    extracted: list[dict[str, Any]] = []
+    seen_memory_bodies: set[str] = set()
+
+    # 2. Extract and strip `<memory-context>` blocks (`memory_prefetch`, single linear pass).
+    if "memory-context" in working.lower():
+        def _collect_mem(match: re.Match[str]) -> str:
+            body = _MEMORY_SYSTEM_NOTE_RE.sub("", match.group(1) or "").strip()
+            if body and body not in seen_memory_bodies:
+                seen_memory_bodies.add(body)
+                extracted.append(
+                    {
+                        "source": "memory_prefetch",
+                        "ref": "memory_prefetch",
+                        "status": "ok",
+                        "turn_offset": 0,
+                        "excerpt": body,
+                    }
+                )
+            return ""
+
+        after_mem = _INLINE_MEMORY_CTX_SPAN_RE.sub(_collect_mem, working)
+        if "memory-context" in after_mem.lower():
+            after_mem = _INLINE_MEMORY_CTX_STRAY_RE.sub("", after_mem)
+        if after_mem != working:
+            working = after_mem
+            had_mutating_strip = True
+
+    # 3. Fence-aware `--- Attached Context ---` & `--- Context Warnings ---` extraction (`P1-7`).
+    lines = working.splitlines()
+    open_char: str | None = None
+    open_len = 0
+    attached_line_idx: int | None = None
+    for idx, ln in enumerate(lines):
+        if (
+            open_char is None
+            and _ATTACHED_CONTEXT_DIVIDER_RE.match(ln)
+            and _looks_like_attached_context_body(lines[idx + 1 :])
+        ):
+            attached_line_idx = idx
+            break
+        open_char, open_len = _advance_fence_state(ln, open_char, open_len)
+
+    if attached_line_idx is not None:
+        attached_body = "\n".join(lines[attached_line_idx + 1 :]).strip()
+        for ref, block_body in _split_attached_context_blocks(attached_body):
+            extracted.append(
+                {
+                    "source": "attached_context",
+                    "ref": ref,
+                    "status": "ok",
+                    "turn_offset": 0,
+                    "excerpt": block_body,
+                }
+            )
+        lines = lines[:attached_line_idx]
+        had_mutating_strip = True
+
+    open_char = None
+    open_len = 0
+    warnings_line_idx: int | None = None
+    for idx, ln in enumerate(lines):
+        if (
+            open_char is None
+            and _CONTEXT_WARNINGS_DIVIDER_RE.match(ln)
+            and _looks_like_context_warnings_body(lines[idx + 1 :])
+        ):
+            warnings_line_idx = idx
+            break
+        open_char, open_len = _advance_fence_state(ln, open_char, open_len)
+
+    if warnings_line_idx is not None:
+        warnings_body = "\n".join(lines[warnings_line_idx + 1 :]).strip()
+        if warnings_body:
+            extracted.append(
+                {
+                    "source": "context_warning",
+                    "ref": "context_warnings",
+                    "status": "warning",
+                    "turn_offset": 0,
+                    "excerpt": warnings_body,
+                }
+            )
+        lines = lines[:warnings_line_idx]
+        had_mutating_strip = True
+
+    if attached_line_idx is not None or warnings_line_idx is not None:
+        working = "\n".join(lines).rstrip()
+
+    # 3.5. Strip leading gateway `<channel_context>` / `[New message]` / `[Discord attachment notice]`
+    #      scaffolding so other participants' messages never poison authored `json_only` detection.
+    working, stripped_scaffolding = _peel_gateway_envelope_scaffolding(working)
+    if stripped_scaffolding:
+        had_mutating_strip = True
+
+    # 4. Leading `[Replying to...: "..."]` (`quoted_reply`), `[The user sent ...]` (`media_note`),
+    #    and `[Content of <name>]:` (`inlined_attachment`, `P0-1`).
+    synthesized_placeholder = False
+    for _ in range(8):
+        quote_excerpt, after_quote = _extract_leading_quoted_reply(working)
+        if quote_excerpt is not None:
+            had_mutating_strip = True
+            working = after_quote
+            if quote_excerpt:
+                extracted.append(
+                    {
+                        "source": "quoted_reply",
+                        "ref": "reply_to",
+                        "status": "ok",
+                        "turn_offset": 0,
+                        "excerpt": quote_excerpt,
+                    }
+                )
+            continue
+
+        media_item, after_media, consumed_media = _extract_leading_media_note(working)
+        if consumed_media:
+            had_mutating_strip = True
+            working = after_media
+            if media_item is not None:
+                extracted.append(media_item)
+            continue
+        break
+
+    inlined_items, after_inlined, used_placeholder = _extract_leading_inlined_attachments(working)
+    if inlined_items:
+        had_mutating_strip = True
+        extracted.extend(inlined_items)
+        working = after_inlined
+        synthesized_placeholder = used_placeholder
+
+    if not extracted and not had_mutating_strip:
+        return raw_text, [], False
+
+    ordered = sorted(
+        extracted,
+        key=lambda item: _GROUNDING_SOURCE_PRIORITY.get(str(item.get("source") or ""), 99),
+    )
+    redacted_ordered: list[dict[str, Any]] = []
+    for item in ordered:
+        if len(redacted_ordered) >= MAX_TURN_GROUNDING_ITEMS:
+            break
+        src = str(item.get("source") or "")
+        clean_ref = _sanitize_grounding_ref(item.get("ref") or src) or src
+        clean_exc = _redact_and_bound_excerpt(
+            str(item.get("excerpt") or ""), MAX_EVIDENCE_EXCERPT_CHARS
+        )
+        if clean_exc.strip():
+            redacted_ordered.append(
+                {
+                    "source": src,
+                    "ref": clean_ref,
+                    "status": str(item.get("status") or "ok"),
+                    "turn_offset": int(item.get("turn_offset", 0)),
+                    "excerpt": clean_exc,
+                }
+            )
+    return working.strip(), redacted_ordered, synthesized_placeholder
+
+
+def extract_inline_turn_grounding(raw_text: str) -> tuple[str, list[dict[str, Any]]]:
+    """Extract inline turn-start grounding blocks and return ``(authored_user_text, grounding_items)``."""
+    authored, items, _ = _extract_inline_turn_grounding_detailed(raw_text)
+    return authored, items
+
+
+def normalize_user_message_with_grounding(
+    user_message: Any,
+) -> tuple[str, PromptConstraints, list[dict[str, Any]]]:
+    """Normalize ``user_message``, extract inline grounding, and run ``json_only`` on authored text only."""
     attachment_count = 0
-    raw_text = ""
+    blocks: list[str] = []
 
     if user_message is None:
-        raw_text = ""
+        blocks = []
     elif isinstance(user_message, str):
-        raw_text = user_message
+        blocks = [user_message] if user_message else []
     elif isinstance(user_message, (list, tuple)):
         blocks, attachment_count = _extract_content_parts(user_message)
-        raw_text = "\n".join(blocks)
     elif isinstance(user_message, Mapping):
         if "content" in user_message and "type" not in user_message:
             inner = user_message.get("content")
             if isinstance(inner, str):
-                raw_text = inner
+                blocks = [inner] if inner else []
             elif isinstance(inner, (list, tuple)):
                 blocks, attachment_count = _extract_content_parts(inner)
-                raw_text = "\n".join(blocks)
         else:
             blocks, attachment_count = _extract_content_parts([user_message])
-            raw_text = "\n".join(blocks)
     else:
         try:
-            raw_text = str(user_message)
+            coerced = str(user_message)
+            blocks = [coerced] if coerced else []
         except Exception:
-            raw_text = ""
+            blocks = []
 
-    redacted = local_redact(raw_text, force=True)
-    json_only = _detect_json_only(redacted)
+    if not blocks:
+        constraints = PromptConstraints(
+            json_only=False,
+            attachment_count=attachment_count,
+            has_constraints=False,
+        )
+        return "", constraints, []
+
+    authored_parts: list[str] = []
+    json_probe_parts: list[str] = []
+    all_grounding: list[dict[str, Any]] = []
+    any_extracted = False
+
+    for blk in blocks:
+        authored_blk, blk_items, is_placeholder = _extract_inline_turn_grounding_detailed(blk)
+        if blk_items or authored_blk != blk:
+            any_extracted = True
+        if authored_blk:
+            authored_parts.append(authored_blk)
+            if not is_placeholder:
+                json_probe_parts.append(authored_blk)
+        all_grounding.extend(blk_items)
+
+    if not any_extracted:
+        raw_joined = "\n".join(blocks)
+        redacted = local_redact(raw_joined, force=True)
+        json_only = _detect_json_only(redacted)
+        return (
+            redacted,
+            PromptConstraints(
+                json_only=json_only,
+                attachment_count=attachment_count,
+                has_constraints=bool(json_only),
+            ),
+            [],
+        )
+
+    ordered_grounding = sorted(
+        all_grounding,
+        key=lambda item: _GROUNDING_SOURCE_PRIORITY.get(str(item.get("source") or ""), 99),
+    )
+    authored_joined = "\n".join(authored_parts)
+    authored_redacted = local_redact(authored_joined, force=True)
+    json_probe_redacted = local_redact("\n".join(json_probe_parts), force=True)
+    json_only = _detect_json_only(json_probe_redacted)
+
+    if authored_redacted.strip():
+        user_text = authored_redacted
+    else:
+        raw_fallback = _INLINE_REFLEXION_MEM_SPAN_RE.sub("", "\n".join(blocks))
+        raw_fallback = _INLINE_REFLEXION_MEM_STRAY_RE.sub("", raw_fallback)
+        user_text = local_redact(raw_fallback.strip(), force=True)
+
     constraints = PromptConstraints(
         json_only=json_only,
         attachment_count=attachment_count,
         has_constraints=bool(json_only),
     )
-    return redacted, constraints
+    return user_text, constraints, ordered_grounding
+
+
+def normalize_user_message(user_message: Any) -> tuple[str, PromptConstraints]:
+    """Normalize string or multimodal OpenAI/Hermes `user_message` and redact secrets.
+
+    Never reads or stringifies binary/base64 attachment payloads.
+    """
+    user_text, constraints, _ = normalize_user_message_with_grounding(user_message)
+    return user_text, constraints
+
+
+@dataclass
+class GroundingItem:
+    """Normalized, secret-redacted turn-start or bounded prior-turn grounding record."""
+
+    index: int
+    source: str
+    ref: str
+    status: str
+    turn_offset: int
+    redacted_excerpt: str
+
+    def __post_init__(self) -> None:
+        self.index = max(1, int(self.index))
+        self.source = _sanitize_header_token(self.source).lower() or "unknown"
+        self.ref = _sanitize_grounding_ref(self.ref) or self.source
+        self.status = _sanitize_header_token(self.status).lower() or "ok"
+        self.turn_offset = int(self.turn_offset)
 
 
 @dataclass
@@ -593,30 +1564,82 @@ class EvidenceItem:
             self.error_type = clean_err or None
 
 
+def _adjust_head_cut_for_sentinels(text: str, cut: int) -> int:
+    if cut <= 0 or cut >= len(text):
+        return max(0, min(len(text), cut))
+    win_start = max(0, cut - 512)
+    win_end = min(len(text), cut + 512)
+    for match in _PROTECTED_SENTINEL_RE.finditer(text, win_start, win_end):
+        if match.start() < cut < match.end():
+            cut = match.start()
+            break
+    guil_start = max(0, cut - 256)
+    last_open = text.rfind("«", guil_start, cut)
+    if (
+        last_open != -1
+        and text.find("»", last_open, cut) == -1
+        and text.find("\n", last_open, cut) == -1
+        and text[last_open + 1 : last_open + 7].lower() == "redact"
+    ):
+        cut = last_open
+    br_start = max(0, cut - 256)
+    last_br = text.rfind("[", br_start, cut)
+    if (
+        last_br != -1
+        and text.find("]", last_br, cut) == -1
+        and text.find("\n", last_br, cut) == -1
+        and text[last_br + 1 : last_br + 7].lower() == "redact"
+    ):
+        cut = last_br
+    return cut
+
+
+def _adjust_tail_cut_for_sentinels(text: str, tail_start: int) -> int:
+    if tail_start <= 0 or tail_start >= len(text):
+        return max(0, min(len(text), tail_start))
+    win_start = max(0, tail_start - 512)
+    win_end = min(len(text), tail_start + 512)
+    for match in _PROTECTED_SENTINEL_RE.finditer(text, win_start, win_end):
+        if match.start() < tail_start < match.end():
+            tail_start = match.end()
+            break
+    guil_end = min(len(text), tail_start + 256)
+    first_close = text.find("»", tail_start, guil_end)
+    if first_close != -1 and text.find("«", tail_start, first_close) == -1:
+        guil_open_before = text.rfind("«", max(0, tail_start - 256), tail_start)
+        if (
+            guil_open_before != -1
+            and text.find("\n", guil_open_before, first_close) == -1
+            and text[guil_open_before + 1 : guil_open_before + 7].lower() == "redact"
+        ):
+            tail_start = first_close + 1
+    br_end = min(len(text), tail_start + 256)
+    first_br_close = text.find("]", tail_start, br_end)
+    if first_br_close != -1 and text.find("[", tail_start, first_br_close) == -1:
+        br_open_before = text.rfind("[", max(0, tail_start - 256), tail_start)
+        if (
+            br_open_before != -1
+            and text.find("\n", br_open_before, first_br_close) == -1
+            and text[br_open_before + 1 : br_open_before + 7].lower() == "redact"
+        ):
+            tail_start = first_br_close + 1
+    return tail_start
+
+
 def elide_head_tail(text: str, max_chars: int, *, head_ratio: float = 0.5) -> str:
-    """Elide middle of `text` to at most `max_chars` without splitting `«redacted…»` sentinels."""
+    """Elide middle of `text` within `max_chars` without splitting `«...»` or `[REDACTED...]` sentinels."""
     if max_chars <= 0 or not text:
         return ""
     if len(text) <= max_chars:
         return text
     if max_chars <= len(_ELISION_MARKER) + 4:
-        return text[:max_chars]
+        return text[: _adjust_head_cut_for_sentinels(text, max_chars)]
 
     clamped_ratio = min(0.9, max(0.1, float(head_ratio)))
     budget = max_chars - len(_ELISION_MARKER)
-    head_end = int(budget * clamped_ratio)
-    tail_len = budget - head_end
-    tail_start = len(text) - tail_len
-
-    # Avoid slicing inside an open `«...»` redaction sentinel at the head cut.
-    last_open = text.rfind("«", 0, head_end)
-    if last_open != -1 and text.find("»", last_open, head_end) == -1:
-        head_end = last_open
-
-    # Avoid slicing inside an open `«...»` redaction sentinel at the tail cut.
-    first_close = text.find("»", tail_start)
-    if first_close != -1 and text.find("«", tail_start, first_close) == -1:
-        tail_start = first_close + 1
+    head_end = _adjust_head_cut_for_sentinels(text, int(budget * clamped_ratio))
+    tail_len = budget - int(budget * clamped_ratio)
+    tail_start = _adjust_tail_cut_for_sentinels(text, len(text) - tail_len)
 
     return f"{text[:head_end]}{_ELISION_MARKER}{text[tail_start:]}"[:max_chars]
 
@@ -807,40 +1830,50 @@ def _extract_command_string(tool_name: str, args: Mapping[str, Any] | str | None
     return ""
 
 
+_MAX_SHELL_PARSE_DEPTH: Final[int] = 24
+
+
 def _strip_outer_subshell(cmd: str) -> str:
-    """Strip balanced outer `( ... )` subshell grouping while respecting quotes."""
+    """Strip balanced outer `( ... )` subshell grouping in O(N) time while respecting quotes."""
     cur = cmd.strip()
-    while len(cur) >= 2 and cur[0] == "(" and cur[-1] == ")":
-        depth = 0
-        quote: str | None = None
-        escaped = False
-        matched_end = -1
-        for idx, ch in enumerate(cur):
-            if escaped:
-                escaped = False
-                continue
-            if ch == "\\" and quote != "'":
-                escaped = True
-                continue
-            if quote is not None:
-                if ch == quote:
-                    quote = None
-                continue
-            if ch in {"'", '"'}:
-                quote = ch
-                continue
-            if ch == "(":
-                depth += 1
-            elif ch == ")":
-                depth -= 1
-                if depth == 0:
-                    matched_end = idx
-                    break
-        if matched_end == len(cur) - 1:
-            cur = cur[1:-1].strip()
+    n = len(cur)
+    if n < 2 or cur[0] != "(" or cur[-1] != ")":
+        return cur
+    open_stack: list[int] = []
+    match_close: dict[int, int] = {}
+    quote: str | None = None
+    escaped = False
+    for idx, ch in enumerate(cur):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and quote != "'":
+            escaped = True
+            continue
+        if quote is not None:
+            if ch == quote:
+                quote = None
+            continue
+        if ch in {"'", '"'}:
+            quote = ch
+            continue
+        if ch == "(":
+            open_stack.append(idx)
+        elif ch == ")" and open_stack:
+            match_close[open_stack.pop()] = idx
+
+    lo, hi = 0, n - 1
+    while lo < hi:
+        while lo <= hi and cur[lo].isspace():
+            lo += 1
+        while hi >= lo and cur[hi].isspace():
+            hi -= 1
+        if lo < hi and cur[lo] == "(" and match_close.get(lo) == hi:
+            lo += 1
+            hi -= 1
         else:
             break
-    return cur
+    return cur[lo : hi + 1].strip()
 
 
 def _strip_command_prefixes(cmd: str) -> str:
@@ -1003,8 +2036,12 @@ def _classify_single_test_segment(raw_seg: str) -> tuple[str, tuple[str, ...]] |
     return None
 
 
-def _extract_test_runner_info(command: str) -> tuple[str, tuple[str, ...]] | None:
-    if not command:
+def _extract_test_runner_info(
+    command: str,
+    *,
+    _depth: int = 0,
+) -> tuple[str, tuple[str, ...]] | None:
+    if not command or _depth >= _MAX_SHELL_PARSE_DEPTH:
         return None
     cleaned = _strip_command_prefixes(command)
     candidates = [cleaned, *(seg for _, seg in _split_shell_control_ops(cleaned))]
@@ -1014,7 +2051,7 @@ def _extract_test_runner_info(command: str) -> tuple[str, tuple[str, ...]] | Non
             return info
         unwrapped = _strip_outer_subshell(seg.strip())
         if unwrapped != seg.strip():
-            nested = _extract_test_runner_info(unwrapped)
+            nested = _extract_test_runner_info(unwrapped, _depth=_depth + 1)
             if nested is not None:
                 return nested
     return None
@@ -1046,8 +2083,10 @@ def _is_pure_setup_segment(seg: str) -> bool:
     return _PURE_SETUP_CMD_RE.match(stripped) is not None
 
 
-def _classify_exit1_expr(expr: str) -> tuple[bool, bool]:
+def _classify_exit1_expr(expr: str, *, _depth: int = 0) -> tuple[bool, bool]:
     """Return `(can_exit1_unbenign, can_exit1_benign)` across `;`, `&&`, and `||` control flow."""
+    if _depth >= _MAX_SHELL_PARSE_DEPTH:
+        return (True, False)
     stripped = _strip_outer_subshell(expr.strip())
     wrapped = _SHELL_WRAPPER_RE.match(stripped)
     if wrapped is not None:
@@ -1063,14 +2102,14 @@ def _classify_exit1_expr(expr: str) -> tuple[bool, bool]:
         only_seg = ops[0][1].strip()
         unwrapped = _strip_outer_subshell(only_seg)
         if unwrapped != only_seg:
-            return _classify_exit1_expr(unwrapped)
+            return _classify_exit1_expr(unwrapped, _depth=_depth + 1)
         if _is_pure_setup_segment(only_seg):
             return (False, False)
         cleaned_seg = _strip_command_prefixes(only_seg)
         if not cleaned_seg:
             return (False, False)
         if cleaned_seg != only_seg and any(tok in cleaned_seg for tok in ("&&", "||", ";", "\n")):
-            return _classify_exit1_expr(cleaned_seg)
+            return _classify_exit1_expr(cleaned_seg, _depth=_depth + 1)
         pipe_stages = _split_top_level_pipes(cleaned_seg)
         exit_stage = _strip_command_prefixes(pipe_stages[-1] if pipe_stages else cleaned_seg)
         if not exit_stage:
@@ -1093,7 +2132,7 @@ def _classify_exit1_expr(expr: str) -> tuple[bool, bool]:
             errexit = True
             seg_state = (False, False)
         else:
-            seg_state = _classify_exit1_expr(seg)
+            seg_state = _classify_exit1_expr(seg, _depth=_depth + 1)
 
         if idx == 0:
             unbenign, benign = seg_state
@@ -1153,8 +2192,9 @@ def _extract_shell_primary_exe_and_subcmd(command: str) -> tuple[str, str]:
     if not tokens:
         return ("", "")
 
-    exe = tokens[0].rsplit("/", 1)[-1].lower()
-    base_interp = re.sub(r"\d+(?:\.\d+)*$", "", exe)
+    exe = tokens[0].rsplit("/", 1)[-1][:64].lower()
+    m_ver = _INTERP_WITH_VERSION_RE.match(exe)
+    base_interp = m_ver.group(1) if m_ver is not None else exe
     is_interp = exe in _INTERPRETER_EXES or base_interp in {"python", "pypy"}
 
     idx = 1
@@ -1230,26 +2270,197 @@ def _recovery_keys_match(prev_key: tuple[str, ...], curr_key: tuple[str, ...]) -
     return prev_key == curr_key
 
 
+def _waterfill_excerpt_caps(entries: list[tuple[int, int]], budget: int) -> dict[int, int]:
+    if budget <= 0 or not entries:
+        return {}
+    total = sum(length for _, length in entries)
+    if total <= budget:
+        return dict(entries)
+    caps: dict[int, int] = {}
+    rem_budget = budget
+    rem_count = len(entries)
+    for idx, length in sorted(entries, key=lambda pair: pair[1]):
+        share = rem_budget // rem_count if rem_count > 0 else 0
+        actual = min(length, share)
+        caps[idx] = actual
+        rem_budget -= actual
+        rem_count -= 1
+    return caps
+
+
 class EvidenceLedger:
-    """Bounded per-turn in-memory store of redacted tool execution evidence."""
+    """Bounded per-turn in-memory store of redacted tool execution and turn-start grounding evidence."""
 
     def __init__(self) -> None:
         self._items: list[EvidenceItem] = []
         self._total_calls: int = 0
+        self._grounding_items: list[GroundingItem] = []
+        self._authoritative_grounding_seeded: bool = False
 
     @property
     def items(self) -> list[EvidenceItem]:
         return list(self._items)
 
     @property
+    def grounding_items(self) -> list[GroundingItem]:
+        return list(self._grounding_items)
+
+    @property
     def tool_call_count(self) -> int:
         return self._total_calls
+
+    @property
+    def primary_grounding_count(self) -> int:
+        return sum(
+            1
+            for g in self._grounding_items
+            if g.turn_offset == 0 and g.source in PRIMARY_TURN_GROUNDING_SOURCES
+        )
+
+    @property
+    def quote_or_media_grounding_count(self) -> int:
+        return sum(
+            1
+            for g in self._grounding_items
+            if g.turn_offset == 0 and g.source in {"quoted_reply", "media_note"}
+        )
+
+    @property
+    def explicit_grounding_count(self) -> int:
+        return self.primary_grounding_count + self.quote_or_media_grounding_count
+
+    @property
+    def memory_grounding_count(self) -> int:
+        return sum(
+            1 for g in self._grounding_items if g.turn_offset == 0 and g.source == "memory_prefetch"
+        )
+
+    @property
+    def prior_tool_count(self) -> int:
+        return sum(
+            1 for g in self._grounding_items if g.turn_offset < 0 and g.source == "prior_tool"
+        )
+
+    @property
+    def evidence_item_count(self) -> int:
+        return self._total_calls + len(self._grounding_items)
+
+    def seed_turn_grounding(
+        self,
+        raw_items: Any,
+        *,
+        authoritative: bool = False,
+        max_prior_turns: int = DEFAULT_PRIOR_TOOL_GROUNDING_TURNS,
+    ) -> None:
+        """Seed redacted turn-start / historical grounding items (enforcing ``P1-5`` non-clobbering)."""
+        if raw_items is None or not isinstance(raw_items, (list, tuple)):
+            return
+        if authoritative:
+            if self._authoritative_grounding_seeded:
+                return
+        elif self._authoritative_grounding_seeded or self._grounding_items:
+            return
+
+        try:
+            clamped_prior = max(
+                MIN_PRIOR_TOOL_GROUNDING_TURNS,
+                min(MAX_PRIOR_TOOL_GROUNDING_TURNS, int(max_prior_turns)),
+            )
+        except (TypeError, ValueError, OverflowError):
+            clamped_prior = DEFAULT_PRIOR_TOOL_GROUNDING_TURNS
+
+        raw_candidates: list[tuple[tuple[int, int, int], str, str, str, int, str]] = []
+        for seq_idx, entry in enumerate(raw_items):
+            if isinstance(entry, GroundingItem):
+                raw_source = entry.source
+                raw_ref = entry.ref
+                raw_status = entry.status
+                raw_offset: Any = entry.turn_offset
+                raw_excerpt: Any = entry.redacted_excerpt
+            elif isinstance(entry, Mapping):
+                raw_source = str(entry.get("source") or "")
+                raw_ref = str(entry.get("ref") or "")
+                raw_status = str(entry.get("status") or "ok")
+                raw_offset = entry.get("turn_offset", 0)
+                raw_excerpt = (
+                    entry.get("redacted_excerpt")
+                    if "redacted_excerpt" in entry
+                    else entry.get("excerpt", "")
+                )
+            else:
+                continue
+
+            clean_source = _sanitize_header_token(raw_source).lower()
+            if clean_source not in TURN_GROUNDING_SOURCES:
+                continue
+
+            coerced_offset = _coerce_int(raw_offset)
+            turn_offset = 0 if coerced_offset is None else coerced_offset
+            if clean_source == "prior_tool":
+                if turn_offset >= 0 or abs(turn_offset) > clamped_prior:
+                    continue
+            else:
+                turn_offset = 0
+
+            raw_excerpt_str = str(raw_excerpt or "")
+            if not raw_excerpt_str.strip():
+                continue
+
+            prio = (
+                0 if turn_offset == 0 else 1,
+                _GROUNDING_SOURCE_PRIORITY.get(clean_source, 99)
+                if turn_offset == 0
+                else abs(turn_offset),
+                seq_idx,
+            )
+            raw_candidates.append(
+                (
+                    prio,
+                    clean_source,
+                    str(raw_ref or ""),
+                    str(raw_status or "ok"),
+                    turn_offset,
+                    raw_excerpt_str,
+                )
+            )
+
+        raw_candidates.sort(key=lambda row: row[0])
+        parsed: list[GroundingItem] = []
+        for _, src, r_ref, r_st, off, r_exc in raw_candidates:
+            if len(parsed) >= MAX_TURN_GROUNDING_ITEMS:
+                break
+            excerpt = _redact_and_bound_excerpt(r_exc, MAX_EVIDENCE_EXCERPT_CHARS)
+            if not excerpt.strip():
+                continue
+            clean_ref = _sanitize_grounding_ref(r_ref or src) or src
+            clean_status = _sanitize_header_token(r_st).lower() or "ok"
+            parsed.append(
+                GroundingItem(
+                    index=len(parsed) + 1,
+                    source=src,
+                    ref=clean_ref,
+                    status=clean_status,
+                    turn_offset=off,
+                    redacted_excerpt=excerpt,
+                )
+            )
+
+        if authoritative:
+            if not parsed and self._grounding_items:
+                return
+            self._grounding_items = parsed
+            self._authoritative_grounding_seeded = True
+        elif parsed:
+            self._grounding_items = parsed
 
     def tool_names(self) -> tuple[str, ...]:
         seen: dict[str, None] = {}
         for item in self._items:
             if item.tool_name and item.tool_name not in seen:
                 seen[item.tool_name] = None
+        for g in self._grounding_items:
+            if g.source in TURN_GROUNDING_SOURCES and g.source not in seen:
+                seen[g.source] = None
         return tuple(seen.keys())
 
     def record_tool_call(
@@ -1376,17 +2587,51 @@ class EvidenceLedger:
         cap = max(0, int(max_chars))
         if cap == 0:
             return ""
-        if not self._items:
+        if not self._items and not self._grounding_items:
             return "<evidence_ledger tool_calls=0 />"[:cap]
 
+        # P2-13: when >= 4 live tool calls exist in the current turn, drop stale turn_offset <= -2 items.
+        if len(self._items) >= 4:
+            kept_grounding = [
+                g
+                for g in self._grounding_items
+                if not (g.source == "prior_tool" and g.turn_offset <= -2)
+            ]
+        else:
+            kept_grounding = list(self._grounding_items)
+
         unresolved_count = len(self.unresolved_errors())
-        open_tag = (
-            f"<evidence_ledger tool_calls={self._total_calls} "
-            f"retained={len(self._items)} unresolved_errors={unresolved_count}>"
-        )
+        if kept_grounding:
+            open_tag = (
+                f"<evidence_ledger tool_calls={self._total_calls} "
+                f"retained={len(self._items)} turn_grounding={len(kept_grounding)} "
+                f"unresolved_errors={unresolved_count}>"
+            )
+        else:
+            open_tag = (
+                f"<evidence_ledger tool_calls={self._total_calls} "
+                f"retained={len(self._items)} unresolved_errors={unresolved_count}>"
+            )
         close_tag = "</evidence_ledger>"
 
-        headers: list[str] = []
+        # Unified entry table: `(is_prior_tool, header, redacted_excerpt)`
+        entries: list[tuple[bool, str, str]] = []
+        for g_pos, g in enumerate(kept_grounding, start=1):
+            safe_src = _sanitize_header_token(g.source).lower() or "unknown"
+            safe_ref = _sanitize_grounding_ref(g.ref) or safe_src
+            safe_status = _sanitize_header_token(g.status).lower() or "ok"
+            is_prior = safe_src == "prior_tool" or g.turn_offset < 0
+            g_attrs = [
+                f"G#{g_pos}",
+                f"source={safe_src}",
+                f"ref={safe_ref}",
+                f"status={safe_status}",
+            ]
+            if is_prior:
+                g_attrs.append(f"turn_offset={g.turn_offset}")
+                g_attrs.append("note=HISTORICAL_PRIOR_TURN_CONTEXT")
+            entries.append((is_prior, f"[{' '.join(g_attrs)}]", g.redacted_excerpt))
+
         for item in self._items:
             safe_tool = _sanitize_header_token(item.tool_name) or "unknown"
             safe_status = _sanitize_header_token(item.status) or "unknown"
@@ -1406,44 +2651,39 @@ class EvidenceLedger:
                 parts.append("note=recovered_by_later_call")
             elif item.status == "error":
                 parts.append("note=UNRESOLVED_ERROR")
-            headers.append(" ".join(parts))
+            entries.append((False, " ".join(parts), item.redacted_excerpt))
 
-        non_empty_indices = [i for i, item in enumerate(self._items) if item.redacted_excerpt]
+        non_empty = [(i, len(exc)) for i, (_, _, exc) in enumerate(entries) if exc]
         indent_overhead = sum(
-            min(128, (self._items[i].redacted_excerpt.count("\n") + 1) * 2 + 2)
-            for i in non_empty_indices
+            min(128, (entries[i][2].count("\n") + 1) * 2 + 2) for i, _ in non_empty
         )
         fixed_overhead = (
             len(open_tag)
             + len(close_tag)
             + 2
-            + sum(len(h) + 1 for h in headers)
+            + sum(len(hdr) + 1 for _, hdr, _ in entries)
             + indent_overhead
         )
         avail_excerpt = max(0, cap - fixed_overhead)
-        lengths = [len(self._items[i].redacted_excerpt) for i in non_empty_indices]
-        item_caps: dict[int, int] = {}
-        if sum(lengths) <= avail_excerpt:
-            for i in non_empty_indices:
-                item_caps[i] = len(self._items[i].redacted_excerpt)
+
+        prior_non_empty = [(i, ln) for i, ln in non_empty if entries[i][0]]
+        primary_non_empty = [(i, ln) for i, ln in non_empty if not entries[i][0]]
+
+        if self._total_calls > 0 and prior_non_empty:
+            # P2-13: cap historical prior_tool items to <= 25% of avail_excerpt when live tool calls exist.
+            prior_caps = _waterfill_excerpt_caps(prior_non_empty, avail_excerpt // 4)
+            rem_primary_budget = max(0, avail_excerpt - sum(prior_caps.values()))
+            primary_caps = _waterfill_excerpt_caps(primary_non_empty, rem_primary_budget)
+            item_caps = {**prior_caps, **primary_caps}
         else:
-            rem_budget = avail_excerpt
-            rem_count = len(non_empty_indices)
-            for i in sorted(
-                non_empty_indices, key=lambda idx: len(self._items[idx].redacted_excerpt)
-            ):
-                share = rem_budget // rem_count if rem_count > 0 else 0
-                actual = min(len(self._items[i].redacted_excerpt), share)
-                item_caps[i] = actual
-                rem_budget -= actual
-                rem_count -= 1
+            item_caps = _waterfill_excerpt_caps(non_empty, avail_excerpt)
 
         lines: list[str] = [open_tag]
-        for idx, item in enumerate(self._items):
-            lines.append(headers[idx])
+        for idx, (_, hdr, exc) in enumerate(entries):
+            lines.append(hdr)
             budget_i = item_caps.get(idx, 0)
-            if item.redacted_excerpt and budget_i > 0:
-                clipped = escape_prompt_xml_tags(elide_head_tail(item.redacted_excerpt, budget_i))
+            if exc and budget_i > 0:
+                clipped = escape_prompt_xml_tags(elide_head_tail(exc, budget_i))
                 if clipped:
                     lines.append("\n".join(f"  {ln}" for ln in clipped.splitlines()))
         lines.append(close_tag)
@@ -1452,24 +2692,25 @@ class EvidenceLedger:
         if len(rendered) <= cap:
             return rendered
 
-        # Tight-cap fallback when headers alone approach `cap`, without splitting `«redacted…»`.
+        # Tight-cap fallback when headers alone approach `cap`, protecting `«...»` & `[REDACTED...]`.
         suffix = f"\n{close_tag}"
         if cap <= len(suffix) + 4:
-            return rendered[:cap]
-        cut = cap - len(suffix)
-        last_open = rendered.rfind("«", 0, cut)
-        if last_open != -1 and rendered.find("»", last_open, cut) == -1:
-            cut = last_open
+            return rendered[: _adjust_head_cut_for_sentinels(rendered, cap)]
+        cut = _adjust_head_cut_for_sentinels(rendered, cap - len(suffix))
         return f"{rendered[:cut]}{suffix}"
 
     def clear_excerpts(self) -> None:
         """Zero out `redacted_excerpt` strings after foreground turn settlement."""
         for item in self._items:
             item.redacted_excerpt = ""
+        for g in self._grounding_items:
+            g.redacted_excerpt = ""
 
     def snapshot(self) -> EvidenceLedger:
-        """Deep immutable-safe copy for `async_audit` background worker handoff."""
+        """Deep immutable-safe copy for `async_audit` / `async_edit` background worker handoff."""
         clone = EvidenceLedger()
         clone._total_calls = self._total_calls
         clone._items = [replace(item) for item in self._items]
+        clone._grounding_items = [replace(g) for g in self._grounding_items]
+        clone._authoritative_grounding_seeded = self._authoritative_grounding_seeded
         return clone
