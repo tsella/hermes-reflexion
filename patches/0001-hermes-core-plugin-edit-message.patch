@@ -1909,7 +1909,7 @@ new file mode 100644
 index 0000000000..ebfd1fc9d6
 --- /dev/null
 +++ b/tests/gateway/test_plugin_edit_reply.py
-@@ -0,0 +1,1057 @@
+@@ -0,0 +1,1054 @@
 +"""Tests for ``PluginContext.edit_reply``, ``PluginContext.update_assistant_message``,
 +ordered ``GatewayStreamConsumer.delivered_segment_ids``, and ``strip_correction_marker``."""
 +
@@ -2964,6 +2964,3 @@ index 0000000000..ebfd1fc9d6
 +        _replaced_guard.pop(cmd_guard, None)
 +    assert res_cmd["error"] == "turn_not_found"
 +    assert elapsed_cmd < 0.1
-+
-+
-+
