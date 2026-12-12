@@ -126,9 +126,10 @@ def capture_bound_session_key() -> str:
         _sc = importlib.import_module("gateway.session_context")
         bound_fn = getattr(_sc, "bound_session_key", None)
         if callable(bound_fn):
-            key = str(bound_fn() or "").strip()
-            if key:
-                return key
+            return str(bound_fn() or "").strip()
+        bound_env_fn = getattr(_sc, "bound_session_env", None)
+        if callable(bound_env_fn):
+            return str(bound_env_fn("HERMES_SESSION_KEY") or "").strip()
         env_fn = getattr(_sc, "get_session_env", None)
         if callable(env_fn):
             return str(env_fn("HERMES_SESSION_KEY", "") or "").strip()

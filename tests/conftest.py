@@ -10,6 +10,7 @@ enabled on disk, or when ``hermes_cli.plugins._ensure_plugins_discovered()`` has
 from __future__ import annotations
 
 import contextlib
+import os
 import sys
 from collections.abc import Iterator
 from pathlib import Path
@@ -21,18 +22,13 @@ PLUGIN_DIR = Path(__file__).resolve().parents[1]
 if str(PLUGIN_DIR) not in sys.path:
     sys.path.insert(0, str(PLUGIN_DIR))
 
-_BEHAVIORAL_HERMES_ENV_VARS: tuple[str, ...] = (
-    "HERMES_SAFE_MODE",
-    "HERMES_SAFE_WORKER",
-    "HERMES_ENABLE_PROJECT_PLUGINS",
-    "HERMES_PLUGIN_HOST_PROCESS",
-    "HERMES_BUNDLED_PLUGINS",
-    "HERMES_DATA_DIR_SUFFIX",
-    "HERMES_PROFILE",
-    "HERMES_CONFIG_BACKEND",
-    "HERMES_CONFIG_REMOTE_URL",
-    "HERMES_CONFIG_INSTANCE_ID",
-)
+# Test-harness infrastructure markers set by hermes-agent's root conftest.py that must remain intact
+# while all other ambient HERMES_* session/profile/behavioral variables are scrubbed per test.
+_PRESERVED_HERMES_TEST_ENV_VARS: frozenset[str] = frozenset({
+    "HERMES_TEST_ISOLATION",
+    "HERMES_TEST_SANDBOX_HOME",
+    "HERMES_GATEWAY_LOCK_DIR",
+})
 
 
 def _restore_dict_in_place(target: Any, snapshot: dict[Any, Any]) -> None:
@@ -77,12 +73,13 @@ def _hermetic_hermes_test_environment(
     empty_bundled = tmp_path / "bundled"
     empty_bundled.mkdir(exist_ok=True)
 
+    for var_name in list(os.environ):
+        if var_name.startswith("HERMES_") and var_name not in _PRESERVED_HERMES_TEST_ENV_VARS:
+            monkeypatch.delenv(var_name, raising=False)
     monkeypatch.setenv("HOME", str(os_home))
     if sys.platform == "win32":
         monkeypatch.setenv("USERPROFILE", str(os_home))
     monkeypatch.setenv("HERMES_HOME", str(hermes_home))
-    for var_name in _BEHAVIORAL_HERMES_ENV_VARS:
-        monkeypatch.delenv(var_name, raising=False)
     monkeypatch.setenv("HERMES_DISABLE_LAZY_INSTALLS", "1")
 
     try:

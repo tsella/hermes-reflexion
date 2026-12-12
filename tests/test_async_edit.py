@@ -2443,3 +2443,37 @@ def test_zero_tool_async_edit_inline_corrections_across_attached_memory_quote_an
     assert verify_kpi_partition(snap["kpis"]) is True
     assert snap["kpis"]["patched"] == 4
     assert snap["kpis"]["skipped"] == 1
+
+
+def test_capture_bound_session_key_ignores_ambient_env_and_conftest_scrubs_hermes_vars(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``capture_bound_session_key`` must trust task-local ``bound_session_key()`` without env fallback."""
+    import os
+
+    from async_delivery import capture_bound_session_key
+
+    # Autouse conftest fixture must scrub any ambient HERMES_SESSION_* / HERMES_* session vars.
+    assert "HERMES_SESSION_KEY" not in os.environ
+    assert "HERMES_SESSION_ID" not in os.environ
+    assert "HERMES_SINGLE_QUERY_SESSION" not in os.environ
+
+    # Even if an unrelated parent process exported HERMES_SESSION_KEY, capture_bound_session_key()
+    # must NOT fall back to get_session_env() -> os.environ when bound_session_key() returns "".
+    monkeypatch.setenv("HERMES_SESSION_KEY", "agent:main:telegram:dm:stale:999")
+    fake_sc = types.ModuleType("gateway.session_context")
+    fake_sc.bound_session_key = lambda: ""  # type: ignore[attr-defined]
+    fake_sc.get_session_env = lambda name, default="": os.environ.get(name, default)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "gateway.session_context", fake_sc)
+    assert capture_bound_session_key() == ""
+
+    # When bound_session_key() IS bound for the active turn, return it faithfully.
+    fake_sc.bound_session_key = lambda: "agent:main:telegram:dm:active:123"  # type: ignore[attr-defined]
+    assert capture_bound_session_key() == "agent:main:telegram:dm:active:123"
+
+    # Legacy fallback: when bound_session_key is absent, prefer task-local bound_session_env over os.environ.
+    legacy_sc = types.ModuleType("gateway.session_context")
+    legacy_sc.bound_session_env = lambda _name: ""  # type: ignore[attr-defined]
+    legacy_sc.get_session_env = lambda name, default="": os.environ.get(name, default)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "gateway.session_context", legacy_sc)
+    assert capture_bound_session_key() == ""
