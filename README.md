@@ -11,7 +11,7 @@
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776ab?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
 [![Host Isolation Safe](https://img.shields.io/badge/Plugin%20Isolation-Host%20Safe-0ea5e9?style=for-the-badge)](https://github.com/NousResearch/hermes-agent)
 [![Zero-PII Telemetry](https://img.shields.io/badge/Telemetry-Zero--PII%20KPIs-14b8a6?style=for-the-badge)](./docs/IMPLEMENTATION_PLAN.md#6-zero-piiphi-logging-partition-complete-kpis--iteration-timing-p0-4-p1-1-p1-d)
-[![Version 0.2.0](https://img.shields.io/badge/Version-0.2.0-d97706?style=for-the-badge)](./CHANGELOG.md)
+[![Version 0.3.0](https://img.shields.io/badge/Version-0.3.0-d97706?style=for-the-badge)](./CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-f59e0b?style=for-the-badge)](./LICENSE)
 
 </div>

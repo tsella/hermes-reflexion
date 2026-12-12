@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import Any, Final
 
 # Plugin version & logger namespace
-PLUGIN_VERSION: Final[str] = "0.2.0"
+PLUGIN_VERSION: Final[str] = "0.3.0"
 LOGGER_NAME: Final[str] = "hermes_reflexion"
 
 # Registered Hermes auxiliary LLM task slots & asymmetric default reasoning efforts
